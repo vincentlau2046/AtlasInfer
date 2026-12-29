@@ -7,11 +7,11 @@
 使用已构建镜像做离线交付时，在构建机执行以下命令，并通过可信渠道分别传递归档和校验值。归档不含模型。
 
 ```bash
-docker save -o atlasinfer-0.3.0.tar atlasinfer:qwen4-35b-0.3.0-sm120a
-sha256sum atlasinfer-0.3.0.tar > atlasinfer-0.3.0.tar.sha256
+docker save -o atlasinfer-0.2.14.tar atlasinfer:qwen4-35b-0.2.14-sm120a
+sha256sum atlasinfer-0.2.14.tar > atlasinfer-0.2.14.tar.sha256
 # 在目标机执行
-sha256sum -c atlasinfer-0.3.0.tar.sha256
-docker load -i atlasinfer-0.3.0.tar
+sha256sum -c atlasinfer-0.2.14.tar.sha256
+docker load -i atlasinfer-0.2.14.tar
 ```
 
 ## 模型准备

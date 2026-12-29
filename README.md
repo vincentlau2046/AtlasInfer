@@ -1,6 +1,8 @@
 # AtlasInfer
 
-AtlasInfer 0.3.0 用一张 NVIDIA GPU 为本机应用和 Coding Agent 提供 OpenAI Chat Completions 与 Anthropic Messages 接口。当前容器配置验证于 **Linux x86_64、RTX 5090 D 32 GB、Qwen4-35B-A3B NVFP4 文本推理**。默认每请求 32,768 tokens，最多 8 路并发。其他模型和硬件不在本次验收范围。Muse Glimmer 1.5 尚未适配。
+AtlasInfer 0.2.14 用一张 NVIDIA GPU 为本机应用和 Coding Agent 提供 OpenAI Chat Completions 与 Anthropic Messages 接口。当前容器配置验证于 **Linux x86_64、RTX 5090 D 32 GB、Qwen4-35B-A3B NVFP4 文本推理**。默认每请求 32,768 tokens，最多 8 路并发。其他模型和硬件不在本次验收范围。Muse Glimmer 1.5 尚未适配。
+
+版本策略固定在 **0.2.x**，后续只递增 patch 位。版本以 [ORIGIN.json](ORIGIN.json) 为准。
 
 ## 从源码启动
 
@@ -14,7 +16,7 @@ export ATLASINFER_MODEL_DIR="$HOME/models/qwen4-35b-a3b-ninfer"
 ./scripts/qwen4-35b.sh
 ```
 
-启动前按[模型准备说明](docs/qwen4-deployment.md)放好两个 v3 文件。镜像标签为 `atlasinfer:qwen4-35b-0.3.0-sm120a`。模型只读挂载，缓存留在宿主机，启动脚本仅使用本地镜像。准备好两个构建缓存镜像后可用 `./scripts/build-image.sh --offline`。本版本未发布公共镜像或 pip 包。
+启动前按[模型准备说明](docs/qwen4-deployment.md)放好两个 v3 文件。镜像标签为 `atlasinfer:qwen4-35b-0.2.14-sm120a`。模型只读挂载，缓存留在宿主机，启动脚本仅使用本地镜像。准备好两个构建缓存镜像后可用 `./scripts/build-image.sh --offline`。本版本未发布公共镜像或 pip 包。
 
 另开终端验收服务，`/readyz` 在加载期间返回 503。Python 3.11 仅用于以下检查及配置工具。
 

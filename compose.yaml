@@ -3,7 +3,7 @@
 # and host loopback-only dual-port bindings (127.0.0.1:18090 -> :8080, 127.0.0.1:18091 -> :8081).
 services:
   atlasinfer:
-    image: ${ATLASINFER_IMAGE:-atlasinfer:qwen4-35b-0.3.0-sm120a}
+    image: ${ATLASINFER_IMAGE:-atlasinfer:qwen4-35b-0.2.14-sm120a}
     build:
       context: .
       args:

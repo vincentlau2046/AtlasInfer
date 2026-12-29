@@ -2,9 +2,13 @@
 
 2026-12-29，Ubuntu 26.04.1 x86_64，一张 RTX 5090 D 32 GB，驱动 615.71.09，Docker 29.1.3，NVIDIA Container Toolkit 1.20.1。使用已有工具链缓存构建 sm_120a 镜像。实测 nvcc 13.1.115、libcudart 13.1.80、cuBLAS 13.2.2.2。产品版本取自 ORIGIN.json，镜像内原生程序报告 ninfer-serve untagged+unknown，需用镜像摘要核对具体构建。模型与表的摘要见[部署说明](qwen4-deployment.md)。仅复核此平台，未测 Windows、多 GPU、其他架构、长时间负载或客户现场。镜像构建和校验中不包含模型。
 
+## 上轮基线（旧编号已撤回）
+
+以下为旧构建的历史测量，不能用于标识当前制品。
+
 | 交付物 | 值 |
 |---|---|
-| 本地标签 | `atlasinfer:qwen4-35b-0.3.0-sm120a` |
+| 源码基线 | `e736c06` |
 | 本次本地 OCI 索引摘要 | `sha256:fe333b62b3fcbed6ca33c387ace5feb574b4e777262037f0546875ee52f4c966` |
 | 本次 docker save 归档 SHA-256 | `541c92e462dc3653d12c8e26872a3d2673e866c6cd71a563d866b7457f8ac38c` |
 

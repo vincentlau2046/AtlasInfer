@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Foreground OCI launcher. Docker owns shutdown, with a grace period for flushing images.
 set -euo pipefail
-image=${ATLASINFER_IMAGE:-atlasinfer:qwen4-35b-0.3.0-sm120a}
+image=${ATLASINFER_IMAGE:-atlasinfer:qwen4-35b-0.2.14-sm120a}
 models=${ATLASINFER_MODEL_DIR:-$HOME/models/qwen4-35b-a3b-ninfer}
 cache=${ATLASINFER_CACHE_DIR:-$HOME/.cache/atlasinfer/qwen4-35b}
 gpu=${ATLASINFER_GPU_ID:-0}
