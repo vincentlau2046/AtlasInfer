@@ -7,11 +7,11 @@
 使用已构建镜像做离线交付时，在构建机执行以下命令，并通过可信渠道分别传递归档和校验值。归档不含模型。
 
 ```bash
-docker save -o atlasinfer-0.2.16.tar atlasinfer:qwen4-35b-0.2.16-sm120a
-sha256sum atlasinfer-0.2.16.tar > atlasinfer-0.2.16.tar.sha256
+docker save -o atlasinfer-0.2.19-sm120a.tar atlasinfer:0.2.19-sm120a
+sha256sum atlasinfer-0.2.19-sm120a.tar > atlasinfer-0.2.19-sm120a.tar.sha256
 # 在目标机执行
-sha256sum -c atlasinfer-0.2.16.tar.sha256
-docker load -i atlasinfer-0.2.16.tar
+sha256sum -c atlasinfer-0.2.19-sm120a.tar.sha256
+docker load -i atlasinfer-0.2.19-sm120a.tar
 ```
 
 ## 模型准备
@@ -39,7 +39,7 @@ python3.11 tools/atlas/verify_artifact.py --model-dir "$ATLASINFER_MODEL_DIR"
 
 ## 容器与网关
 
-首选 [Docker 启动脚本](../scripts/qwen4-35b.sh)。指定单卡编号 `ATLASINFER_GPU_ID`，可设置 `ATLASINFER_IMAGE` 为本机已加载的完整镜像 ID。通过 `ATLASINFER_DATA_PORT`、`ATLASINFER_ADMIN_PORT`、`ATLASINFER_CACHE_DIR` 更换端口和缓存目录，通过 `ATLASINFER_KV_DTYPE`（默认 `rk8v4`，可显式切回 `nvfp4`）、`ATLASINFER_TIER_PLANNER`（默认 `quartet-cost-aware`）和 `ATLASINFER_HOST_CACHE_MIB`（默认 `auto`，在 24 GiB 容器下按页归属与预留策略安全解析为 2048 MiB，亦可显式填正整数 MiB）覆盖默认配置。把脚本以普通用户运行，缓存与模型目录不得嵌套。缓存存放提示词和模型状态，切勿纳入 Git 或镜像。
+首选 [Docker 启动脚本](../scripts/qwen4-35b.sh)。指定单卡编号 `ATLASINFER_GPU_ID`，可设置 `ATLASINFER_IMAGE` 为本机已加载的完整镜像 ID。通过 `ATLASINFER_DATA_PORT`、`ATLASINFER_ADMIN_PORT`、`ATLASINFER_CACHE_DIR` 更换端口和缓存目录，通过 `ATLASINFER_KV_DTYPE`（默认 `rk8v4`，可显式切回 `nvfp4`）、`ATLASINFER_TIER_PLANNER`（默认 `quartet-cost-aware`）和 `ATLASINFER_HOST_CACHE_MIB`（默认 `auto`，在 24 GiB 容器下按页归属与预留策略安全解析为 4096 MiB，亦可显式填正整数 MiB 或通过 `ATLASINFER_HOST_CACHE_MAX_MIB` 调整上限）覆盖默认配置。把脚本以普通用户运行，缓存与模型目录不得嵌套。缓存存放提示词和模型状态，切勿纳入 Git 或镜像。
 
 也提供 [Compose 配置](../compose.yaml)。先构建镜像，再在启用 Compose 的主机运行以下命令。两种启动方式只能选一种。
 
@@ -58,7 +58,7 @@ docker compose up -d --no-build
 
 | 模式 | 使用场景 | 代价 |
 |---|---|---|
-| persistent（默认） | 跨重启复用提示词，1 GiB 主机缓存加磁盘恢复，默认 `rk8v4` + `quartet-cost-aware` | 同步驱逐落盘采用 4 MiB 分块 `fdatasync + POSIX_FADV_DONTNEED` 零页缓存污染写入，重压下写盘延迟取决于本地 SSD 带宽 |
+| persistent（默认） | 跨重启复用提示词，自适配主机缓存（24 GiB 容器上限 4 GiB）加磁盘恢复，默认 `rk8v4` + `quartet-cost-aware` | 写盘采用 4 MiB 分块 `sync_file_range + POSIX_FADV_DONTNEED` 零页缓存污染写入，重压下写盘延迟取决于本地 SSD 带宽 |
 | desktop | 单用户低并发桌面 Coding Agent（如 Claude Code）交互加速：在 `persistent` 基础上启用 `--spec mtp --draft-tokens 4 --lookup-ngram 8 --think-stitch tool-gap-spec` | 高并发下推测验证开销高于直解，建议仅用于 1–2 路交互 |
 | memory | 无跨重启需求的低延迟业务，1 GiB 主机缓存及显存前缀树 | 不读写磁盘缓存，重启后冷启动，批形状仍受同伴请求影响 |
 | fixed | Qwen4 文本贪心解码复现检查，使用 `--qwen4-fixed-rows` 和 FP32 循环状态快照 | 不打包不同请求的预填充，逐请求执行解码，每轮仍轮转全部活跃槽。只复用完整分块边界的显存快照，关闭主机和磁盘恢复。完全并发时吞吐下降 |

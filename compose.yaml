@@ -3,7 +3,7 @@
 # and host loopback-only dual-port bindings (127.0.0.1:18090 -> :8080, 127.0.0.1:18091 -> :8081).
 services:
   atlasinfer:
-    image: ${ATLASINFER_IMAGE:-atlasinfer:0.2.18-sm120a}
+    image: ${ATLASINFER_IMAGE:-atlasinfer:0.2.19-sm120a}
     build:
       context: .
       args:
@@ -54,7 +54,7 @@ services:
       - --host-cache-mib
       - auto
       - --host-cache-max-mib
-      - ${ATLASINFER_HOST_CACHE_MAX_MIB:-2048}
+      - ${ATLASINFER_HOST_CACHE_MAX_MIB:-4096}
       - --host-cache-reserve-mib
       - ${ATLASINFER_HOST_CACHE_RESERVE_MIB:-6144}
       - --max-concurrency

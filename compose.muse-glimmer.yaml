@@ -3,7 +3,7 @@
 # 24 GiB Cgroup ceiling, and host loopback-only dual-port bindings (127.0.0.1:18090 / :18091).
 services:
   atlasinfer-muse:
-    image: ${ATLASINFER_IMAGE:-atlasinfer:0.2.18-sm120a}
+    image: ${ATLASINFER_IMAGE:-atlasinfer:0.2.19-sm120a}
     build:
       context: .
       args:
@@ -57,9 +57,9 @@ services:
       - --host-cache-mib
       - auto
       - --host-cache-max-mib
-      - ${ATLASINFER_HOST_CACHE_MAX_MIB:-2048}
+      - ${ATLASINFER_HOST_CACHE_MAX_MIB:-8192}
       - --host-cache-reserve-mib
-      - ${ATLASINFER_HOST_CACHE_RESERVE_MIB:-6144}
+      - ${ATLASINFER_HOST_CACHE_RESERVE_MIB:-8192}
       - --disk-kv-path
       - /cache/spill
       - --disk-kv-restore

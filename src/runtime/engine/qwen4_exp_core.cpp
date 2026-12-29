@@ -29,6 +29,7 @@
 #include "runtime/contract/mtp_adaptive.h"
 #include "runtime/contract/rope_scaling.h"
 #include "runtime/engine/bad_words_rewind.h"
+#include "runtime/engine/atlas/concurrency_policy.h"
 #include "runtime/engine/atlas/storage_cache_advisor.h"
 #include "runtime/engine/context_image_store.h"
 #include "runtime/engine/session_slots.h"
@@ -2212,6 +2213,12 @@ struct Qwen4ExpCore::Impl {
     // cached state serves the most of its prompt, else the least recently used. Returns whether
     // a request left the queue.
     bool admit() {
+        std::uint32_t active_decoding = 0;
+        for (const Slot& slot : slots) {
+            if (slot.request && slot.request->decoding) { ++active_decoding; }
+        }
+        const std::uint32_t pace_limit =
+            atlas::admission_pacing_limit(admission_batch, active_decoding);
         std::uint32_t admitted = 0;
         bool moved = false;
         for (;;) {
@@ -2247,7 +2254,7 @@ struct Qwen4ExpCore::Impl {
             try {
                 begin(request, *best);
                 // Return to step() without sleeping or changing FIFO order.
-                if (admission_batch && ++admitted >= admission_batch) { return true; }
+                if (pace_limit != 0U && ++admitted >= pace_limit) { return true; }
             } catch (...) { fail(request, std::current_exception()); }
         }
     }

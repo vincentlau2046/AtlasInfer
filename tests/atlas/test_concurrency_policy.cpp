@@ -1,0 +1,75 @@
+#include "runtime/engine/atlas/concurrency_policy.h"
+
+#include <cstdio>
+#include <cstdlib>
+
+namespace {
+
+void check(bool cond, const char* expr, int line) {
+    if (!cond) {
+        std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, line, expr);
+        std::exit(1);
+    }
+}
+
+#define CHECK(expr) check((expr), #expr, __LINE__)
+
+void test_short_warm_lead_blocks_cold_peer() {
+    using ninfer::runtime::atlas::allow_prefill_peer_pack;
+    // Matrix 1 C=2..8 case: 145-token warm continuation vs 56K cold prompt (2048 step).
+    CHECK(!allow_prefill_peer_pack(145U, 56000U, 136U, 2048U, 2048U));
+    // Step 2 (9-token tail after anchor_at) vs 56K cold prompt.
+    CHECK(!allow_prefill_peer_pack(9U, 42000U, 9U, 2048U, 2048U));
+    // Even if a cold prompt's next step happens to fit (e.g., before a checkpoint), do not
+    // piggyback a 30K cold prompt onto a 145-token warm turn.
+    CHECK(!allow_prefill_peer_pack(145U, 30000U, 145U, 1024U, 2048U));
+    // Boundary: peer_remaining == 513 (> 512) is still blocked for short lead.
+    CHECK(!allow_prefill_peer_pack(512U, 513U, 200U, 513U, 2048U));
+}
+
+void test_short_warm_burst_packs_together() {
+    using ninfer::runtime::atlas::allow_prefill_peer_pack;
+    // 8 concurrent warm turns (~145 tokens each) must still pack into one 2048 pass.
+    CHECK(allow_prefill_peer_pack(145U, 145U, 145U, 145U, 2048U));
+    CHECK(allow_prefill_peer_pack(145U, 120U, 1015U, 120U, 2048U));
+    // Boundary: both at threshold 512 and fitting in chunk.
+    CHECK(allow_prefill_peer_pack(512U, 512U, 512U, 512U, 2048U));
+    // Short peer whose step exceeds remaining room does not splice when lead is short.
+    CHECK(!allow_prefill_peer_pack(200U, 400U, 1800U, 400U, 2048U));
+}
+
+void test_long_lead_preserves_full_packing() {
+    using ninfer::runtime::atlas::allow_prefill_peer_pack;
+    // When lead itself is a long cold prompt (remaining > 512) hitting a mid-prompt
+    // boundary (e.g., 1024 tokens), packing peers into the remaining chunk is allowed.
+    CHECK(allow_prefill_peer_pack(10000U, 56000U, 1024U, 2048U, 2048U));
+    CHECK(allow_prefill_peer_pack(513U, 56000U, 513U, 2048U, 2048U));
+    // Full or zero chunk guards.
+    CHECK(!allow_prefill_peer_pack(10000U, 56000U, 2048U, 2048U, 2048U));
+    CHECK(!allow_prefill_peer_pack(10000U, 56000U, 0U, 100U, 0U));
+}
+
+void test_admission_pacing_limit() {
+    using ninfer::runtime::atlas::admission_pacing_limit;
+    // Idle or all-prefilling cold burst: unlimited (0) so all C=8 cold prompts admit together.
+    CHECK(admission_pacing_limit(0U, 0U) == 0U);
+    // Active decoding streams present: pace to 1 admission per loop iteration to prevent
+    // stacked retire/restore freezes across active decode streams.
+    CHECK(admission_pacing_limit(0U, 1U) == 1U);
+    CHECK(admission_pacing_limit(0U, 7U) == 1U);
+    // Explicit user override (--admission-batch) always wins.
+    CHECK(admission_pacing_limit(4U, 0U) == 4U);
+    CHECK(admission_pacing_limit(4U, 7U) == 4U);
+    CHECK(admission_pacing_limit(1U, 0U) == 1U);
+}
+
+} // namespace
+
+int main() {
+    test_short_warm_lead_blocks_cold_peer();
+    test_short_warm_burst_packs_together();
+    test_long_lead_preserves_full_packing();
+    test_admission_pacing_limit();
+    std::printf("PASS: atlas_concurrency_policy_test (4 groups)\n");
+    return 0;
+}

@@ -78,6 +78,6 @@
 1. **已定位并修复的问题**：
    - `exact` 档位初版将 `--draft-gemv-order` 与 `--max-concurrency 4` 混配导致启动拒绝，已修正为 `--max-concurrency 1` 并通过实测。
    - 初版合入上游 `write_ahead()` 后，后台写盘每 4 MiB 块执行一次 `::fdatasync()` 引发 NVMe 硬件 FLUSH 栅栏拥塞，导致 Qwen4-35B 8 路 74 轮由 187.81 跌至 126.72 tok/s、Muse 1.5 跌至 85.04 tok/s；改为 `sync_file_range(SYNC_FILE_RANGE_WRITE)` + 文件结束前单次 `WAIT_AFTER` 与 `POSIX_FADV_DONTNEED` 后，Qwen4 恢复并升至 **193.06 tok/s**，Muse 1.5 提升 **+46.5%** 至 **124.62 tok/s**，Cgroup 文件页缓存降至 `75.69 MiB`。
-2. **已知短板（已排入 v0.2.18 压测诊断与 v0.2.19 闭环优化）**：
-   - 在 `C=8` 74 轮高换出编码轨迹下，Muse 1.5 单份快照含 39 层 F16 SWA 环与 13 层全局 KV，在 2 GiB 主机缓存上限下仍产生 `139` 次异步溢写与 `127` 次同步等待（`spill_sync_wait_ms_max = 1,247 ms`，`8` 次 `≥1 s` 卡顿，`storage_io_status = degraded_spill_wait`）。
-   - `v0.2.17` 尚未测试跨 `C1/C2/C4/C6/C8` 的 512K 聚合长上下文高并发稳定性与退化曲线；该矩阵已排入 `v0.2.18`（专项压测与短板诊断）及 `v0.2.19`（定向优化闭环）。
+2. **已知短板与 `v0.2.18 / v0.2.19` 闭环进展**：
+   - `v0.2.18` 已完成架构体检/加固/7 项自动化架构守护（见[架构体检与守护](architecture-health-audit.md)）及 `C1–C8` 512K 并发压测摸底；
+   - `v0.2.19`（统一离线 OCI 镜像 `atlasinfer:0.2.19-sm120a`，ID `sha256:b0c84ed8de5046ed817b7f05f5b8061aa4eb5e49c0dab67002ed5d9209c21c9b`，归档 `560 MiB`，SHA-256 `519f951026634d80b468e067452bad68686d25b935c5616801bf9fd517cebced`，已过 `save → rmi → load` 闭环与 6/6 GPU 单测）落地三项并发优化，使 512K 池满载 `C=4..8` 热 TTFT P50 下降 **-48.4%～-57.9%**、16×32K 交错轮转 NVMe 读回由 **30 次降至 1 次（-96.7%）**、Gap P99 下降 **-54.0%**、聚合输出吞吐提升 **+13.0%**，并在 32×32K（**1,000,131 tokens** 活跃多任务工作集）极限轮转下实现 **64/64 零故障、64/64 (100%) 召回、99.54% 热命中、0 Swap**（完整 A/B 数据与剩余权衡见[512K 多任务并发压测分析](concurrency-512k-analysis.md)）。

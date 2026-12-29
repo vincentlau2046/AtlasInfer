@@ -91,4 +91,54 @@
    - Muse 1.5（`muse-glimmer-1.5.sh` / `compose.muse-glimmer.yaml`）：`--host-cache-max-mib 8192 --host-cache-reserve-mib 8192`（24 GiB 容器下峰值 Anon ~11.5 GiB < 50%，0 Swap，常驻 16+ 条 58K 或 25+ 条 32K 上下文于锁页内存；16 GiB 宿主机自动降至 ~4 GiB）。
    - Qwen4-35B（`qwen4-35b.sh` / `compose.yaml`）：`--host-cache-max-mib 4096 --host-cache-reserve-mib 6144`（24 GiB 容器下峰值 Anon ~5.5 GiB，消除 `C=6..8` 写盘争抢）。
    - **目标**：Matrix 1 `spill_sync_delta = 0`；Matrix 2 `restore_read_delta = 0`、`stalls_1s = 0`、`gap_p99 < 60 ms`、`decode_tps_p50 > 200 tok/s`、`warm_ttft_p50 < 300 ms`；Matrix 3 `C=6..8` `storage_io_status = ok`、`ple_read_p99 <= 10 ms`；Muse 1.5 8-way 74-turn `stalls_1s = 0` 且吞吐超越 `v0.2.17` 的 `124.62 tok/s`。
-3. **优化 3（解决根因 C）**：优化 `ContextImageStore::evict()` 的前台同步等待上限（对 BestEffort 写盘采用短非卡顿期限，避免超大规模 >8 GiB 溢盘时前台主线程单次卡死 ≥1s），同时保持停机 `spill_to_disk()` 100% 完整落盘。
+3. **优化 3（解决根因 C）**：在 `src/runtime/engine/atlas/concurrency_policy.h` 中引入活跃解码期准入节流策略 `admission_pacing_limit()` 并接入双调度核（`SequenceCore::Impl::admit()` 与 `Qwen4ExpCore::Impl::admit()`）：当存在活跃解码流时每次事件循环最多准入 1 个请求（`pace_limit = 1`），防止多任务切换突发时 `N` 次 `retire/restore` 连续串联冻结所有活跃解码流；冷启动/空闲突发时保持无限制批量准入以维持共享前缀发现；同时严格保留 `ContextImageStore::evict()` 1 秒落盘契约与停机 `spill_to_disk()` 100% 完整性（`ninfer_context_image_store_test` 零回归）。
+
+---
+
+## 5. `v0.2.19` 闭环优化 A/B 实测结果（RTX 5090 D 32 GB，重载离线 OCI 镜像）
+
+所有 A/B 复测均严格运行于离线 `docker save → sha256sum → docker rmi → docker load` 恢复后的统一镜像 `atlasinfer:0.2.19-sm120a`（ID `sha256:b0c84ed8de5046ed817b7f05f5b8061aa4eb5e49c0dab67002ed5d9209c21c9b`，归档 `560 MiB`，SHA-256 `519f951026634d80b468e067452bad68686d25b935c5616801bf9fd517cebced`），完全复用 `v0.2.18` 的同口径参数、24 GiB Cgroup 与真实 NVMe 缓存盘。
+
+### 5.1 A/B Matrix 1：Muse Glimmer 1.5 `C1–C8` 512K KV 池满载
+
+| 并发 C | 活跃上下文 | `v0.2.18` 热 TTFT P50 / P95 | **`v0.2.19` 热 TTFT P50 / P95** | 热 TTFT 降幅 | `v0.2.18` Sync Spill | **`v0.2.19` Sync Spill** | `v0.2.19` 冷 TTFT P50 | `v0.2.19` Decode P50 | Needle / 错 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **C=1** | 56,531 | 80.79 / 92.85 ms | **95.30 / 133.99 ms** | +14.5 ms（单流抖动） | 0 | **0** | 7.09 s (-0.7%) | 257.68 tok/s | 3/3 / 0 |
+| **C=2** | 113,089 | 96.99 / 1,017.58 ms | **123.90 / 434.03 ms** | **P95 -57.3%** | 0 (async 5) | **0 (async 0)** | 7.21 s (-5.7%) | 243.94 tok/s | 6/6 / 0 |
+| **C=4** | 226,129 | 857.51 / 1,043.32 ms | **360.90 / 444.66 ms** | **-57.9% / -57.4%** | 8 (331.6 ms) | **0 (0 ms)** | 15.37 s (-8.7%) | 224.69 tok/s | 12/12 / 0 |
+| **C=6** | 339,114 | 861.72 / 1,040.08 ms | **368.44 / 592.17 ms** | **-57.2% / -43.1%** | 20 (260.6 ms) | **9 (233.6 ms)** | 24.23 s (-7.5%) | 250.59 tok/s | 18/18 / 0 |
+| **C=8** | **452,102** | 872.23 / 1,048.66 ms | **450.24 / 688.85 ms** | **-48.4% / -34.3%** | 33 (280.3 ms) | **30 (263.0 ms)** | 34.30 s (-4.4%) | **240.56 tok/s (+4.3%)** | **24/24 / 0** |
+
+- **关键结论**：禁止将长冷请求切片塞入短热续写 Pass（`atlas::allow_prefill_peer_pack`）不仅使 `C=4..8` 热 TTFT P50 暴降 **-48.4%～-57.9%**（`C=2..4` P95 降 **-57.3%～-57.4%**），且因为冷请求改为规整 2,048-token 整块前向，**冷 TTFT P50 反而全部提速 4.4%～8.7%**！`C=1..4` 期间同步与异步写盘全部归零；`C=6..8` 是在同一容器内连续累积前序 C1/C2/C4 全部 21 个历史会话超过 8 GiB 后才开始溢写旧会话，全程 63/63 精准召回、0 卡顿、0 Swap、`host_weight_shadow_mib = 0.0`、峰值 Anon `9,597 MiB / 24,576 MiB`（39%）、停机 `3.79 s`。
+
+### 5.2 A/B Matrix 2（16×32K 交错 500K）与极限 Matrix 2-Extreme（32×32K 交错 100 万上下文）
+
+| 指标 | Matrix 2 `v0.2.18` (2 GiB) | **Matrix 2 `v0.2.19` (8 GiB + Pacing)** | A/B 变化 | **Bonus Matrix 2-Extreme `v0.2.19` (32×32K×2 = 100 万活跃集)** |
+|---|---:|---:|---|---:|
+| 完成 / 失败 / Needle 召回 | 48 / 0 / 48/48 | **48 / 0 / 48/48 (100%)** | 零故障、100% 召回 | **64 / 0 / 64/64 (100%)** |
+| 热前缀命中率 | 99.61% | **99.61%** | 保持 | **99.54%**（999,843 / 1,004,447 tok） |
+| 总耗时 / 聚合输出吞吐 | 81.89 s / 40.68 tok/s | **75.68 s / 45.98 tok/s** | **-7.6% 耗时 / +13.0% 吞吐** | 151.03 s / 32.09 tok/s（Prefill 6,653 tok/s） |
+| **热 TTFT P50 / P95** | 2,010.16 / 4,572.99 ms | **1,085.96 / 3,201.97 ms** | **-46.0% / -30.0%** | 1,510.69 / 4,325.36 ms |
+| **Token Gap P99** | 858.71 ms | **394.86 ms** | **-54.0%** | 1,666.09 ms |
+| **≥1s 卡顿次数** | 4 | **1** | **-75.0%** | 15（跨 8 GiB 溢盘 131 async / 90 sync / 23 restores） |
+| **NVMe 磁盘恢复读次数** | 30（max 198.8 ms） | **1（max 104.1 ms）** | **-96.7%** | 23（max 312.8 ms） |
+| NVMe 溢写（Async / Sync） | 95 / 82（207.5 ms） | **62 / 50（193.5 ms）** | **-34.7% / -39.0%** | 131 / 90（998.5 ms max） |
+| 峰值 Anon / Shadow / Swap | 3,437 / 0.0 / 0.0 MiB | **9,584 / 0.066 / 0.0 MiB** | 39% Cgroup，0 Swap | **9,610 / 0.066 / 0.0 MiB**（0 Swap） |
+| *诚实披露权衡*：Gap Max / 单流 Decode P50 / 停机 | 1,302.5 ms / 104.6 tok/s / 3.97 s | **2,125.1 ms / 68.6 tok/s / 33.09 s** | 详见第 5.4 节诚实分析 | 2,072.4 ms / 111.2 tok/s / 25.39 s |
+
+### 5.3 A/B Matrix 3（Qwen4-35B 256K 满载）与双家族 8 路 74 轮编码轨迹
+
+| 负载场景 | 核心指标 | 基线（`v0.2.17/v0.2.18`） | **`v0.2.19` 实测** | A/B 变化 |
+|---|---|---:|---:|---|
+| **Qwen4 Matrix 3 (`C=6`)** | Sync Spill / 热 TTFT P50 | 5 (154.7 ms) / 105.38 ms | **0 (0 ms) / 60.46 ms** | **-100% 同步溢盘 / -42.6% 热 TTFT** |
+| **Qwen4 Matrix 3 (`C=8`, 194K)** | 耗时 / 聚合输出 / 聚合 Prefill | 27.50 s / 54.07 / 7,069 tok/s | **22.14 s / 65.07 / 8,780 tok/s** | **-19.5% / +20.3% / +24.2%** |
+| **Qwen4 Matrix 3 (`C=8`, 194K)** | 冷 TTFT P50 / 热 TTFT P50 | 18.13 s / 406.97 ms | **14.24 s / 334.16 ms** | **-21.5% / -17.9%** |
+| **Qwen4 Matrix 3 (`C=8`, 194K)** | **`ple_read_p99` / `storage_io_status`** | 130.55 ms / `degraded_ple_read_tail` | **20.00 ms / `ok`** | **-84.7% PLE 尾延迟，恢复 `ok`！** |
+| **Qwen4 8 路 74 轮 (`captured_sessions`)** | 耗时 / 吞吐 / 峰值 Anon | 22.54 s / 193.06 tok/s / 3,120 MiB | **19.75 s / 216.55 tok/s / 5,164 MiB** | **+12.2% 吞吐（刷新全项目历史新高）**（注：偶发 1 次 `worst=1,043 ms` 卡顿，`ple_p99=50 ms`） |
+| **Muse 1.5 8 路 74 轮 (`captured_sessions`)** | 耗时 / 吞吐 / Sync Spill / 卡顿 | 35.21 s / 124.62 tok/s / 127 / 8 | **35.73 s / 124.61 tok/s / 82 / 8** | 吞吐持平，同步溢盘次数 **-35.4%**，单次最长同步写等 `1,513 ms` |
+
+### 5.4 诚实披露的权衡、未完全归零项与 `v0.2.20` 演进方向
+
+1. **Matrix 2 单流 Decode P50 变化（`104.6 -> 68.6 tok/s`）与 1 次 `gap_max = 2,125 ms`**：`admission_pacing_limit=1` 将多槽同时抵达的串联冻结拆散为穿插在解码步之间的小步准入，成功将 `gap_p99` 砍半（`-54%`）、`stalls_1s` 从 `4 → 1`、聚合吞吐提升 **+13.0%**、总耗时缩短 **-7.6%**；副作用是被穿插准入的尾波次正在解码的请求总持续时间拉长，压低了单流中位数速率。
+2. **8 GiB 主机缓存的停机刷盘时长**：当 8 GiB 主机缓存全满时，优雅停机 `spill_to_disk()` 需落盘 ~7.8 GiB 镜像，耗时 `21–33 s`（仍在 `--stop-timeout 90` 优雅窗口内，无数据丢失）。
+3. **高换出场景下的同步写等残余（留作 `v0.2.20` 专项重构）**：Muse 1.5 8 路 74 轮（`82` 次 sync spill，最大 `1,513 ms`）与 32×32K 100 万上下文极限轮转（`90` 次 sync spill，最大 `998 ms`）仍会出现前台同步写等，根因在于 `ContextImageStore::evict()` 在单工作线程内同步等待 `finish_write()`（且 `ninfer_context_image_store_test` 锁定了 1 秒同步落盘契约）。下一版本 `v0.2.20` 可在 `ContextImageStore` 中引入独立脱离页环（detached async spill ring）并按需抑制 `anchored > live` 死分支 `PrivateEndpoint` 写盘，从而在不破坏落盘完整性的前提下彻底将在线 `spill_sync_wait` 压至零。

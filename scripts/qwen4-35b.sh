@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Foreground OCI launcher. Docker owns shutdown, with a grace period for flushing images.
 set -euo pipefail
-image=${ATLASINFER_IMAGE:-atlasinfer:0.2.18-sm120a}
+image=${ATLASINFER_IMAGE:-atlasinfer:0.2.19-sm120a}
 models=${ATLASINFER_MODEL_DIR:-$HOME/models/qwen4-35b-a3b-ninfer}
 cache=${ATLASINFER_CACHE_DIR:-$HOME/.cache/atlasinfer/qwen4-35b}
 gpu=${ATLASINFER_GPU_ID:-0}
@@ -10,6 +10,8 @@ admin=${ATLASINFER_ADMIN_PORT:-18091}
 kv_dtype=${ATLASINFER_KV_DTYPE:-rk8v4}
 tier_planner=${ATLASINFER_TIER_PLANNER:-quartet-cost-aware}
 host_cache=${ATLASINFER_HOST_CACHE_MIB:-auto}
+host_cache_max=${ATLASINFER_HOST_CACHE_MAX_MIB:-4096}
+host_cache_reserve=${ATLASINFER_HOST_CACHE_RESERVE_MIB:-6144}
 model=qwen4-35b-a3b-nvfp4.ninfer
 table=Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer
 
@@ -30,7 +32,7 @@ cache=$(cd -- "$cache" && pwd -P)
 [[ -w $cache && $cache != / && $models != / && $cache/ != "$models/"* && $models/ != "$cache/"* ]] ||
   { echo "Provide a separate writable cache directory" >&2; exit 2; }
 if [[ $host_cache == auto ]]; then
-  host_cache_args=(--host-cache-mib auto --host-cache-max-mib 2048 --host-cache-reserve-mib 6144)
+  host_cache_args=(--host-cache-mib auto --host-cache-max-mib "$host_cache_max" --host-cache-reserve-mib "$host_cache_reserve")
 elif [[ $host_cache =~ ^[1-9][0-9]*$ ]]; then
   host_cache_args=(--host-cache-mib "$host_cache")
 else

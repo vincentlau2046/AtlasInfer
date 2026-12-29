@@ -2,7 +2,7 @@
 # Foreground OCI launcher for Meta Muse Glimmer 1.5 30B NVFP4 on a single Blackwell GPU.
 # Docker owns shutdown, with a grace period for flushing context images.
 set -euo pipefail
-image=${ATLASINFER_IMAGE:-atlasinfer:0.2.18-sm120a}
+image=${ATLASINFER_IMAGE:-atlasinfer:0.2.19-sm120a}
 models=${ATLASINFER_MODEL_DIR:-$HOME/models/muse-glimmer-1.5-nvfp4}
 cache=${ATLASINFER_CACHE_DIR:-$HOME/.cache/atlasinfer/muse-glimmer-1.5}
 gpu=${ATLASINFER_GPU_ID:-0}
@@ -10,6 +10,8 @@ data=${ATLASINFER_DATA_PORT:-18090}
 admin=${ATLASINFER_ADMIN_PORT:-18091}
 tier_planner=${ATLASINFER_TIER_PLANNER:-quartet-cost-aware}
 host_cache=${ATLASINFER_HOST_CACHE_MIB:-auto}
+host_cache_max=${ATLASINFER_HOST_CACHE_MAX_MIB:-8192}
+host_cache_reserve=${ATLASINFER_HOST_CACHE_RESERVE_MIB:-8192}
 model_file=${ATLASINFER_MODEL_FILE:-Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer}
 model_id=${ATLASINFER_MODEL_ID:-muse-glimmer-1.5-30b-nvfp4}
 vision=${ATLASINFER_VISION:-0}
@@ -30,7 +32,7 @@ cache=$(cd -- "$cache" && pwd -P)
 [[ -w $cache && $cache != / && $models != / && $cache/ != "$models/"* && $models/ != "$cache/"* ]] ||
   { echo "Provide a separate writable cache directory" >&2; exit 2; }
 if [[ $host_cache == auto ]]; then
-  host_cache_args=(--host-cache-mib auto --host-cache-max-mib 2048 --host-cache-reserve-mib 6144)
+  host_cache_args=(--host-cache-mib auto --host-cache-max-mib "$host_cache_max" --host-cache-reserve-mib "$host_cache_reserve")
 elif [[ $host_cache =~ ^[1-9][0-9]*$ ]]; then
   host_cache_args=(--host-cache-mib "$host_cache")
 else

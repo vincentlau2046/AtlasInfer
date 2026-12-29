@@ -42,6 +42,7 @@
 #include "runtime/contract/lookup_draft.h"
 #include "runtime/contract/rope_scaling.h"
 #include "runtime/engine/bad_words_rewind.h"
+#include "runtime/engine/atlas/concurrency_policy.h"
 #include "runtime/engine/atlas/specstitch_traits.h"
 #include "runtime/engine/atlas/storage_cache_advisor.h"
 #include "runtime/engine/context_image_store.h"
@@ -382,6 +383,7 @@ struct SequenceCore<Instance>::Impl {
     const ThinkStitchPolicy think_stitch;
     const std::uint32_t specstitch_chunk_tokens;
     const std::uint32_t specstitch_min_tokens;
+    const std::uint32_t admission_batch;
 
     struct SpecStitchJob {
         std::uint32_t slot = 0;
@@ -504,6 +506,7 @@ struct SequenceCore<Instance>::Impl {
           think_stitch(options.think_stitch),
           specstitch_chunk_tokens(options.specstitch_chunk_tokens),
           specstitch_min_tokens(options.specstitch_min_tokens),
+          admission_batch(options.admission_batch),
           slots(i.executor->options().sequences),
           decode_rounds_per_prefill(
               options.decode_rounds_per_prefill != 0
@@ -1497,6 +1500,13 @@ struct SequenceCore<Instance>::Impl {
 
     // Moves queued requests into free sequences; returns whether a request left the queue.
     bool admit() {
+        std::uint32_t active_decoding = 0;
+        for (const Slot& slot : slots) {
+            if (slot.request && slot.request->decoding) { ++active_decoding; }
+        }
+        const std::uint32_t pace_limit =
+            atlas::admission_pacing_limit(admission_batch, active_decoding);
+        std::uint32_t admitted = 0;
         bool moved = false;
         for (;;) {
             std::optional<std::uint32_t> best;
@@ -1537,6 +1547,7 @@ struct SequenceCore<Instance>::Impl {
             }
             try {
                 begin(request, *best);
+                if (pace_limit != 0U && ++admitted >= pace_limit) { return true; }
             } catch (...) {
                 const std::exception_ptr error = std::current_exception();
                 // The requests that hold a slot end with the round; this one may not hold one yet.
@@ -2453,6 +2464,8 @@ struct SequenceCore<Instance>::Impl {
             return std::any_of(packed.begin(), packed.end(),
                                [&](const Packed& p) { return waiting_for(r, *p.request); });
         };
+        const std::uint32_t lead_remaining =
+            static_cast<std::uint32_t>(lead->prompt_tokens.size()) - lead->prefilled;
         for (const auto& request : candidates) {
             if (chunk - total < kMinSharedPiece) { break; }
             if (shares_store(*request)) { continue; }
@@ -2466,6 +2479,9 @@ struct SequenceCore<Instance>::Impl {
             if (!n) { continue; }
             const auto left = static_cast<std::uint32_t>(request->prompt_tokens.size()) -
                               request->prefilled;
+            if (!atlas::allow_prefill_peer_pack(lead_remaining, left, total, *n, chunk)) {
+                continue;
+            }
             if (*n > chunk - total) {
                 // Only a step that does not end its prompt is cut to the room left.
                 if (*n == left) { continue; }

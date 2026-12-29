@@ -1,6 +1,6 @@
 # Meta Muse Glimmer 1.5 30B NVFP4 部署与配置指南
 
-本指南覆盖 `AtlasInfer 0.2.17` 在单卡 32 GB NVIDIA Blackwell（RTX 5090 / 5090 D）与 24 GiB 容器内存上限下运行 **Meta Muse Glimmer 1.5 30B NVFP4** 的模型准备、精度-性能权衡及运行时调优。
+本指南覆盖 `AtlasInfer 0.2.19` 在单卡 32 GB NVIDIA Blackwell（RTX 5090 / 5090 D）与 24 GiB 容器内存上限下运行 **Meta Muse Glimmer 1.5 30B NVFP4** 的模型准备、精度-性能权衡及运行时调优。
 
 ## 1. 架构与硬件预算
 
@@ -55,8 +55,8 @@ ATLASINFER_VISION=1 ./scripts/muse-glimmer-1.5.sh
 
 1. **零影子页缓存加载（`--host-weight-policy evict`）**：17.98 GiB v4 文件加载完成即通过 `fdatasync + POSIX_FADV_DONTNEED` 回收 Linux 页缓存，保证 24 GiB Cgroup 下 `host_weight_shadow_mib ≈ 0`、`swap_delta_mib == 0`。
 2. **Quartet-GDS 代价感知淘汰（`--tier-planner quartet-cost-aware`）**：主机/磁盘多层前缀镜像淘汰按复用频次、前缀恢复计算代价与占用字节打分，替代均匀 LRU。
-3. **Read-Priority Yield 与零重叠落盘**：后台异步溢写以 4 MiB 块 `fdatasync + POSIX_FADV_DONTNEED` 零页缓存推进，前台并发恢复读立即让步，保持 `restore_write_overlaps == 0`。
-4. **Cgroup 自适配主机缓存与页下界告警（`--host-cache-mib auto`）**：读取 Cgroup v2 内存硬限自动计算安全主机缓存预算，并在预算低于单快照基线时在 `/v1/status` 发出诊断告警。
+3. **Read-Priority Yield 与零重叠落盘**：后台异步溢写以 4 MiB 块 `sync_file_range(SYNC_FILE_RANGE_WRITE) + POSIX_FADV_DONTNEED` 零页缓存推进，前台并发恢复读立即让步，保持 `restore_write_overlaps == 0`。
+4. **Cgroup 自适配主机缓存与并发保护（`--host-cache-mib auto` + `atlas::concurrency_policy`）**：24 GiB 容器下默认解析为 `8,192 MiB` 主机缓存（保留 `8,192 MiB` 内存裕度，低内存宿主机自动下调），配合短热续写防冷切片预填充保护与活跃解码期准入节流，大幅降低多任务并发热 TTFT 与 NVMe 换回。
 5. **Muse ATEM `to=self` Tool-Gap SpecStitch（`desktop` 档位）**：Muse Glimmer 1.5 采用 ATEM 协议（`<|start|>assistant to=self<|message|>...<|eom|><|start|>assistant to=<tool>...`）。在工具调用间隙、低并发空闲窗口，引擎基于 O(1) 显存快照（含 39 层滑窗环）后台预缝合剔除 `to=self` 推理段的干净上下文 `CP_clean`，下轮工具回传直接复用。
 6. **运行期不变式自愈（`--recover-invariant-failures`）**：默认开启，防范长序列高并发下的异常数值污染单槽并避免整进程崩溃。
 

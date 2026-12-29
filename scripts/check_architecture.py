@@ -82,6 +82,7 @@ def check_sequence_core_no_model_hardcoding() -> list[str]:
 def check_atlas_extension_parity() -> list[str]:
     violations: list[str] = []
     required_headers = (
+        "src/runtime/engine/atlas/concurrency_policy.h",
         "src/runtime/engine/atlas/specstitch_traits.h",
         "src/runtime/engine/atlas/storage_cache_advisor.h",
     )
@@ -98,8 +99,15 @@ def check_atlas_extension_parity() -> list[str]:
             violations.append(f"[G3] {core_rel} missing include for atlas/storage_cache_advisor.h")
         if "atlas::publish_host_cache_advisory(" not in txt:
             violations.append(f"[G3] {core_rel} does not call atlas::publish_host_cache_advisory()")
+        if 'runtime/engine/atlas/concurrency_policy.h' not in txt:
+            violations.append(f"[G3] {core_rel} missing include for atlas/concurrency_policy.h")
+        if "atlas::admission_pacing_limit(" not in txt:
+            violations.append(f"[G3] {core_rel} does not call atlas::admission_pacing_limit()")
         if "options.tier_planner" not in txt:
             violations.append(f"[G3] {core_rel} does not wire Quartet-GDS options.tier_planner")
+    sc_txt = (ROOT / "src/runtime/engine/sequence_core.cpp").read_text(errors="ignore")
+    if "atlas::allow_prefill_peer_pack(" not in sc_txt:
+        violations.append("[G3] sequence_core.cpp does not call atlas::allow_prefill_peer_pack()")
     return violations
 
 

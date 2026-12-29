@@ -78,7 +78,7 @@ class Release(unittest.TestCase):
                         self.assertNotIn("--host-cache-mib", args)
                     else:
                         self.assertEqual(args[args.index("--host-cache-mib") + 1], "auto")
-                        self.assertEqual(args[args.index("--host-cache-max-mib") + 1], "2048")
+                        self.assertEqual(args[args.index("--host-cache-max-mib") + 1], "4096")
                         self.assertEqual(args[args.index("--host-cache-reserve-mib") + 1], "6144")
             override_env = dict(env, ATLASINFER_PROFILE="persistent", ATLASINFER_KV_DTYPE="nvfp4",
                                 ATLASINFER_TIER_PLANNER="lru-uniform",
@@ -127,6 +127,8 @@ class Release(unittest.TestCase):
                     self.assertEqual(args[args.index("--spec") + 1], "dflash2")
                     self.assertEqual(args[args.index("--draft-tokens") + 1], "7")
                     self.assertEqual(args[args.index("--host-cache-mib") + 1], "auto")
+                    self.assertEqual(args[args.index("--host-cache-max-mib") + 1], "8192")
+                    self.assertEqual(args[args.index("--host-cache-reserve-mib") + 1], "8192")
                     self.assertNotIn("--vision", args)
                     if profile == "balanced":
                         self.assertEqual(args[args.index("--kv-dtype") + 1], "int8")
