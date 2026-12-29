@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Foreground OCI launcher. Docker owns shutdown, with a grace period for flushing images.
 set -euo pipefail
-image=${ATLASINFER_IMAGE:-atlasinfer:qwen4-35b-0.2.15-sm120a}
+image=${ATLASINFER_IMAGE:-atlasinfer:qwen4-35b-0.2.16-sm120a}
 models=${ATLASINFER_MODEL_DIR:-$HOME/models/qwen4-35b-a3b-ninfer}
 cache=${ATLASINFER_CACHE_DIR:-$HOME/.cache/atlasinfer/qwen4-35b}
 gpu=${ATLASINFER_GPU_ID:-0}
@@ -9,6 +9,7 @@ data=${ATLASINFER_DATA_PORT:-18090}
 admin=${ATLASINFER_ADMIN_PORT:-18091}
 kv_dtype=${ATLASINFER_KV_DTYPE:-rk8v4}
 tier_planner=${ATLASINFER_TIER_PLANNER:-quartet-cost-aware}
+host_cache=${ATLASINFER_HOST_CACHE_MIB:-auto}
 model=qwen4-35b-a3b-nvfp4.ninfer
 table=Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer
 
@@ -28,11 +29,19 @@ models=$(cd -- "$models" && pwd -P)
 cache=$(cd -- "$cache" && pwd -P)
 [[ -w $cache && $cache != / && $models != / && $cache/ != "$models/"* && $models/ != "$cache/"* ]] ||
   { echo "Provide a separate writable cache directory" >&2; exit 2; }
+if [[ $host_cache == auto ]]; then
+  host_cache_args=(--host-cache-mib auto --host-cache-max-mib 2048 --host-cache-reserve-mib 6144)
+elif [[ $host_cache =~ ^[1-9][0-9]*$ ]]; then
+  host_cache_args=(--host-cache-mib "$host_cache")
+else
+  echo "ATLASINFER_HOST_CACHE_MIB must be auto or a positive integer (MiB)" >&2
+  exit 2
+fi
 # Keep the persistent and desktop profiles explicit. memory/fixed never read old spill files.
 case "${ATLASINFER_PROFILE:-persistent}" in
-  persistent) tier=(--spec none --host-cache-mib 1024 --disk-kv-path /cache/spill --disk-kv-restore) ;;
-  desktop) tier=(--spec mtp --draft-tokens 4 --lookup-ngram 8 --think-stitch tool-gap-spec --host-cache-mib 1024 --disk-kv-path /cache/spill --disk-kv-restore) ;;
-  memory) tier=(--spec none --host-cache-mib 1024) ;;
+  persistent) tier=(--spec none "${host_cache_args[@]}" --disk-kv-path /cache/spill --disk-kv-restore) ;;
+  desktop) tier=(--spec mtp --draft-tokens 4 --lookup-ngram 8 --think-stitch tool-gap-spec "${host_cache_args[@]}" --disk-kv-path /cache/spill --disk-kv-restore) ;;
+  memory) tier=(--spec none "${host_cache_args[@]}") ;;
   fixed) tier=(--spec none --qwen4-fixed-rows --resting-state-codec fp32 --decode-rounds-per-prefill 32) ;;
   *) echo "ATLASINFER_PROFILE must be persistent, desktop, memory or fixed" >&2; exit 2 ;;
 esac

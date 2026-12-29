@@ -55,8 +55,12 @@ class Bootstrap(unittest.TestCase):
             "model_id": atlasfabric.MODEL,
             "kv_dtype": "rk8v4",
             "tier_planner": "quartet-cost-aware",
+            "host_cache_budget_mib": 2048.0,
             "swap_delta_mib": 0.0,
             "host_weight_shadow_mib": 0.02,
+            "restore_write_overlaps": 0,
+            "ple_read_p99_ms": 1.2,
+            "storage_io_status": "ok",
         }
         with patch.object(atlasfabric, "request", return_value=healthy):
             out = atlasfabric.verify_admin_status(18091)
@@ -66,6 +70,7 @@ class Bootstrap(unittest.TestCase):
             dict(healthy, model_id="other"),
             dict(healthy, swap_delta_mib=1.5),
             dict(healthy, host_weight_shadow_mib=128.0),
+            dict(healthy, restore_write_overlaps=1),
         ):
             with patch.object(atlasfabric, "request", return_value=bad):
                 with self.assertRaises(RuntimeError):

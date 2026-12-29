@@ -49,9 +49,17 @@ def verify_admin_status(admin_port):
     shadow_mib = float(status.get("host_weight_shadow_mib", 0.0))
     if shadow_mib >= 64.0:
         raise RuntimeError(f"host_weight_shadow_mib too high: {shadow_mib}")
+    overlaps = int(status.get("restore_write_overlaps", 0))
+    if overlaps != 0:
+        raise RuntimeError(f"non-zero restore_write_overlaps: {overlaps}")
+    io_status = status.get("storage_io_status", "ok")
+    ple_p99 = float(status.get("ple_read_p99_ms", 0.0))
+    cache_mib = float(status.get("host_cache_budget_mib", 0.0))
     print(
         f"PASS /v1/status state={status['state']} kv={status.get('kv_dtype')} "
-        f"planner={status.get('tier_planner')} shadow={shadow_mib:.3f}MiB swap={swap_mib:.1f}MiB"
+        f"planner={status.get('tier_planner')} host_cache={cache_mib:.0f}MiB "
+        f"shadow={shadow_mib:.3f}MiB swap={swap_mib:.1f}MiB "
+        f"ple_p99={ple_p99:.2f}ms io={io_status}"
     )
     return status
 

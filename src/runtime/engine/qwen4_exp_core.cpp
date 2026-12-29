@@ -21,6 +21,7 @@
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/speculative_round.h"
 #include "ninfer/ops/target_logprobs.h"
+#include "ninfer/storage_io_telemetry.h"
 #include "runtime/contract/draft_sampling.h"
 #include "runtime/contract/execution.h"
 #include "runtime/contract/grammar_masks.h"
@@ -1165,9 +1166,10 @@ struct Qwen4ExpCore::Impl {
             // its sequence ended, what a new request stores first), within a quarter of the
             // budget, pinned now rather than while the request that displaces them waits. Without
             // the memory, the store pins its pages as it needs them.
+            const std::uint64_t single_checkpoint_bytes =
+                Store::page_rounded(i.executor->image_bytes(max_context));
             const std::uint64_t reserve = pin_images_ahead
-                ? std::min<std::uint64_t>(
-                      budget / 4, 2 * Store::page_rounded(i.executor->image_bytes(max_context)))
+                ? std::min<std::uint64_t>(budget / 4, 2 * single_checkpoint_bytes)
                 : 0;
             const std::string profile = profile_name(options);
             auto* executor            = i.executor.get();
@@ -1180,6 +1182,22 @@ struct Qwen4ExpCore::Impl {
                 profile,
                 [executor](std::uint32_t position) { return executor->image_bytes(position); },
                 {});
+            record_storage_host_cache_config(budget, single_checkpoint_bytes);
+            if (budget > 0 && !cache.disk_kv_path.empty()) {
+                const auto bound = compute_page_ownership_bound(
+                    budget, single_checkpoint_bytes, single_checkpoint_bytes);
+                if (bound.advisory != "healthy") {
+                    publish_diagnostic(
+                        diagnostics, DiagnosticLevel::Warning,
+                        "host cache (%llu MiB) is %.*s for full-context checkpoint (%llu MiB; "
+                        "recommended >= %llu MiB, B_sync >= %llu MiB)",
+                        static_cast<unsigned long long>(budget >> 20U),
+                        static_cast<int>(bound.advisory.size()), bound.advisory.data(),
+                        static_cast<unsigned long long>(single_checkpoint_bytes >> 20U),
+                        static_cast<unsigned long long>(bound.recommended_min_bytes >> 20U),
+                        static_cast<unsigned long long>(bound.sync_wait_lower_bound_bytes >> 20U));
+                }
+            }
             lineages.resize(slots.size());
             host_refused = store.pin_reserve();
             cache_file     = cache.hybrid.persistent_file;

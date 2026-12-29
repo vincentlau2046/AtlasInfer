@@ -25,3 +25,7 @@ ninfer_add_test(atlas_tool_loop_guard_test STANDALONE
 ninfer_add_test(atlas_specstitch_clean_turn_test STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_specstitch_clean_turn.cpp"
   LIBRARIES ninfer_core)
+
+ninfer_add_test(atlas_storage_io_telemetry_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_storage_io_telemetry.cpp"
+  LIBRARIES ninfer_core)

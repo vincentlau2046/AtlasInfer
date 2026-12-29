@@ -299,6 +299,7 @@ void check_background_spill(const std::filesystem::path& root) {
     }
     {
         const auto paced_dir = root / "async-paced";
+        ninfer::reset_storage_io_telemetry();
         Store store;
         configure(store, 6, paced_dir, true, "async-paced-profile", true, 512);
         (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 11));
@@ -306,6 +307,9 @@ void check_background_spill(const std::filesystem::path& root) {
         store.spill_to_disk();
         check(on_disk(paced_dir) == 2 && loads(store, a, 100, 11) && loads(store, b, 200, 12),
               "paced background eviction preserves payloads byte for byte");
+        const auto tel = ninfer::snapshot_storage_io_telemetry();
+        check(tel.restore_write_overlaps == 0,
+              "read-priority yield must keep restore_write_overlaps at zero");
     }
     {
         Store store;

@@ -7,11 +7,11 @@
 使用已构建镜像做离线交付时，在构建机执行以下命令，并通过可信渠道分别传递归档和校验值。归档不含模型。
 
 ```bash
-docker save -o atlasinfer-0.2.15.tar atlasinfer:qwen4-35b-0.2.15-sm120a
-sha256sum atlasinfer-0.2.15.tar > atlasinfer-0.2.15.tar.sha256
+docker save -o atlasinfer-0.2.16.tar atlasinfer:qwen4-35b-0.2.16-sm120a
+sha256sum atlasinfer-0.2.16.tar > atlasinfer-0.2.16.tar.sha256
 # 在目标机执行
-sha256sum -c atlasinfer-0.2.15.tar.sha256
-docker load -i atlasinfer-0.2.15.tar
+sha256sum -c atlasinfer-0.2.16.tar.sha256
+docker load -i atlasinfer-0.2.16.tar
 ```
 
 ## 模型准备
@@ -39,7 +39,7 @@ python3.11 tools/atlas/verify_artifact.py --model-dir "$ATLASINFER_MODEL_DIR"
 
 ## 容器与网关
 
-首选 [Docker 启动脚本](../scripts/qwen4-35b.sh)。指定单卡编号 `ATLASINFER_GPU_ID`，可设置 `ATLASINFER_IMAGE` 为本机已加载的完整镜像 ID。通过 `ATLASINFER_DATA_PORT`、`ATLASINFER_ADMIN_PORT`、`ATLASINFER_CACHE_DIR` 更换端口和缓存目录，通过 `ATLASINFER_KV_DTYPE`（默认 `rk8v4`，可显式切回 `nvfp4`）和 `ATLASINFER_TIER_PLANNER`（默认 `quartet-cost-aware`）覆盖 KV 精度与分级调度策略。把脚本以普通用户运行，缓存与模型目录不得嵌套。缓存存放提示词和模型状态，切勿纳入 Git 或镜像。
+首选 [Docker 启动脚本](../scripts/qwen4-35b.sh)。指定单卡编号 `ATLASINFER_GPU_ID`，可设置 `ATLASINFER_IMAGE` 为本机已加载的完整镜像 ID。通过 `ATLASINFER_DATA_PORT`、`ATLASINFER_ADMIN_PORT`、`ATLASINFER_CACHE_DIR` 更换端口和缓存目录，通过 `ATLASINFER_KV_DTYPE`（默认 `rk8v4`，可显式切回 `nvfp4`）、`ATLASINFER_TIER_PLANNER`（默认 `quartet-cost-aware`）和 `ATLASINFER_HOST_CACHE_MIB`（默认 `auto`，在 24 GiB 容器下按页归属与预留策略安全解析为 2048 MiB，亦可显式填正整数 MiB）覆盖默认配置。把脚本以普通用户运行，缓存与模型目录不得嵌套。缓存存放提示词和模型状态，切勿纳入 Git 或镜像。
 
 也提供 [Compose 配置](../compose.yaml)。先构建镜像，再在启用 Compose 的主机运行以下命令。两种启动方式只能选一种。
 
@@ -81,7 +81,18 @@ fixed 限定本次单 GPU、无草稿、纯文本服务配置。每四个预填�
 |---|---|
 | `--prefix-recheck` | Flash-Next 系列的纯文本非草稿请求已部分命中时，在首次预填充前复查更长的可用显存前缀。新增一次查找。 |
 | `--admission-batch 2` | Flash-Next 每轮至多新接收两个请求，取值 1 到 64。保持 FIFO，可能改变批形状、输出和尾延迟。 |
-| `--disk-kv-async` | Linux ContextImageStore 需设置磁盘路径。最多一个后台驱逐写入任务，页仍计入锁页预算。逐块同步后释放已读页，完成后才发布文件。可能竞争 SSD 带宽，恢复和退出仍可能等待。 |
+| `--disk-kv-async` | Linux ContextImageStore 需设置磁盘路径。最多一个后台驱逐写入任务，页仍计入锁页预算。逐块同步后释放已读页，完成后才发布文件；当有磁盘恢复读在途时自动在 4 MiB 块边界让路（`restore_write_overlaps == 0`）。可能竞争 SSD 带宽，恢复和退出仍可能等待。 |
 | `--disk-kv-write-mib-s N` | 仅与 `--disk-kv-async` 组合使用：限制后台写入线程速率（单位 MiB/s，`0` 为不限速），避免后台写盘抢占同期 PLE 直读 NVMe 带宽。不会拖慢同步内联驱逐。 |
 
 组合仅供显式对照，结果见[验证记录](qwen4-validation.md)。如出现抖动，关闭容器并去掉附加参数重启。
+
+## 存储 I/O 可观测性与共享 SSD 运维
+
+管理口 `GET http://127.0.0.1:18091/v1/status` 与 `/metrics` 持续上报运行期存储健康指标，可用于判断尾延迟来自 GPU 还是同盘 SSD 竞争（调用 `POST /admin/metrics/reset` 可清零当前观察窗口）：
+
+- `host_cache_budget_mib` / `host_cache_advisory` / `sync_wait_lower_bound_mib`：当前主机缓存预算及按页归属下界给出的健康度（`healthy` / `tight` / `undersized`）。
+- `ple_read_p50_ms` / `ple_read_p99_ms` / `ple_read_max_ms`：解码路径小批 PLE `O_DIRECT` 直读延迟分位。
+- `spill_sync_wait_ms_max` / `spill_read_yields` / `restore_write_overlaps`：同步写盘等待峰值、异步写盘向恢复读让路次数及读写重叠计数（正常恒为 `0`）。
+- `storage_io_status`：正常为 `ok`；当解码 PLE P99 超过 `25 ms` 报 `degraded_ple_read_tail`，同步写盘等待峰值超过 `500 ms` 报 `degraded_spill_wait`。
+
+若宿主机同盘存在备份、构建或其他重写入容器导致 `degraded_ple_read_tail`，建议在宿主机通过 Linux Cgroup v2 `io.max` 限制其他重写入容器的写带宽，或将 `ATLASINFER_CACHE_DIR` 与模型文件拆放到不同 NVMe 设备。

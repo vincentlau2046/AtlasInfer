@@ -1,6 +1,7 @@
 #include "models/qwen4_exp/ngram_table.h"
 #include "core/file_read_error.h"
 #include "core/host_memory.h"
+#include "ninfer/storage_io_telemetry.h"
 
 #include <algorithm>
 #include <bit>
@@ -1076,8 +1077,17 @@ void NgramTableReader::submit(std::span<const std::uint64_t> row_ids, std::span<
         misses_.resize(kept);
     }
     if (misses_.empty()) { return; }
+    last_io_ns_.store(0, std::memory_order_relaxed);
     if (queue_) {
-        pool_->start(1, [this](std::size_t) { queue_->read(reads_); });
+        pool_->start(1, [this](std::size_t) {
+            const auto io_t0 = std::chrono::steady_clock::now();
+            queue_->read(reads_);
+            const auto io_ns = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - io_t0)
+                    .count());
+            last_io_ns_.store(io_ns, std::memory_order_relaxed);
+        });
         return;
     }
     // Groups of rows, a few per thread, so a prompt chunk's thousands of rows share the threads
@@ -1085,12 +1095,21 @@ void NgramTableReader::submit(std::span<const std::uint64_t> row_ids, std::span<
     const std::size_t groups = std::min<std::size_t>(misses_.size(), 4 * options_.depth);
     const std::size_t per    = (misses_.size() + groups - 1) / groups;
     pool_->start(groups, [this, per](std::size_t group) {
+        const auto io_t0            = std::chrono::steady_clock::now();
         const std::size_t row_bytes = layout_.row_bytes;
         const std::size_t end       = std::min(misses_.size(), (group + 1) * per);
         for (std::size_t m = group * per; m < end; ++m) {
             const std::size_t i = misses_[m];
             read(batch_ids_[i] * row_bytes, batch_out_.data() + i * row_bytes, row_bytes);
         }
+        const auto io_ns = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - io_t0)
+                .count());
+        std::uint64_t cur = last_io_ns_.load(std::memory_order_relaxed);
+        while (io_ns > cur &&
+               !last_io_ns_.compare_exchange_weak(cur, io_ns, std::memory_order_relaxed,
+                                                  std::memory_order_relaxed)) {}
     });
 }
 
@@ -1122,6 +1141,9 @@ void NgramTableReader::wait() {
     batches_.fetch_add(1, std::memory_order_relaxed);
     latency_ns_.fetch_add(nanoseconds, std::memory_order_relaxed);
     histogram_[latency_bucket(nanoseconds)].fetch_add(1, std::memory_order_relaxed);
+    if (!failure && options_.residency != NgramResidency::Ram && !misses_.empty()) {
+        record_ple_direct_read_ns(last_io_ns_.load(std::memory_order_relaxed), misses_.size());
+    }
     if (failure) {
         if (lookahead_) { lookahead_->discard(); }
         std::rethrow_exception(failure);

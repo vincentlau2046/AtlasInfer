@@ -1,6 +1,6 @@
 # AtlasInfer
 
-AtlasInfer 0.2.15 用一张 NVIDIA GPU 为本机应用和 Coding Agent 提供 OpenAI Chat Completions 与 Anthropic Messages 接口。当前容器配置验证于 **Linux x86_64、RTX 5090 D 32 GB、Qwen4-35B-A3B NVFP4 文本推理**。默认每请求 32,768 tokens，最多 8 路并发，默认高精度旋转 8-bit KV（`rk8v4`）与代价感知多层调度（`quartet-cost-aware`）。其他模型和硬件不在本次验收范围。Muse Glimmer 1.5 尚未适配。
+AtlasInfer 0.2.16 用一张 NVIDIA GPU 为本机应用和 Coding Agent 提供 OpenAI Chat Completions 与 Anthropic Messages 接口。当前容器配置验证于 **Linux x86_64、RTX 5090 D 32 GB、Qwen4-35B-A3B NVFP4 文本推理**。默认每请求 32,768 tokens，最多 8 路并发，默认高精度旋转 8-bit KV（`rk8v4`）、代价感知多层调度（`quartet-cost-aware`）、Cgroup 自适配主机缓存（`--host-cache-mib auto`，24 GiB 容器上限 2 GiB）以及运行期存储 I/O 遥测。其他模型和硬件不在本次验收范围。Muse Glimmer 1.5 尚未适配。
 
 版本策略固定在 **0.2.x**，后续只递增 patch 位。版本以 [ORIGIN.json](ORIGIN.json) 为准。
 
@@ -16,7 +16,7 @@ export ATLASINFER_MODEL_DIR="$HOME/models/qwen4-35b-a3b-ninfer"
 ./scripts/qwen4-35b.sh
 ```
 
-启动前按[模型准备说明](docs/qwen4-deployment.md)放好两个 v3 文件。镜像标签为 `atlasinfer:qwen4-35b-0.2.15-sm120a`。模型只读挂载，缓存留在宿主机，启动脚本仅使用本地镜像。准备好两个构建缓存镜像后可用 `./scripts/build-image.sh --offline`。本版本未发布公共镜像或 pip 包。
+启动前按[模型准备说明](docs/qwen4-deployment.md)放好两个 v3 文件。镜像标签为 `atlasinfer:qwen4-35b-0.2.16-sm120a`。模型只读挂载，缓存留在宿主机，启动脚本仅使用本地镜像。准备好两个构建缓存镜像后可用 `./scripts/build-image.sh --offline`。本版本未发布公共镜像或 pip 包。
 
 另开终端验收服务，`/readyz` 在加载期间返回 503。Python 3.11 仅用于以下检查及配置工具。
 
@@ -33,9 +33,9 @@ curl -fsS http://127.0.0.1:18091/v1/status
 
 启动脚本提供四个收敛配置（`ATLASINFER_PROFILE`），切换前先停止现有实例：
 
-- `persistent`（默认）：跨重启持久化磁盘 KV 恢复 + 1 GiB 主机缓存 + `rk8v4` + `quartet-cost-aware`，面向多路常驻服务。
+- `persistent`（默认）：跨重启持久化磁盘 KV 恢复 + 自适配主机缓存（24 GiB 容器默认解析为 2 GiB）+ `rk8v4` + `quartet-cost-aware`，面向多路常驻服务。
 - `desktop`：在 `persistent` 基础上开启 MTP 4-token 推测解码、8-gram 上下文草稿与工具间隔思考缝合（`--think-stitch tool-gap-spec`），面向单用户低并发桌面 Coding Agent 交互提速。
-- `memory`：仅保留 1 GiB 主机缓存与显存前缀树，不读写磁盘缓存，避免磁盘 I/O 竞争。
+- `memory`：仅保留自适配主机缓存与显存前缀树，不读写磁盘缓存，避免磁盘 I/O 竞争。
 - `fixed`：纯文本贪心解码复现模式（`--qwen4-fixed-rows` + FP32 循环状态快照），隔离批形状漂移。
 
 参见[适用范围和取舍](docs/qwen4-deployment.md)。

@@ -1,4 +1,5 @@
 #include "serve/model_registry.h"
+#include "ninfer/storage_io_telemetry.h"
 
 #include <algorithm>
 #include <exception>
@@ -320,6 +321,7 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
         done.failed = false;
         done.last_error.clear();
         done.last_used = done.loaded_at = Clock::now();
+        ninfer::reset_storage_io_telemetry();
         publish_locked(index);
         return;
     }

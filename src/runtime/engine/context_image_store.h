@@ -28,6 +28,7 @@
 #include "ninfer/base.h"
 #include "ninfer/engine_options.h"
 #include "ninfer/kv_cache_storage.h"
+#include "ninfer/storage_io_telemetry.h"
 #include "ninfer/observability/execution.h"
 #include "ninfer/tier_planner_policy.h"
 #include "runtime/engine/diagnostics.h"
@@ -912,7 +913,13 @@ private:
                     finish_spill();
                 } else if (ready == job.released) {
                     const auto start = timestamp();
+                    const auto wait_t0 = std::chrono::steady_clock::now();
                     job.ready.wait(ready, std::memory_order_acquire);
+                    const auto wait_ns = static_cast<std::uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - wait_t0)
+                            .count());
+                    record_spill_sync_wait_ns(wait_ns);
                     interval("wait_page", start, bytes);
                 } else {
                     // No further reads of this vector element. Only this thread runs page
@@ -1166,6 +1173,10 @@ private:
             const std::uint64_t len = std::min<std::uint64_t>(kPageBytes, image.bytes - at);
             for (std::uint64_t off = 0; ok && off < len; off += kPacedWriteChunk) {
                 const std::uint64_t chunk = std::min<std::uint64_t>(kPacedWriteChunk, len - off);
+                if (ready != nullptr) {
+                    yield_spill_writer_for_restore_reads();
+                    record_spill_write_chunk_overlap_check();
+                }
                 if (!write_all(base + off, static_cast<std::size_t>(chunk))) {
                     ok = false;
                     break;
@@ -1197,7 +1208,19 @@ private:
             ok = ::fdatasync(fd) == 0;
             (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
         }
-        return ::close(fd) == 0 && ok;
+        const bool closed = ::close(fd) == 0 && ok;
+        if (closed) {
+            if (ready != nullptr) {
+                record_spill_async_completed();
+            } else {
+                const auto elapsed_ns = static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count());
+                record_spill_sync_wait_ns(elapsed_ns);
+            }
+        }
+        return closed;
     }
 #endif
 
@@ -1318,6 +1341,8 @@ private:
         image.pages = take_pages(image.bytes);
         if (image.pages.empty()) { return false; }
         if (sync_) { sync_(); }
+        StorageRestoreReadGuard restore_guard;
+        const auto read_t0    = std::chrono::steady_clock::now();
         const auto read_start = timestamp();
         std::ifstream in(image.file, std::ios::binary);
         Image head;
@@ -1328,6 +1353,11 @@ private:
             give_back(image);
             return false;
         }
+        const auto read_ns = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - read_t0)
+                .count());
+        record_restore_read_ns(read_ns);
         interval("file", read_start, image.bytes);
 #if defined(__linux__)
         in.close();

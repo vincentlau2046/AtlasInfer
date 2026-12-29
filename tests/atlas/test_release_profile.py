@@ -67,11 +67,25 @@ class Release(unittest.TestCase):
                     if profile == "fixed":
                         self.assertEqual(args[args.index("--resting-state-codec") + 1], "fp32")
                         self.assertEqual(args[args.index("--decode-rounds-per-prefill") + 1], "32")
+                        self.assertNotIn("--host-cache-mib", args)
+                    else:
+                        self.assertEqual(args[args.index("--host-cache-mib") + 1], "auto")
+                        self.assertEqual(args[args.index("--host-cache-max-mib") + 1], "2048")
+                        self.assertEqual(args[args.index("--host-cache-reserve-mib") + 1], "6144")
             override_env = dict(env, ATLASINFER_PROFILE="persistent", ATLASINFER_KV_DTYPE="nvfp4",
-                                ATLASINFER_TIER_PLANNER="lru-uniform")
+                                ATLASINFER_TIER_PLANNER="lru-uniform",
+                                ATLASINFER_HOST_CACHE_MIB="1024")
             proc = subprocess.run(["bash", ROOT / "scripts/qwen4-35b.sh"], env=override_env,
                                   text=True, capture_output=True)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             override_args = proc.stdout.splitlines()
             self.assertEqual(override_args[override_args.index("--kv-dtype") + 1], "nvfp4")
             self.assertEqual(override_args[override_args.index("--tier-planner") + 1], "lru-uniform")
+            self.assertEqual(override_args[override_args.index("--host-cache-mib") + 1], "1024")
+            self.assertNotIn("--host-cache-max-mib", override_args)
+            bad_cache = subprocess.run(
+                ["bash", ROOT / "scripts/qwen4-35b.sh"],
+                env=dict(env, ATLASINFER_PROFILE="persistent", ATLASINFER_HOST_CACHE_MIB="0"),
+                text=True, capture_output=True,
+            )
+            self.assertNotEqual(bad_cache.returncode, 0)

@@ -160,6 +160,7 @@ private:
     std::span<const std::uint64_t> batch_ids_;
     std::span<std::uint8_t> batch_out_;
     std::chrono::steady_clock::time_point batch_start_;
+    std::atomic<std::uint64_t> last_io_ns_{0};
     bool pending_ = false;
 
     std::atomic<std::uint64_t> rows_{0}, resident_hits_{0}, batches_{0}, latency_ns_{0};

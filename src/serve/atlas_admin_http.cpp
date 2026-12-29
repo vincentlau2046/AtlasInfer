@@ -3,6 +3,7 @@
 #include "artifact/host_weight_evictor.h"
 #include "ninfer/host_memory_policy.h"
 #include "ninfer/kv_policy.h"
+#include "ninfer/storage_io_telemetry.h"
 #include "ninfer/think_stitch_policy.h"
 #include "serve/tool_loop_guard.h"
 #include "ninfer/tier_planner_policy.h"
@@ -77,6 +78,7 @@ std::uint64_t current_atlas_metrics_window_id() noexcept {
 }
 
 std::uint64_t reset_atlas_metrics_window() noexcept {
+    ninfer::reset_storage_io_telemetry();
     return g_metrics_window_id.fetch_add(1, std::memory_order_acq_rel) + 1;
 }
 
@@ -98,8 +100,9 @@ nlohmann::json build_atlas_status_json(
     const LoadCapacity* capacity,
     const LoadSample* sample,
     std::span<const ninfer::GpuReading> gpus) {
-    const auto host_acc = ninfer::snapshot_host_residency_accounting();
-    const auto cg       = ninfer::artifact::read_cgroup_v2_memory();
+    const auto host_acc    = ninfer::snapshot_host_residency_accounting();
+    const auto cg          = ninfer::artifact::read_cgroup_v2_memory();
+    const auto storage_tel = ninfer::snapshot_storage_io_telemetry();
 
     const std::uint32_t kv_total = capacity ? capacity->kv_capacity_tokens : 0U;
     const std::uint32_t active   = sample ? sample->stats.running_requests : 0U;
@@ -154,6 +157,23 @@ nlohmann::json build_atlas_status_json(
         {"peak_cgroup_anon_mib", bytes_to_mib(host_acc.peak_cgroup_anon_bytes)},
         {"cgroup_file_mib", bytes_to_mib(cg.file_bytes)},
         {"swap_delta_mib", bytes_to_mib(host_acc.swap_delta_bytes)},
+        {"host_cache_budget_mib", bytes_to_mib(storage_tel.host_cache_budget_bytes)},
+        {"host_cache_advisory", std::string(storage_tel.host_cache_advisory)},
+        {"sync_wait_lower_bound_mib", bytes_to_mib(storage_tel.sync_wait_lower_bound_bytes)},
+        {"ple_read_batches", storage_tel.ple_read_batches},
+        {"ple_decode_read_batches", storage_tel.ple_decode_read_batches},
+        {"ple_read_p50_ms", storage_tel.ple_read_p50_ms},
+        {"ple_read_p99_ms", storage_tel.ple_read_p99_ms},
+        {"ple_read_max_ms", storage_tel.ple_read_max_ms},
+        {"spill_sync_count", storage_tel.spill_sync_count},
+        {"spill_sync_wait_ms_max", storage_tel.spill_sync_wait_ms_max},
+        {"spill_async_count", storage_tel.spill_async_count},
+        {"spill_read_yields", storage_tel.spill_read_yields},
+        {"restore_read_count", storage_tel.restore_read_count},
+        {"restore_read_ms_max", storage_tel.restore_read_ms_max},
+        {"restore_write_overlaps", storage_tel.restore_write_overlaps},
+        {"storage_io_status", std::string(storage_tel.storage_io_status)},
+        {"storage_io_degraded", storage_tel.storage_io_degraded},
         {"metrics_window_id", current_atlas_metrics_window_id()},
     };
     return j;
@@ -455,6 +475,40 @@ void append_atlas_prometheus_metrics(
     append_prom_gauge(out, "atlas_host_swap_delta_bytes",
                       "Swap usage delta since process baseline in bytes.",
                       static_cast<double>(host_acc.swap_delta_bytes));
+
+    const auto storage_tel = ninfer::snapshot_storage_io_telemetry();
+    append_prom_gauge(out, "atlas_host_cache_budget_bytes",
+                      "Resolved ContextImageStore pinned host cache budget in bytes.",
+                      static_cast<double>(storage_tel.host_cache_budget_bytes));
+    append_prom_gauge(out, "atlas_host_cache_sync_lower_bound_bytes",
+                      "Analytical page-ownership minimum synchronous spill bytes before first read.",
+                      static_cast<double>(storage_tel.sync_wait_lower_bound_bytes));
+    out += "# HELP atlas_ple_direct_read_latency_ms Decode-path PLE direct/disk read batch latency in milliseconds.\n";
+    out += "# TYPE atlas_ple_direct_read_latency_ms gauge\n";
+    out += "atlas_ple_direct_read_latency_ms{quantile=\"0.5\"} " +
+           std::to_string(storage_tel.ple_read_p50_ms) + "\n";
+    out += "atlas_ple_direct_read_latency_ms{quantile=\"0.99\"} " +
+           std::to_string(storage_tel.ple_read_p99_ms) + "\n";
+    out += "atlas_ple_direct_read_latency_ms{quantile=\"max\"} " +
+           std::to_string(storage_tel.ple_read_max_ms) + "\n";
+    append_prom_gauge(out, "atlas_ple_direct_read_batches_total",
+                      "Total PLE direct/disk read batches completed in the current metrics window.",
+                      static_cast<double>(storage_tel.ple_read_batches));
+    append_prom_gauge(out, "atlas_spill_sync_wait_ms_total",
+                      "Total synchronous checkpoint spill write or page-reclaim wait time in ms.",
+                      storage_tel.spill_sync_wait_ms_total);
+    append_prom_gauge(out, "atlas_spill_sync_wait_ms_max",
+                      "Maximum single synchronous checkpoint spill write or wait duration in ms.",
+                      storage_tel.spill_sync_wait_ms_max);
+    append_prom_gauge(out, "atlas_spill_read_yields_total",
+                      "Total times async checkpoint spill writer yielded to an active restore read.",
+                      static_cast<double>(storage_tel.spill_read_yields));
+    append_prom_gauge(out, "atlas_restore_write_overlaps_total",
+                      "Total 4 MiB async spill chunks that overlapped an active disk restore read.",
+                      static_cast<double>(storage_tel.restore_write_overlaps));
+    append_prom_gauge(out, "atlas_storage_io_degraded",
+                      "Whether runtime storage I/O telemetry indicates SSD contention or overlap (0=ok, 1=degraded).",
+                      storage_tel.storage_io_degraded ? 1.0 : 0.0);
 
     if (!gpus.empty() && gpus[0].memory_used_bytes && gpus[0].memory_total_bytes) {
         const std::uint64_t used  = *gpus[0].memory_used_bytes;
