@@ -3,7 +3,7 @@
 # 24 GiB Cgroup ceiling, and host loopback-only dual-port bindings (127.0.0.1:18090 / :18091).
 services:
   atlasinfer-muse:
-    image: ${ATLASINFER_IMAGE:-atlasinfer:0.2.17-sm120a}
+    image: ${ATLASINFER_IMAGE:-atlasinfer:0.2.18-sm120a}
     build:
       context: .
       args:

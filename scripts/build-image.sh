@@ -4,7 +4,7 @@ set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
-tag="atlasinfer:0.2.17-sm120a"
+tag="atlasinfer:0.2.18-sm120a"
 archs="120a"
 offline=0
 run_unit_tests=0
@@ -24,6 +24,10 @@ while [[ $# -gt 0 ]]; do
 done
 
 mkdir -p third_party/media-sources
+
+if command -v python3 >/dev/null 2>&1 && [[ -f scripts/check_architecture.py ]]; then
+  python3 scripts/check_architecture.py
+fi
 
 build_cmd=(docker buildx build --load)
 if ! docker buildx version >/dev/null 2>&1; then

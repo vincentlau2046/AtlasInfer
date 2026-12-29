@@ -42,6 +42,8 @@
 #include "runtime/contract/lookup_draft.h"
 #include "runtime/contract/rope_scaling.h"
 #include "runtime/engine/bad_words_rewind.h"
+#include "runtime/engine/atlas/specstitch_traits.h"
+#include "runtime/engine/atlas/storage_cache_advisor.h"
 #include "runtime/engine/context_image_store.h"
 #include "runtime/engine/prompt_scores.h"
 #include "runtime/engine/session_slots.h"
@@ -381,15 +383,15 @@ struct SequenceCore<Instance>::Impl {
     const std::uint32_t specstitch_chunk_tokens;
     const std::uint32_t specstitch_min_tokens;
 
-    struct MuseSpecStitchJob {
+    struct SpecStitchJob {
         std::uint32_t slot = 0;
         std::vector<TokenId> anchor;
         std::vector<TokenId> suffix;
         std::size_t cursor = 0;
         bool restored      = false;
     };
-    std::deque<MuseSpecStitchJob> muse_stitch_queue;
-    std::unordered_set<std::string> muse_stitch_digests;
+    std::deque<SpecStitchJob> specstitch_queue;
+    std::unordered_set<std::string> specstitch_digests;
 
     mutable std::mutex queue_mutex;
     std::condition_variable queue_cv;
@@ -559,22 +561,8 @@ struct SequenceCore<Instance>::Impl {
                 profile,
                 [executor](std::uint32_t position) { return executor->image_bytes(position); },
                 [executor] { CUDA_CHECK(ninfer::wait_for_stream(executor->head_stream())); });
-            record_storage_host_cache_config(budget, single_checkpoint_bytes);
-            if (budget > 0 && !cache.disk_kv_path.empty()) {
-                const auto bound = compute_page_ownership_bound(
-                    budget, single_checkpoint_bytes, single_checkpoint_bytes);
-                if (bound.advisory != "healthy") {
-                    publish_diagnostic(
-                        diagnostics, DiagnosticLevel::Warning,
-                        "host cache (%llu MiB) is %.*s for full-context checkpoint (%llu MiB; "
-                        "recommended >= %llu MiB, B_sync >= %llu MiB)",
-                        static_cast<unsigned long long>(budget >> 20U),
-                        static_cast<int>(bound.advisory.size()), bound.advisory.data(),
-                        static_cast<unsigned long long>(single_checkpoint_bytes >> 20U),
-                        static_cast<unsigned long long>(bound.recommended_min_bytes >> 20U),
-                        static_cast<unsigned long long>(bound.sync_wait_lower_bound_bytes >> 20U));
-                }
-            }
+            atlas::publish_host_cache_advisory(budget, single_checkpoint_bytes,
+                                               !cache.disk_kv_path.empty(), diagnostics);
             lineages.resize(slots.size());
             host_refused = store.pin_reserve();
             if (pin_images_ahead) {
@@ -922,7 +910,7 @@ struct SequenceCore<Instance>::Impl {
                 std::unique_lock lock(queue_mutex);
                 const auto ready = [&] {
                     return stopping || !pending.empty() || any_active() ||
-                           session.tasks.pending() || !muse_stitch_queue.empty();
+                           session.tasks.pending() || !specstitch_queue.empty();
                 };
                 if (!ready() && pin_images_ahead && store.pins_ahead() &&
                     !queue_cv.wait_for(lock, Store::kPinAheadGrace, ready)) {
@@ -932,7 +920,7 @@ struct SequenceCore<Instance>::Impl {
                 }
                 queue_cv.wait(lock, ready);
                 if (stopping) {
-                    muse_stitch_queue.clear();
+                    specstitch_queue.clear();
                     session.tasks.close(lock);
                     auto waiting = std::move(pending);
                     pending.clear();
@@ -965,14 +953,14 @@ struct SequenceCore<Instance>::Impl {
                     }
                     publish_stats();
                 }
-                if (!any_active() && !muse_stitch_queue.empty()) {
+                if (!any_active() && !specstitch_queue.empty()) {
                     bool foreground_waiting = false;
                     {
                         std::lock_guard lock(queue_mutex);
                         foreground_waiting = !pending.empty() || stopping;
                     }
                     if (!foreground_waiting) {
-                        step_muse_specstitch();
+                        step_specstitch();
                         publish_stats();
                         continue;
                     }
@@ -1654,9 +1642,9 @@ struct SequenceCore<Instance>::Impl {
         slot.request    = request;
         slot.last_used  = ++use_clock;
         slot.disposable = r.disposable;
-        if (reused > 0 && !muse_stitch_digests.empty()) {
+        if (reused > 0 && !specstitch_digests.empty()) {
             const std::span<const TokenId> matched(r.prompt_tokens.data(), reused);
-            if (muse_stitch_digests.contains(session_digest(matched))) {
+            if (specstitch_digests.contains(session_digest(matched))) {
                 record_specstitch_hit();
             }
         }
@@ -2170,14 +2158,14 @@ struct SequenceCore<Instance>::Impl {
             result.slot           = static_cast<std::int32_t>(r.slot);
             result.session_digest = session_digest(held.fed);
         }
-        if constexpr (std::is_same_v<Instance, MuseGlimmerInstance>) {
-            maybe_enqueue_muse_specstitch(r, held, result);
+        if constexpr (atlas::SpecStitchTraits<Instance>::kSupported) {
+            maybe_enqueue_specstitch(r, held, result);
         }
         complete(request, std::move(result));
     }
 
-    void maybe_enqueue_muse_specstitch(const Request& r, const Slot& held,
-                                       const GenerationResult& result) {
+    void maybe_enqueue_specstitch(const Request& r, const Slot& held,
+                                  const GenerationResult& result) {
         if (think_stitch != ThinkStitchPolicy::ToolGapSpec || !reuse_prefixes || !r.reusable ||
             !r.media.empty() || result.reasoning_tokens == 0 ||
             result.generated_token_ids.empty()) {
@@ -2204,7 +2192,8 @@ struct SequenceCore<Instance>::Impl {
         for (const TokenId tok : result.generated_token_ids) {
             raw_gen.append(instance.frontend.token_bytes(tok));
         }
-        const std::string clean_text = build_muse_specstitch_clean_turn_text(raw_gen);
+        const std::string clean_text =
+            atlas::SpecStitchTraits<Instance>::build_clean_turn_text(raw_gen);
         if (clean_text.empty()) { return; }
         std::vector<TokenId> suffix = instance.frontend.tokenize_text(clean_text, true);
         const std::uint32_t min_len = result.tool_calls.empty()
@@ -2214,8 +2203,8 @@ struct SequenceCore<Instance>::Impl {
             held.anchor.size() + suffix.size() >= static_cast<std::size_t>(max_context)) {
             return;
         }
-        if (muse_stitch_queue.size() >= 8U) { muse_stitch_queue.pop_front(); }
-        muse_stitch_queue.push_back(MuseSpecStitchJob{
+        if (specstitch_queue.size() >= 8U) { specstitch_queue.pop_front(); }
+        specstitch_queue.push_back(SpecStitchJob{
             .slot     = r.slot,
             .anchor   = held.anchor,
             .suffix   = std::move(suffix),
@@ -2225,14 +2214,14 @@ struct SequenceCore<Instance>::Impl {
         record_specstitch_queued();
     }
 
-    void step_muse_specstitch() {
-        if (muse_stitch_queue.empty()) { return; }
-        MuseSpecStitchJob& job = muse_stitch_queue.front();
-        Slot& slot             = slots.at(job.slot);
-        auto& executor         = *instance.executor;
+    void step_specstitch() {
+        if (specstitch_queue.empty()) { return; }
+        SpecStitchJob& job = specstitch_queue.front();
+        Slot& slot         = slots.at(job.slot);
+        auto& executor     = *instance.executor;
         if (slot.request != nullptr || (!job.restored && slot.anchor != job.anchor)) {
             record_specstitch_preempted();
-            muse_stitch_queue.pop_front();
+            specstitch_queue.pop_front();
             return;
         }
         try {
@@ -2265,17 +2254,17 @@ struct SequenceCore<Instance>::Impl {
             }
             if (job.cursor >= job.suffix.size()) {
                 store_image(job.slot, slot.fed, {}, nullptr, PrefixReusePath::SharedStablePrefix);
-                if (muse_stitch_digests.size() >= 64U) { muse_stitch_digests.clear(); }
-                muse_stitch_digests.insert(session_digest(slot.fed));
+                if (specstitch_digests.size() >= 64U) { specstitch_digests.clear(); }
+                specstitch_digests.insert(session_digest(slot.fed));
                 record_specstitch_completed();
-                muse_stitch_queue.pop_front();
+                specstitch_queue.pop_front();
             } else {
                 std::lock_guard lock(queue_mutex);
                 if (!pending.empty()) { record_specstitch_preempted(); }
             }
         } catch (...) {
             record_specstitch_preempted();
-            muse_stitch_queue.pop_front();
+            specstitch_queue.pop_front();
         }
     }
 
@@ -2559,7 +2548,7 @@ struct SequenceCore<Instance>::Impl {
             slot.anchor       = slot.fed;
             slot.anchor_media = slot.media;
         }
-        if constexpr (std::is_same_v<Instance, MuseGlimmerInstance>) {
+        if constexpr (atlas::SpecStitchTraits<Instance>::kSupported) {
             if (think_stitch == ThinkStitchPolicy::ToolGapSpec && reuse_prefixes && r.reusable &&
                 r.media.empty() && r.prefilled == prompt_n && slot.anchor != slot.fed) {
                 executor.snapshot(r.slot, slot.snapshot);
@@ -3364,7 +3353,7 @@ struct SequenceCore<Instance>::Impl {
         std::vector<std::vector<TokenId>> drafted;
         std::vector<float> confidence;
         if (!drafting.empty()) {
-            if constexpr (std::is_same_v<Instance, MuseGlimmerInstance>) {
+            if constexpr (atlas::kHasDraftTree<typename Instance::Executor>) {
                 if (instance.executor->options().draft_tree) {
                     auto& r = *drafting.front();
                     const auto row = sample_row(r);
@@ -3703,7 +3692,7 @@ struct SequenceCore<Instance>::Impl {
                 std::vector<TokenId>(proposed.begin() + std::ptrdiff_t(j * k),
                                      proposed.begin() + std::ptrdiff_t(j * k + own)));
         }
-        if constexpr (std::is_same_v<Instance, MuseGlimmerInstance>) {
+        if constexpr (atlas::kHasDraftTree<typename Instance::Executor>) {
             if (tree) { executor.verify_tree(tokens, *tree); }
             else { executor.verify(sequences, tokens, widths); }
         } else if constexpr (kLoopScope) {
@@ -3978,7 +3967,7 @@ struct SequenceCore<Instance>::Impl {
                 }
             }
         }
-        if constexpr (std::is_same_v<Instance, MuseGlimmerInstance>) {
+        if constexpr (atlas::kHasDraftTree<typename Instance::Executor>) {
             if (tree) { executor.compact_tree({path.data(), kept.front()}); }
         }
         executor.commit(sequences, kept);

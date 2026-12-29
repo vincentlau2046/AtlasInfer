@@ -18,6 +18,8 @@
 #include "models/muse_glimmer/executor.h"
 #include "models/muse_glimmer/model.h"
 #include "models/qwen3_5/frontend/frontend.h"
+#include "ninfer/think_stitch_policy.h"
+#include "runtime/engine/atlas/specstitch_traits.h"
 #include "runtime/engine/context_image_store.h"
 #include "runtime/engine/sequence_core.h"
 
@@ -83,5 +85,19 @@ struct ConstructedMuseGlimmer {
                                                             DeviceContext& device);
 
 using MuseGlimmerCore = SequenceCore<MuseGlimmerInstance>;
+
+namespace atlas {
+
+template <>
+struct SpecStitchTraits<MuseGlimmerInstance> {
+    static constexpr bool kSupported           = true;
+    static constexpr std::string_view kDialect = "muse-atem-to-self";
+
+    [[nodiscard]] static std::string build_clean_turn_text(std::string_view raw_generated) {
+        return ninfer::build_muse_specstitch_clean_turn_text(raw_generated);
+    }
+};
+
+} // namespace atlas
 
 } // namespace ninfer::runtime

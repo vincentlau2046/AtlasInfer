@@ -29,6 +29,7 @@
 #include "runtime/contract/mtp_adaptive.h"
 #include "runtime/contract/rope_scaling.h"
 #include "runtime/engine/bad_words_rewind.h"
+#include "runtime/engine/atlas/storage_cache_advisor.h"
 #include "runtime/engine/context_image_store.h"
 #include "runtime/engine/session_slots.h"
 #include "runtime/engine/diagnostics.h"
@@ -1186,22 +1187,8 @@ struct Qwen4ExpCore::Impl {
                 profile,
                 [executor](std::uint32_t position) { return executor->image_bytes(position); },
                 {});
-            record_storage_host_cache_config(budget, single_checkpoint_bytes);
-            if (budget > 0 && !cache.disk_kv_path.empty()) {
-                const auto bound = compute_page_ownership_bound(
-                    budget, single_checkpoint_bytes, single_checkpoint_bytes);
-                if (bound.advisory != "healthy") {
-                    publish_diagnostic(
-                        diagnostics, DiagnosticLevel::Warning,
-                        "host cache (%llu MiB) is %.*s for full-context checkpoint (%llu MiB; "
-                        "recommended >= %llu MiB, B_sync >= %llu MiB)",
-                        static_cast<unsigned long long>(budget >> 20U),
-                        static_cast<int>(bound.advisory.size()), bound.advisory.data(),
-                        static_cast<unsigned long long>(single_checkpoint_bytes >> 20U),
-                        static_cast<unsigned long long>(bound.recommended_min_bytes >> 20U),
-                        static_cast<unsigned long long>(bound.sync_wait_lower_bound_bytes >> 20U));
-                }
-            }
+            atlas::publish_host_cache_advisory(budget, single_checkpoint_bytes,
+                                               !cache.disk_kv_path.empty(), diagnostics);
             lineages.resize(slots.size());
             host_refused = store.pin_reserve();
             cache_file     = cache.hybrid.persistent_file;
