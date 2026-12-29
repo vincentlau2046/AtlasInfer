@@ -1,0 +1,33 @@
+# syntax=docker/dockerfile:1.7
+ARG BASE_IMAGE=docker.1ms.run/library/python:3.11-slim
+FROM ${BASE_IMAGE}
+
+ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+ENV PIP_INDEX_URL=${PIP_INDEX_URL} \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    HF_ENDPOINT=https://hf-mirror.com \
+    HF_HOME=/eval-cache/hf \
+    EVALPLUS_CACHE_DIR=/eval-cache/evalplus
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      git ca-certificates curl gcc g++ \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip install --no-cache-dir \
+      "evalplus>=0.3.1" \
+      "datasets>=2.20.0,<4.0.0" \
+      "huggingface_hub>=0.24.0" \
+      "transformers>=4.44.0" \
+      "tiktoken>=0.7.0" \
+      "numpy>=1.26.0" \
+      "pytest>=8.0.0" \
+      "tqdm>=4.66.0"
+
+RUN useradd -m -u 1000 -s /bin/bash evaluser \
+    && mkdir -p /workspace /eval-cache /eval-out \
+    && chown -R evaluser:evaluser /workspace /eval-cache /eval-out
+
+USER evaluser
+WORKDIR /workspace

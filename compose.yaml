@@ -1,0 +1,70 @@
+# AtlasInfer on single NVIDIA Blackwell GPU (RTX 5090 / 5090 D 32 GB).
+# Enforces read-only /models mount, non-root writable /cache mount, memlock=-1, swappiness=0,
+# and host loopback-only dual-port bindings (127.0.0.1:18090 -> :8080, 127.0.0.1:18091 -> :8081).
+services:
+  atlasinfer:
+    image: ${ATLASINFER_IMAGE:-atlasinfer:qwen4-35b-0.3.0-sm120a}
+    build:
+      context: .
+      args:
+        ARCHS: "120a"
+    container_name: ${ATLASINFER_CONTAINER_NAME:-atlasinfer-qwen4}
+    user: "${ATLASINFER_UID:-1000}:${ATLASINFER_GID:-1000}"
+    shm_size: "1g"
+    mem_swappiness: 0
+    mem_limit: 24g
+    memswap_limit: 24g
+    stop_grace_period: 90s
+    pull_policy: never
+    ulimits:
+      memlock: -1
+    ports:
+      - "127.0.0.1:${ATLASINFER_DATA_PORT:-18090}:8080"
+      - "127.0.0.1:${ATLASINFER_ADMIN_PORT:-18091}:8081"
+    volumes:
+      - ${ATLASINFER_MODEL_DIR:-${HOME}/models/qwen4-35b-a3b-ninfer}:/models:ro
+      - ${ATLASINFER_CACHE_DIR:-${HOME}/.cache/atlasinfer/qwen4-35b}:/cache:rw
+    command:
+      - atlasinfer-serve
+      - /models/${ATLASINFER_MODEL_FILE:-qwen4-35b-a3b-nvfp4.ninfer}
+      - --ngram-table
+      - /models/${ATLASINFER_NGRAM_FILE:-Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer}
+      - --ngram-residency
+      - disk
+      - --ngram-io
+      - direct
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --admin-host
+      - 0.0.0.0
+      - --admin-port
+      - "8081"
+      - --host-weight-policy
+      - evict
+      - --kv-dtype
+      - nvfp4
+      - --max-context
+      - "32768"
+      - --spec
+      - none
+      - --host-cache-mib
+      - "1024"
+      - --max-concurrency
+      - "8"
+      - --disk-kv-path
+      - /cache/spill
+      - --disk-kv-restore
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${ATLASINFER_GPU_ID:-0}"]
+              capabilities: [gpu]

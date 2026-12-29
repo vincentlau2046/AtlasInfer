@@ -1,0 +1,50 @@
+"""No credentials, upstream sockets or GPU required."""
+import json
+from pathlib import Path
+import stat
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from scripts import atlasfabric
+
+
+class Bootstrap(unittest.TestCase):
+    def test_binding_is_local_and_immutable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "af"
+            with patch.object(atlasfabric, "verify_server") as verify:
+                atlasfabric.initialize(root, 18100)
+                verify.assert_called_once_with(18100)
+                with self.assertRaises(FileExistsError):
+                    atlasfabric.initialize(root, 18101)
+            cfg = root / "config"
+            binding = json.loads((cfg / "bindings.json").read_text())["bindings"]["atlasinfer"]
+            for api in ("openai", "anthropic"):
+                self.assertEqual(binding[f"{api}_base_url"], "http://127.0.0.1:18100")
+            self.assertEqual(stat.S_IMODE((cfg / "keys.json").stat().st_mode), 0o600)
+            entry = json.loads((cfg / "keys.json").read_text())["keys"][0]
+            self.assertNotIn("key", entry)
+            self.assertEqual(entry["ref"], "keys/local")
+            self.assertEqual(stat.S_IMODE((root / "secrets/keys/local").stat().st_mode), 0o600)
+            profile = json.loads((cfg / "profiles.json").read_text())["profiles"]["atlasinfer"]
+            self.assertEqual(profile["models"], [atlasfabric.MODEL])
+            self.assertTrue(profile["default_route"])
+            self.assertIsNone(profile["credential_ref"])
+
+    def test_no_root_for_wrong_model_or_loading(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "af"
+            for replies in ([{"status": "loading"}],
+                            [{"status": "ready"}, {"data": [{"id": "another"}]}]):
+                with patch.object(atlasfabric, "request", side_effect=replies):
+                    with self.assertRaises(RuntimeError):
+                        atlasfabric.initialize(root, 18090)
+                self.assertFalse(root.exists())
+
+    def test_partial_stream_never_passes(self):
+        answer = {"choices": [{"message": {"content": "34271"}}]}
+        truncated = [b'{"choices":[{"delta":{"content":"34271"}}]}']
+        with patch.object(atlasfabric, "request", side_effect=[answer, truncated]):
+            with self.assertRaises(RuntimeError):
+                atlasfabric.smoke(18090, None)

@@ -1,0 +1,29 @@
+AtlasInfer Notice & Upstream Attribution
+========================================
+
+AtlasInfer is an independently built and evolved containerized inference engine for Coding Agents
+on NVIDIA Blackwell workstations.
+
+1. Core Execution Base (Apache License 2.0)
+   - Absorbed from: https://github.com/iamwavecut/ninfer-all
+   - Pinned revision: b38f001951f94dfc252dd65b0d1f9b55705c2f54
+   - Original upstream lineage: NInfer (https://github.com/Neroued/ninfer)
+   - Original license preserved in ./LICENSE (Apache-2.0) and ./CONTRIBUTORS.md.
+
+2. Architectural Reference (Design Reference Only)
+   - Tiered memory watermarks and conversation snapshot design patterns informed by Strata
+     (https://github.com/Niko1221/Strata @ 3c18849d1ec6a9d737c05a691b0f339f502da6e5).
+
+3. Bundled & Statically Linked Third-Party Components
+   - third_party/cpp-httplib (MIT)
+   - third_party/llama-jinja (MIT)
+   - third_party/xgrammar (Apache-2.0)
+   - third_party/spdlog (MIT)
+   - third_party/nlohmann_json (MIT)
+   - Pinned static media/TLS archives (cmake/MediaSources.cmake): FFmpeg (LGPLv2.1), dav1d (BSD-2-Clause), Mbed TLS (Apache-2.0).
+
+Local modifications by Atlaswork / AtlasInfer (2026-12):
+- Multi-stage slim OCI container packaging (`atlasinfer` / `atlasinfer-serve`, non-root `/cache` contract, bridge/host dual-port guard).
+- Cgroup v2 + `/proc/self/smaps_rollup` host memory accounting and post-H2D `/models:ro` weight page-cache eviction (`--host-weight-policy=evict`).
+- Dual-port out-of-band admin/metrics/debug control plane (`--admin-host`, `--admin-port`, Prometheus `atlas_*` metrics, redacted `/debug/*`).
+- Coding Agent HTTP extensions (`/healthz`, `/readyz`, template-aware `/v1/tokenize`, `/v1/cache/warmup`, `/v1/requests/{id}/cancel`, `x_atlas_metrics`, `L1/L2` in-container sleep/unload, `SIGTERM` ephemeral cache scrubber).

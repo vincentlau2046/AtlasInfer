@@ -1,0 +1,92 @@
+# AtlasInfer workspace & SDD scratch
+.superpowers/
+.worktrees/
+runs/*/cache/
+runs/cache/
+runs/smoke-cache/
+
+# Build
+build/
+build-*/
+cmake-build-*/
+*.o
+*.obj
+*.so
+*.a
+compile_commands.json
+CMakeUserPresets.json
+.cache/
+
+# CUDA / profiling artifacts
+*.nsys-rep
+*.ncu-rep
+*.qdrep
+*.sqlite
+
+# Python tooling
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+.venv-*/
+venv/
+*.egg-info/
+
+# Weight artifacts (large; mounted read-only into containers)
+*.qus
+*.bin
+*.safetensors
+*.gguf
+*.ninfer
+*.ninfer.conversion.json
+/models/
+/grafts/
+out/
+vcpkg_installed/
+
+# Local workspace and transient runtime output
+/.local/
+/temp/
+/temp-*/
+/tmp/
+/tmp-*/
+/AGENTS.override.md
+/logs/
+*.log
+*.tmp
+/core
+/core.*
+
+tools/freq_corpus/fixtures/*
+!tools/freq_corpus/fixtures/ranking/
+
+/bench/ab/ab_report.md
+/bench/ab/AB_DONE.txt
+/bench/ab/runner.log
+/bench/ab/watchdog.log
+/bench/ab/serve_*.log
+/bench/ab/arm_*.jsonl
+/bench/ab/control/
+/bench/agentic_ab/control/
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+profiles/
+.chatgpt/
+benchmark_results/
+dist/
+.claude/settings.local.json
+repro/
+third_party/webui/
+third_party/media-sources/
+
+# Private qualification data and customer deployments
+/runs/
+.env
+.env.*
+/.atlasfabric-atlasinfer/
+
+local_tls_material.h

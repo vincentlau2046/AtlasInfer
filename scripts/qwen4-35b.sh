@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Foreground OCI launcher. Docker owns shutdown, with a grace period for flushing images.
+set -euo pipefail
+image=${ATLASINFER_IMAGE:-atlasinfer:qwen4-35b-0.3.0-sm120a}
+models=${ATLASINFER_MODEL_DIR:-$HOME/models/qwen4-35b-a3b-ninfer}
+cache=${ATLASINFER_CACHE_DIR:-$HOME/.cache/atlasinfer/qwen4-35b}
+gpu=${ATLASINFER_GPU_ID:-0}
+data=${ATLASINFER_DATA_PORT:-18090}
+admin=${ATLASINFER_ADMIN_PORT:-18091}
+model=qwen4-35b-a3b-nvfp4.ninfer
+table=Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer
+
+[[ $gpu =~ ^[0-9]+$ ]] || { echo "Select one numeric GPU ID" >&2; exit 2; }
+for port in "$data" "$admin"; do
+  [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )) || { echo "Invalid port" >&2; exit 2; }
+done
+[[ $data != "$admin" ]] || { echo "Use distinct data and admin ports" >&2; exit 2; }
+for file in "$model" "$table"; do
+  [[ -f "$models/$file" && -s "$models/$file" && -r "$models/$file" ]] ||
+    { echo "Missing or unreadable artifact: $models/$file" >&2; exit 2; }
+done
+docker image inspect "$image" >/dev/null || { echo "Build first with scripts/build-image.sh" >&2; exit 2; }
+umask 077
+mkdir -p -- "$cache"
+models=$(cd -- "$models" && pwd -P)
+cache=$(cd -- "$cache" && pwd -P)
+[[ -w $cache && $cache != / && $models != / && $cache/ != "$models/"* && $models/ != "$cache/"* ]] ||
+  { echo "Provide a separate writable cache directory" >&2; exit 2; }
+exec docker run --rm --pull=never --stop-timeout 90 \
+  --name "${ATLASINFER_CONTAINER_NAME:-atlasinfer-qwen4}" \
+  --user "$(id -u):$(id -g)" --gpus "device=$gpu" --ulimit memlock=-1:-1 \
+  --shm-size=1g --memory=24g --memory-swap=24g \
+  --mount "type=bind,src=$models,dst=/models,readonly" \
+  --mount "type=bind,src=$cache,dst=/cache" \
+  -p "127.0.0.1:$data:8080" -p "127.0.0.1:$admin:8081" \
+  "$image" atlasinfer-serve "/models/$model" --ngram-table "/models/$table" \
+  --ngram-residency disk --ngram-io direct --host-weight-policy evict --spec none \
+  --kv-dtype nvfp4 --max-context 32768 --max-concurrency 8 --host-cache-mib 1024 \
+  --disk-kv-path /cache/spill --disk-kv-restore "$@"

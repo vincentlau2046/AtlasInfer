@@ -1,0 +1,490 @@
+#include "serve/atlas_admin_http.h"
+
+#include "artifact/host_weight_evictor.h"
+#include "ninfer/host_memory_policy.h"
+#include "ninfer/kv_policy.h"
+#include "ninfer/think_stitch_policy.h"
+#include "serve/tool_loop_guard.h"
+#include "ninfer/tier_planner_policy.h"
+
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+
+namespace ninfer::serve {
+namespace {
+
+std::atomic<std::uint64_t> g_metrics_window_id{1};
+
+double bytes_to_mib(std::uint64_t bytes) noexcept {
+    return static_cast<double>(bytes) / (1024.0 * 1024.0);
+}
+
+std::string kv_dtype_str(ninfer::KvCacheStorage kv) {
+    switch (kv) {
+    case ninfer::KvCacheStorage::BFloat16: return "bf16";
+    case ninfer::KvCacheStorage::Int8Group64: return "int8";
+    case ninfer::KvCacheStorage::Fp8E4M3Row256: return "fp8";
+    case ninfer::KvCacheStorage::Float16: return "fp16";
+    case ninfer::KvCacheStorage::RotatedInt8KeyInt4ValueGroup64: return "rk8v4";
+    case ninfer::KvCacheStorage::RotatedLloyd4KeyInt4Value: return "rk4v4";
+    case ninfer::KvCacheStorage::RotatedInt4KeyInt4ValueE8: return "rk4v4-e8";
+    case ninfer::KvCacheStorage::RotatedE8RootKeyInt4Value: return "rk2v4-e8";
+    case ninfer::KvCacheStorage::Nvfp4Group16: return "nvfp4";
+    case ninfer::KvCacheStorage::Fp8KeyNvfp4Value: return "k8v4";
+    case ninfer::KvCacheStorage::Bf16Packed: return "bf16p";
+    case ninfer::KvCacheStorage::Mxfp8: return "mxfp8";
+    }
+    return "unknown";
+}
+
+void append_prom_gauge(std::string& out, const char* name, const char* help, double value) {
+    char line[512];
+    const double finite = std::isfinite(value) ? value : 0.0;
+    std::snprintf(line, sizeof(line), "# HELP %s %s\n# TYPE %s gauge\n%s %.17g\n",
+                  name, help, name, name, finite);
+    out += line;
+}
+
+void append_prom_labeled_header(std::string& out, const char* name, const char* help) {
+    out.append("# HELP ").append(name).append(" ").append(help).append("\n");
+    out.append("# TYPE ").append(name).append(" gauge\n");
+}
+
+void append_prom_labeled_u64(std::string& out, const char* name, const char* key,
+                             const char* val, std::uint64_t metric) {
+    char line[256];
+    std::snprintf(line, sizeof(line), "%s{%s=\"%s\"} %llu\n",
+                  name, key, val, static_cast<unsigned long long>(metric));
+    out += line;
+}
+
+int model_state_code(std::optional<ModelState> state) noexcept {
+    if (!state) { return 0; }
+    switch (*state) {
+    case ModelState::Loaded: return 1;
+    case ModelState::Sleeping: return 2;
+    case ModelState::Unloaded: return 3;
+    case ModelState::Loading: return 0;
+    }
+    return 0;
+}
+
+} // namespace
+
+std::uint64_t current_atlas_metrics_window_id() noexcept {
+    return g_metrics_window_id.load(std::memory_order_relaxed);
+}
+
+std::uint64_t reset_atlas_metrics_window() noexcept {
+    return g_metrics_window_id.fetch_add(1, std::memory_order_acq_rel) + 1;
+}
+
+std::string atlas_residency_state_name(std::optional<ModelState> state) noexcept {
+    if (!state) { return "LOADING"; }
+    switch (*state) {
+    case ModelState::Loaded: return "L0_ACTIVE";
+    case ModelState::Sleeping: return "L1_SLEEP";
+    case ModelState::Unloaded: return "L2_UNLOADED";
+    case ModelState::Loading: return "LOADING";
+    }
+    return "LOADING";
+}
+
+nlohmann::json build_atlas_status_json(
+    const ServeOptions& options,
+    const std::string& model_id,
+    std::optional<ModelState> model_state,
+    const LoadCapacity* capacity,
+    const LoadSample* sample,
+    std::span<const ninfer::GpuReading> gpus) {
+    const auto host_acc = ninfer::snapshot_host_residency_accounting();
+    const auto cg       = ninfer::artifact::read_cgroup_v2_memory();
+
+    const std::uint32_t kv_total = capacity ? capacity->kv_capacity_tokens : 0U;
+    const std::uint32_t active   = sample ? sample->stats.running_requests : 0U;
+    const std::uint32_t queued   = sample ? sample->stats.waiting_requests : 0U;
+    const std::uint32_t cached_blocks = sample ? sample->stats.hybrid_cached_blocks : 0U;
+    const std::uint32_t used_est = std::min<std::uint32_t>(kv_total, cached_blocks * 64U);
+    const std::uint32_t kv_free  = kv_total > used_est ? (kv_total - used_est) : 0U;
+    const double kv_util_pct =
+        kv_total > 0 ? (100.0 * static_cast<double>(used_est) / static_cast<double>(kv_total)) : 0.0;
+
+    double vram_used_mib = 0.0;
+    bool gpu_p0_ok       = true;
+    if (!gpus.empty()) {
+        if (gpus[0].memory_used_bytes) {
+            vram_used_mib = bytes_to_mib(*gpus[0].memory_used_bytes);
+        }
+        if (gpus[0].memory_clock_mhz) {
+            gpu_p0_ok = (*gpus[0].memory_clock_mhz >= 10000);
+        }
+    }
+
+    nlohmann::json j = {
+        {"state", atlas_residency_state_name(model_state)},
+        {"model_id", model_id},
+        {"kv_dtype", kv_dtype_str(options.kv_cache)},
+        {"kv_policy", std::string(ninfer::kv_policy_name(options.kv_policy))},
+        {"kv_anchor_budget_pct", options.kv_anchor_budget_pct},
+        {"tier_planner", std::string(ninfer::tier_planner_policy_name(options.tier_planner))},
+        {"think_stitch", std::string(ninfer::think_stitch_policy_name(options.think_stitch))},
+        {"host_weight_policy", std::string(ninfer::host_weight_policy_name(host_acc.policy))},
+        {"max_concurrency", capacity ? capacity->max_concurrency : options.max_concurrency},
+        {"max_context", capacity ? capacity->max_context : options.max_context},
+        {"active_requests", active},
+        {"queued_requests", queued},
+        {"kv_pool_total_tokens", kv_total},
+        {"kv_pool_free_tokens", kv_free},
+        {"kv_pool_utilization_pct", kv_util_pct},
+        {"prefill_stall_events", sample ? sample->stats.paced_prefill_steps : 0ULL},
+        {"cache_thrash_evictions",
+         sample ? (sample->stats.hybrid_evicted_blocks + sample->stats.hybrid_host_snapshot_evictions)
+                : 0ULL},
+        {"gpu_pstate_p0_ok", gpu_p0_ok},
+        {"vram_used_mib", vram_used_mib},
+        {"host_ple_mib", bytes_to_mib(host_acc.host_ple_bytes)},
+        {"host_weight_shadow_mib", bytes_to_mib(host_acc.host_weight_shadow_bytes)},
+        {"peak_host_weight_shadow_mib", bytes_to_mib(host_acc.peak_host_weight_shadow_bytes)},
+        {"cgroup_active", cg.active},
+        {"cgroup_limit_mib",
+         (cg.active && cg.limit_bytes != UINT64_MAX) ? nlohmann::json(bytes_to_mib(cg.limit_bytes))
+                                                     : nlohmann::json(nullptr)},
+        {"cgroup_current_mib", bytes_to_mib(cg.current_bytes)},
+        {"peak_cgroup_anon_mib", bytes_to_mib(host_acc.peak_cgroup_anon_bytes)},
+        {"cgroup_file_mib", bytes_to_mib(cg.file_bytes)},
+        {"swap_delta_mib", bytes_to_mib(host_acc.swap_delta_bytes)},
+        {"metrics_window_id", current_atlas_metrics_window_id()},
+    };
+    return j;
+}
+
+nlohmann::json build_atlas_debug_config_json(const ServeOptions& options) {
+    const std::uint64_t host_cache_mib =
+        options.context_cache.host_cache_budget_bytes
+            ? static_cast<std::uint64_t>(*options.context_cache.host_cache_budget_bytes >> 20U)
+            : 0ULL;
+
+    return {
+        {"build_version", options.build_version},
+        {"build_toolchain", options.build_toolchain},
+        {"host", options.host},
+        {"port", options.port},
+        {"admin_host", options.admin_host.empty() ? options.host : options.admin_host},
+        {"admin_port", options.admin_port != 0 ? options.admin_port : options.stats_port},
+        {"enable_debug_endpoints", options.enable_debug_endpoints},
+        {"api_key_configured", !options.api_key.empty()},
+        {"admin_token_configured", !options.admin_token.empty()},
+        {"tunables",
+         {
+             {"kv_dtype",
+              {{"value", kv_dtype_str(options.kv_cache)},
+               {"allowed", {"nvfp4", "rk4v4", "rk8v4", "fp8", "bf16"}},
+               {"requires_restart", true}}},
+             {"kv_policy",
+              {{"value", std::string(ninfer::kv_policy_name(options.kv_policy))},
+               {"allowed", {"nvfp4-vanilla", "nvfp4-anchor-qsa"}},
+               {"requires_restart", true}}},
+             {"kv_anchor_budget_pct",
+              {{"value", options.kv_anchor_budget_pct},
+               {"min", 0},
+               {"max", 25},
+               {"requires_restart", true}}},
+             {"tier_planner",
+              {{"value", std::string(ninfer::tier_planner_policy_name(options.tier_planner))},
+               {"allowed",
+                {"lru-uniform", "rr-tail", "gds-flashstates", "gds-flashstates-true",
+                 "gds-statetier", "quartet-prov-only", "quartet-reuse-only",
+                 "quartet-cost-aware"}},
+               {"requires_restart", true}}},
+             {"think_stitch",
+              {{"value", std::string(ninfer::think_stitch_policy_name(options.think_stitch))},
+               {"allowed", {"off", "pre-anchor", "tool-gap-spec"}},
+               {"requires_restart", true}}},
+             {"max_concurrency",
+              {{"value", options.max_concurrency},
+               {"min", 1},
+               {"max", 8},
+               {"requires_restart", true}}},
+             {"prefill_stall_budget_ms",
+              {{"value", options.prefill_stall_budget_ms},
+               {"min", 0},
+               {"max", 500},
+               {"requires_restart", true}}},
+             {"host_cache_mib",
+              {{"value", host_cache_mib},
+               {"auto", options.context_cache.host_cache_auto},
+               {"min", 0},
+               {"max", 32768},
+               {"requires_restart", true}}},
+             {"host_weight_policy",
+              {{"value", std::string(ninfer::host_weight_policy_name(options.host_weight_policy))},
+               {"allowed", {"evict", "pagecache", "keep"}},
+               {"requires_restart", true}}},
+             {"max_context",
+              {{"value", options.max_context},
+               {"min", 4096},
+               {"max", 524288},
+               {"requires_restart", true}}},
+         }},
+    };
+}
+
+nlohmann::json build_atlas_debug_memory_json(
+    const LoadCapacity* capacity,
+    std::span<const ninfer::GpuReading> gpus) {
+    const auto host_acc = ninfer::snapshot_host_residency_accounting();
+    const auto smaps    = ninfer::artifact::read_proc_smaps_rollup();
+    const auto cg       = ninfer::artifact::read_cgroup_v2_memory();
+
+    nlohmann::json gpu_arr = nlohmann::json::array();
+    for (const auto& g : gpus) {
+        gpu_arr.push_back({
+            {"device", g.device},
+            {"memory_used_bytes", g.memory_used_bytes.value_or(0ULL)},
+            {"memory_total_bytes", g.memory_total_bytes.value_or(0ULL)},
+            {"sm_clock_mhz", g.sm_clock_mhz.value_or(0U)},
+            {"memory_clock_mhz", g.memory_clock_mhz.value_or(0U)},
+            {"power_watts", g.power_watts.value_or(0.0)},
+        });
+    }
+
+    return {
+        {"policy", std::string(ninfer::host_weight_policy_name(host_acc.policy))},
+        {"uploaded_device_weight_bytes", host_acc.uploaded_device_weight_bytes},
+        {"evicted_file_cache_bytes", host_acc.evicted_file_cache_bytes},
+        {"host_ple_bytes", host_acc.host_ple_bytes},
+        {"host_weight_shadow_bytes", host_acc.host_weight_shadow_bytes},
+        {"peak_host_weight_shadow_bytes", host_acc.peak_host_weight_shadow_bytes},
+        {"load_ram_peak_delta_bytes", host_acc.load_ram_peak_delta_bytes},
+        {"peak_cgroup_anon_bytes", host_acc.peak_cgroup_anon_bytes},
+        {"swap_delta_bytes", host_acc.swap_delta_bytes},
+        {"effective_ram_available_bytes", host_acc.effective_ram_available_bytes},
+        {"smaps_rollup",
+         {
+             {"rss_bytes", smaps.rss_bytes},
+             {"anon_bytes", smaps.anon_bytes},
+             {"file_bytes", smaps.file_bytes},
+             {"locked_bytes", smaps.locked_bytes},
+             {"swap_bytes", smaps.swap_bytes},
+         }},
+        {"cgroup_v2",
+         {
+             {"active", cg.active},
+             {"limit_bytes", cg.limit_bytes == UINT64_MAX ? nlohmann::json(nullptr)
+                                                          : nlohmann::json(cg.limit_bytes)},
+             {"current_bytes", cg.current_bytes},
+             {"anon_bytes", cg.anon_bytes},
+             {"file_bytes", cg.file_bytes},
+             {"swap_current_bytes", cg.swap_current_bytes},
+         }},
+        {"kv_pool_capacity_tokens", capacity ? capacity->kv_capacity_tokens : 0U},
+        {"gpus", gpu_arr},
+    };
+}
+
+nlohmann::json build_atlas_debug_slots_json(
+    const ServeOptions& options,
+    const LoadCapacity* capacity,
+    const LoadSample* sample) {
+    return {
+        {"max_concurrency", capacity ? capacity->max_concurrency : options.max_concurrency},
+        {"max_pending_requests",
+         capacity ? capacity->max_pending_requests : options.max_pending_requests},
+        {"admitted_requests", sample ? sample->admitted_requests : 0ULL},
+        {"peak_admitted_requests", sample ? sample->peak_admitted_requests : 0ULL},
+        {"running_requests", sample ? sample->stats.running_requests : 0U},
+        {"prefilling_requests", sample ? sample->stats.prefilling_requests : 0U},
+        {"decode_ready_requests", sample ? sample->stats.decode_ready_requests : 0U},
+        {"waiting_requests", sample ? sample->stats.waiting_requests : 0U},
+        {"parked_requests", sample ? sample->stats.parked_requests : 0U},
+        {"kv_pool_total_tokens", capacity ? capacity->kv_capacity_tokens : 0U},
+        {"kv_pool_pages", capacity ? capacity->kv_capacity_pages : 0U},
+    };
+}
+
+nlohmann::json build_atlas_debug_cache_json(
+    const LoadCapacity* capacity,
+    const LoadSample* sample) {
+    return {
+        {"device_state_slots", capacity ? capacity->device_state_slots : 0U},
+        {"host_state_slots", capacity ? capacity->host_state_slots : 0U},
+        {"host_kv_capacity_bytes", capacity ? capacity->host_kv_capacity_bytes : 0ULL},
+        {"hybrid_cached_blocks", sample ? sample->stats.hybrid_cached_blocks : 0U},
+        {"hybrid_evictable_blocks", sample ? sample->stats.hybrid_evictable_blocks : 0U},
+        {"hybrid_tree_blocks", sample ? sample->stats.hybrid_tree_blocks : 0U},
+        {"hybrid_snapshots", sample ? sample->stats.hybrid_snapshots : 0U},
+        {"hybrid_host_capacity_bytes", sample ? sample->stats.hybrid_host_capacity_bytes : 0ULL},
+        {"hybrid_host_used_bytes", sample ? sample->stats.hybrid_host_used_bytes : 0ULL},
+        {"hybrid_snapshot_hits", sample ? sample->stats.hybrid_snapshot_hits : 0ULL},
+        {"hybrid_reused_tokens", sample ? sample->stats.hybrid_reused_tokens : 0ULL},
+        {"hybrid_evicted_blocks", sample ? sample->stats.hybrid_evicted_blocks : 0ULL},
+        {"hybrid_host_snapshot_evictions",
+         sample ? sample->stats.hybrid_host_snapshot_evictions : 0ULL},
+        {"reused_prompt_tokens", sample ? sample->stats.reused_prompt_tokens : 0ULL},
+    };
+}
+
+nlohmann::json build_atlas_debug_profile_json(
+    const LoadCapacity* capacity,
+    const LoadSample* sample,
+    std::span<const ninfer::GpuReading> gpus) {
+    return {
+        {"window_id", current_atlas_metrics_window_id()},
+        {"uptime_seconds", sample ? sample->uptime_seconds : 0.0},
+        {"computed_prefill_tokens", sample ? sample->stats.computed_prefill_tokens : 0ULL},
+        {"committed_decode_tokens", sample ? sample->stats.committed_decode_tokens : 0ULL},
+        {"prefill_seconds_total", sample ? sample->stats.prefill_seconds_total : 0.0},
+        {"decode_seconds_total", sample ? sample->stats.decode_seconds_total : 0.0},
+        {"decode_rounds", sample ? sample->stats.decode_rounds : 0ULL},
+        {"paced_prefill_steps", sample ? sample->stats.paced_prefill_steps : 0ULL},
+        {"state_d2h_seconds", sample ? sample->stats.state_d2h_seconds : 0.0},
+        {"state_h2d_seconds", sample ? sample->stats.state_h2d_seconds : 0.0},
+        {"main_kv_d2h_seconds", sample ? sample->stats.main_kv_d2h_seconds : 0.0},
+        {"main_kv_h2d_seconds", sample ? sample->stats.main_kv_h2d_seconds : 0.0},
+        {"kv_capacity_tokens", capacity ? capacity->kv_capacity_tokens : 0U},
+        {"gpu_count", gpus.size()},
+    };
+}
+
+void append_atlas_prometheus_metrics(
+    std::string& out,
+    std::optional<ModelState> model_state,
+    const LoadCapacity* capacity,
+    const LoadSample* sample,
+    std::span<const ninfer::GpuReading> gpus) {
+    const auto host_acc = ninfer::snapshot_host_residency_accounting();
+    const auto smaps    = ninfer::artifact::read_proc_smaps_rollup();
+    const auto cg       = ninfer::artifact::read_cgroup_v2_memory();
+
+    append_prom_gauge(out, "atlas_model_state",
+                      "AtlasInfer residency state (0=loading, 1=L0_ACTIVE, 2=L1_SLEEP, 3=L2_UNLOADED).",
+                      static_cast<double>(model_state_code(model_state)));
+    append_prom_gauge(out, "atlas_metrics_window_id",
+                      "Monotonic metrics window id incremented by POST /admin/metrics/reset.",
+                      static_cast<double>(current_atlas_metrics_window_id()));
+
+    append_prom_labeled_header(out, "atlas_host_ram_bytes",
+                               "AtlasInfer process host RAM accounting in bytes.");
+    append_prom_labeled_u64(out, "atlas_host_ram_bytes", "part", "ple", host_acc.host_ple_bytes);
+    append_prom_labeled_u64(out, "atlas_host_ram_bytes", "part", "weight_shadow",
+                            host_acc.host_weight_shadow_bytes);
+    append_prom_labeled_u64(out, "atlas_host_ram_bytes", "part", "weight_shadow_peak",
+                            host_acc.peak_host_weight_shadow_bytes);
+    append_prom_labeled_u64(out, "atlas_host_ram_bytes", "part", "evicted_file_cache",
+                            host_acc.evicted_file_cache_bytes);
+    append_prom_labeled_u64(out, "atlas_host_ram_bytes", "part", "rss", smaps.rss_bytes);
+    append_prom_labeled_u64(out, "atlas_host_ram_bytes", "part", "anon", smaps.anon_bytes);
+    append_prom_labeled_u64(out, "atlas_host_ram_bytes", "part", "session_cache",
+                            sample ? sample->stats.hybrid_host_used_bytes : 0ULL);
+
+    append_prom_labeled_header(out, "atlas_cgroup_memory_bytes",
+                               "Container Cgroup v2 memory accounting in bytes.");
+    append_prom_labeled_u64(out, "atlas_cgroup_memory_bytes", "field", "limit",
+                            cg.limit_bytes == UINT64_MAX ? 0ULL : cg.limit_bytes);
+    append_prom_labeled_u64(out, "atlas_cgroup_memory_bytes", "field", "current", cg.current_bytes);
+    append_prom_labeled_u64(out, "atlas_cgroup_memory_bytes", "field", "anon", cg.anon_bytes);
+    append_prom_labeled_u64(out, "atlas_cgroup_memory_bytes", "field", "anon_peak",
+                            host_acc.peak_cgroup_anon_bytes);
+    append_prom_labeled_u64(out, "atlas_cgroup_memory_bytes", "field", "file", cg.file_bytes);
+    append_prom_labeled_u64(out, "atlas_cgroup_memory_bytes", "field", "swap",
+                            cg.swap_current_bytes);
+
+    const auto anchor_tel = ninfer::snapshot_kv_anchor_telemetry();
+    append_prom_gauge(out, "atlas_kv_anchor_pages_total",
+                      "Total static INT8-group64 Anchor Key Overlay pages reserved across QSA layers.",
+                      static_cast<double>(anchor_tel.anchor_pages_cap));
+    append_prom_gauge(out, "atlas_kv_anchor_pages_used",
+                      "Currently occupied INT8-group64 Anchor Key Overlay pages across QSA layers.",
+                      static_cast<double>(anchor_tel.anchor_pages_used));
+    append_prom_gauge(out, "atlas_kv_anchor_promotions_total",
+                      "Total QSA-guided page promotions into the INT8-group64 Anchor Key Overlay.",
+                      static_cast<double>(anchor_tel.promotions_total));
+    append_prom_gauge(out, "atlas_kv_anchor_demotions_total",
+                      "Total O(1) zero-copy page demotions from the INT8-group64 Anchor Key Overlay.",
+                      static_cast<double>(anchor_tel.demotions_total));
+
+    const auto tier_tel = ninfer::snapshot_tier_planner_telemetry();
+    append_prom_labeled_header(out, "atlas_tier_restore_total",
+                               "Total context-cache tier restores by source tier.");
+    append_prom_labeled_u64(out, "atlas_tier_restore_total", "tier", "vram",
+                            tier_tel.restore_vram_total);
+    append_prom_labeled_u64(out, "atlas_tier_restore_total", "tier", "ram",
+                            tier_tel.restore_ram_total);
+    append_prom_labeled_u64(out, "atlas_tier_restore_total", "tier", "nvme",
+                            tier_tel.restore_nvme_total);
+    append_prom_gauge(out, "atlas_tier_recompute_avoided_tokens_total",
+                      "Total prompt tokens whose prefill recomputation was avoided via tier restore.",
+                      static_cast<double>(tier_tel.recompute_avoided_tokens_total));
+    append_prom_gauge(out, "atlas_tier_collapse_protected_total",
+                      "Total times Quartet tier planner avoided evicting a high-utility shared prefix.",
+                      static_cast<double>(tier_tel.collapse_protected_total));
+    append_prom_gauge(out, "atlas_tier_rr_tail_evictions_total",
+                      "Total times RoundRobinTail policy evicted a larger unshared tail over LRU.",
+                      static_cast<double>(tier_tel.rr_tail_evictions_total));
+
+    const auto stitch_tel = ninfer::snapshot_specstitch_telemetry();
+    append_prom_gauge(out, "atlas_specstitch_queued_total",
+                      "Total Tool-Gap SpecStitch background stitching jobs queued.",
+                      static_cast<double>(stitch_tel.queued_total));
+    append_prom_gauge(out, "atlas_specstitch_completed_total",
+                      "Total Tool-Gap SpecStitch jobs completed and published as CP_clean.",
+                      static_cast<double>(stitch_tel.completed_total));
+    append_prom_gauge(out, "atlas_specstitch_preempted_total",
+                      "Total Tool-Gap SpecStitch jobs preempted by foreground request arrival.",
+                      static_cast<double>(stitch_tel.preempted_total));
+    append_prom_gauge(out, "atlas_specstitch_hits_total",
+                      "Total multi-turn requests hitting a SpecStitch-prepared CP_clean state.",
+                      static_cast<double>(stitch_tel.hits_total));
+    out += "# HELP atlas_specstitch_miss_total Total follow-up requests matching a SpecStitch "
+           "anchor that missed CP_clean, partitioned by reason.\n";
+    out += "# TYPE atlas_specstitch_miss_total counter\n";
+    out += "atlas_specstitch_miss_total{reason=\"prefix_mismatch\"} " +
+           std::to_string(stitch_tel.miss_prefix_mismatch_total) + "\n";
+    out += "atlas_specstitch_miss_total{reason=\"evicted\"} " +
+           std::to_string(stitch_tel.miss_evicted_total) + "\n";
+    out += "atlas_specstitch_miss_total{reason=\"not_ready\"} " +
+           std::to_string(stitch_tel.miss_not_ready_total) + "\n";
+    append_prom_gauge(out, "atlas_specstitch_skipped_final_turn_total",
+                      "Total turns skipped by SpecStitch due to x_atlas_final_turn=true.",
+                      static_cast<double>(stitch_tel.skipped_final_turn_total));
+    append_prom_gauge(out, "atlas_tool_loop_guarded_total",
+                      "Total repetitive tool-call polling loops intercepted by --tool-loop-guard.",
+                      static_cast<double>(ninfer::serve::snapshot_tool_loop_guarded_total()));
+
+    append_prom_gauge(out, "atlas_host_swap_delta_bytes",
+                      "Swap usage delta since process baseline in bytes.",
+                      static_cast<double>(host_acc.swap_delta_bytes));
+
+    if (!gpus.empty() && gpus[0].memory_used_bytes && gpus[0].memory_total_bytes) {
+        const std::uint64_t used  = *gpus[0].memory_used_bytes;
+        const std::uint64_t total = *gpus[0].memory_total_bytes;
+        const std::uint64_t free  = total > used ? (total - used) : 0ULL;
+        append_prom_labeled_header(out, "atlas_vram_slab_bytes",
+                                   "AtlasInfer GPU VRAM allocation summary in bytes.");
+        append_prom_labeled_u64(out, "atlas_vram_slab_bytes", "part", "weights",
+                                host_acc.uploaded_device_weight_bytes);
+        append_prom_labeled_u64(out, "atlas_vram_slab_bytes", "part", "used", used);
+        append_prom_labeled_u64(out, "atlas_vram_slab_bytes", "part", "free", free);
+    }
+    (void)capacity;
+}
+
+void log_atlas_startup_truth_table(const ServeOptions& options,
+                                   const std::shared_ptr<spdlog::logger>& logger) {
+    if (!logger) { return; }
+    const int admin_port = options.admin_port != 0 ? options.admin_port : options.stats_port;
+    const std::string admin_host = options.admin_host.empty() ? options.host : options.admin_host;
+    logger->info(
+        "atlas feature truth-table | data={}:{} | admin={}:{} | kv_dtype={} | kv_policy={} ({}%) | "
+        "tier_planner={} | think_stitch={} | host_weight_policy={} | max_concurrency={} | "
+        "max_context={} | debug_endpoints={}",
+        options.host, options.port, admin_host, admin_port, kv_dtype_str(options.kv_cache),
+        ninfer::kv_policy_name(options.kv_policy), options.kv_anchor_budget_pct,
+        ninfer::tier_planner_policy_name(options.tier_planner),
+        ninfer::think_stitch_policy_name(options.think_stitch),
+        ninfer::host_weight_policy_name(options.host_weight_policy), options.max_concurrency,
+        options.max_context, options.enable_debug_endpoints ? "on" : "off");
+}
+
+} // namespace ninfer::serve
