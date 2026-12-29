@@ -85,6 +85,16 @@ class CheckpointTests(unittest.TestCase):
     def manifest(self):
         return json.loads(self.bucket.files[CACHE.prefix(self.family, self.ref) + '/snapshot.json'])
 
+    def test_each_cache_transfer_reports_one_short_result(self):
+        with redirect_stdout(io.StringIO()) as output:
+            self.save('example')
+            self.assertEqual(self.restored(), 'example')
+        saved, restored = map(json.loads, output.getvalue().splitlines())
+        self.assertEqual((saved['state'], restored['state']), ('saved', 'restored'))
+        self.assertEqual(saved['bytes'], self.manifest()['bytes'])
+        self.assertEqual(restored['files'], 1)
+        self.assertNotIn('archive', saved)
+
     def test_each_save_replaces_the_previous_snapshot(self):
         for content in ('first', 'second', 'third'):
             self.save(content)
@@ -195,6 +205,20 @@ class CheckpointTests(unittest.TestCase):
                     CACHE.unpack(archive, self.root / 'destination')
                 self.assertFalse((self.root / 'destination/good').exists())
 
+    def test_of_two_copies_of_a_manifest_the_larger_stays_and_then_the_newer(self):
+        # A hit in a release renewed the native manifest after CI had added the branch's entry to it.
+        for native, ci, kept in ((('old', 3000), ('old and new', 2000), 'old and new'),
+                                 (('old and new', 2000), ('old', 3000), 'old and new'),
+                                 (('one', 2000), ('two', 3000), 'two'), (('one', 3000), ('two', 2000), 'one')):
+            with self.subTest(native=native, ci=ci):
+                target = self.root / f'{native}{ci}'
+                for family, (text, time) in ((self.family, native), ('ci-linux-cuda-test-v1', ci)):
+                    (self.source / 'manifest').write_text(text)
+                    os.utime(self.source / 'manifest', (time, time))
+                    CACHE.save(self.bucket, self.source, family, self.ref)
+                    CACHE.restore(self.bucket, target, family, self.ref)
+                self.assertEqual((target / 'manifest').read_text(), kept)
+
     def test_old_copy_in_a_later_snapshot_cannot_replace_a_newer_file(self):
         # A shard that started from the aggregate keeps the manifest of an entry another shard owns.
         aggregate, owner, seeded = self.family, self.family + '-shard-0', self.family + '-shard-1'
@@ -212,11 +236,11 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual((target / 'manifest').read_text(), 'previous and current headers')
 
     def test_package_restore_prefers_a_shard_copy_over_a_renewed_aggregate_copy(self):
-        # Another build's hit renewed the aggregate's manifest after the owner shard extended its
-        # own copy with the current headers' entry: the package job must still take the shard's.
+        # Another build's hit renewed the aggregate's manifest after the owner shard wrote a
+        # manifest with the current headers' entry alone: the package job must still take the shard's.
         aggregate, owner = self.family, self.family + '-shard-0'
         manifest = self.source / 'manifest'
-        manifest.write_text('previous and current headers')
+        manifest.write_text('current headers')
         os.utime(manifest, (2000, 2000))
         CACHE.save(self.bucket, self.source, owner, self.ref)
         manifest.write_text('previous headers')
@@ -227,8 +251,8 @@ class CheckpointTests(unittest.TestCase):
         CACHE.write_baseline(package, baseline)
         self.assertTrue(CACHE.restore(self.bucket, package, owner, self.ref, required=True,
                                       over=CACHE.read_baseline(baseline)))
-        self.assertEqual((package / 'manifest').read_text(), 'previous and current headers')
-        # Without the baseline the newer time keeps the aggregate's copy.
+        self.assertEqual((package / 'manifest').read_text(), 'current headers')
+        # Without the baseline the aggregate's copy stays.
         plain = self.root / 'plain'
         for family in (aggregate, owner):
             self.assertTrue(CACHE.restore(self.bucket, plain, family, self.ref, required=True))
@@ -256,6 +280,66 @@ class CheckpointTests(unittest.TestCase):
                                           over=CACHE.read_baseline(baseline)))
         self.assertEqual((package / 'manifest').read_text(), 'previous and current headers, longer')
 
+    def test_newer_shards_add_neither_older_nor_corrupt_entries(self):
+        manifest = self.source / 'manifest'
+        manifest.write_text('base')
+        # A cache hit made the old copy look newer than the shard's manifest.
+        os.utime(manifest, (2000000000, 2000000000))
+        # A run saves the aggregate before its shards, and again after them when it finishes.
+        for index in range(4):
+            if index == 2:
+                CACHE.save(self.bucket, self.source, self.family, CACHE.MASTER, source_run='10')
+            directory = self.root / str(index)
+            directory.mkdir()
+            (directory / f'object-{index}').write_text('result')
+            if index == 2:
+                (directory / 'manifest').write_text('from cancelled build')
+            family = f'{self.family}-shard-{index}'
+            CACHE.save(self.bucket, directory, family, CACHE.MASTER, source_run='10')
+        bad = next(p for p in self.family_files(family, CACHE.MASTER) if p.endswith('.tar'))
+        self.bucket.write(bad, b'incomplete')
+        before = self.bucket.files.copy()
+        target = self.root / 'reader'
+        CACHE.restore(self.bucket, target, self.family, self.ref, newer_shards=8)
+        self.assertEqual({p.name for p in target.iterdir()}, {'object-2', 'manifest'})
+        self.assertEqual((target / 'manifest').read_text(), 'from cancelled build')
+        self.assertEqual(before, self.bucket.files)
+
+    def test_ci_reads_the_shards_of_a_cancelled_run_beside_the_snapshots(self):
+        # A push cancelled the branch's first run after its shards had saved. A CI shard starts from
+        # master's snapshot, so of its manifest and the snapshot's the larger one stays.
+        family, branch = 'ci-linux-cuda-13.4.3-v1', 'refs/heads/dev/x'
+        manifest = self.source / 'manifest'
+        manifest.write_text('master and another branch')
+        CACHE.save(self.bucket, self.source, family, CACHE.MASTER, source_run='10')
+        for index, content in enumerate(('master, another branch, this one', 'master')):
+            directory = self.root / str(index)
+            directory.mkdir()
+            (directory / f'object-{index}').write_text('result')
+            (directory / 'manifest').write_text(content)
+            CACHE.save(self.bucket, directory, f'{family}-shard-{index}', branch, source_run='11')
+        # A pull request reads master's snapshot and its branch's; a build of the branch, its own first.
+        for name, ref, extra in (('request', CACHE.MASTER, [branch]), ('branch', branch, [])):
+            with self.subTest(name):
+                target = self.root / name
+                CACHE.restore(self.bucket, target, family, ref, extra_refs=extra, newer_shards=4)
+                self.assertEqual({p.name for p in target.iterdir()}, {'object-0', 'object-1', 'manifest'})
+                self.assertEqual((target / 'manifest').read_text(), 'master, another branch, this one')
+
+    def test_optional_shard_lookup_failure_keeps_verified_aggregate(self):
+        self.save('complete')
+        paths_info = self.bucket.get_bucket_paths_info
+
+        def lookup(bucket, paths):
+            if any('-shard-' in path for path in paths):
+                raise ConnectionError('transport')
+            return paths_info(bucket, paths)
+
+        target = self.root / 'restored'
+        with patch.object(self.bucket, 'get_bucket_paths_info', lookup):
+            CACHE.restore(self.bucket, target, self.family, self.ref, newer_shards=8)
+        self.assertEqual((target / 'object').read_text(), 'complete')
+
     def test_baseline_leaves_out_the_files_another_snapshot_supplied_unchanged(self):
         # A shard restores the aggregate first: its own snapshot holds only what the shard changed.
         for name, content in (('result', 'object of another shard'), ('manifest', 'headers')):
@@ -281,6 +365,37 @@ class CheckpointTests(unittest.TestCase):
         target = self.root / 'package'
         self.assertTrue(CACHE.restore(self.bucket, target, self.family, self.ref, required=True))
         self.assertEqual(list(target.iterdir()), [])
+
+    def test_only_completed_matching_ci_snapshot_seeds_later_branches(self):
+        family = 'ci-linux-cuda-12.9.2-v1'
+        head = 'a' * 40
+        (self.source / 'test-object').write_text('built')
+        with patch.dict(os.environ, GITHUB_RUN_ID='32'):
+            CACHE.save(self.bucket, self.source, family, self.ref)
+            self.assertFalse(CACHE.promote_ci(self.bucket, family, self.ref, head))
+            CACHE.save(self.bucket, self.source, family, self.ref, completed_head=head)
+            self.assertFalse(CACHE.promote_ci(self.bucket, family, self.ref, 'b' * 40))
+            self.assertTrue(CACHE.promote_ci(self.bucket, family, self.ref, head))
+        target = self.root / 'next-pr'
+        CACHE.restore(self.bucket, target, family, 'refs/heads/another', required=True)
+        self.assertEqual((target / 'test-object').read_text(), 'built')
+        self.assertFalse(CACHE.promote_ci(self.bucket, family, self.ref, head))
+        with self.assertRaises(ValueError):
+            CACHE.promote_ci(self.bucket, 'native-linux-cuda-12.9.2-shared-v1', self.ref, head)
+
+    def test_promotion_rejects_corruption_and_stale_branch(self):
+        family = 'ci-linux-cuda-13.4.3-v1'
+        head = 'c' * 40
+        (self.source / 'test-object').write_text('built')
+        with patch.dict(os.environ, GITHUB_RUN_ID='22'):
+            CACHE.save(self.bucket, self.source, family, self.ref, completed_head=head)
+        archive = next(f for f in self.family_files(family) if f.endswith('.tar'))
+        self.bucket.files[archive] = b'partial'
+        with self.assertRaisesRegex(ValueError, 'checksum'):
+            CACHE.promote_ci(self.bucket, family, self.ref, head)
+        with patch.dict(os.environ, GITHUB_RUN_ID='25'):
+            CACHE.save(self.bucket, self.source, family, CACHE.MASTER)
+        self.assertFalse(CACHE.promote_ci(self.bucket, family, self.ref, head))
 
     def test_extra_ref_adds_a_merged_branch_snapshot_to_master(self):
         manifest = self.source / 'manifest'
@@ -538,6 +653,49 @@ class CacheOwnershipTests(unittest.TestCase):
             self.assertIn('::warning::Native cache unavailable', optional.stdout)
             required = subprocess.run(command + ['--required'], env=env, capture_output=True)
             self.assertNotEqual(required.returncode, 0)
+
+    def test_a_restore_stops_after_five_retries_of_a_service_failure(self):
+        class ServiceError(Exception):
+            response = SimpleNamespace(status_code=503)
+
+        class Unavailable:
+            def bucket_info(self, *_args):
+                raise ServiceError('https://secret-signed-url.invalid')
+
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory, patch('time.sleep') as sleep, \
+                patch.dict(os.environ, self.env | {'HF_TOKEN': 'test-only'}), \
+                redirect_stdout(output):
+            root = Path(directory)
+            objects = root / 'objects'
+            command = ['cache', 'restore', '--directory', str(objects), '--family', 'native-windows-cuda-test']
+            with patch.dict(sys.modules, huggingface_hub=SimpleNamespace(HfApi=Unavailable)), \
+                    patch.object(sys, 'argv', command), self.assertRaises(ServiceError):
+                CACHE.main()
+            self.assertEqual(sleep.call_count, 5)
+        self.assertIn('HTTP 503', output.getvalue())
+        self.assertNotIn('secret-signed-url', output.getvalue())
+
+    def test_a_restore_rejects_bad_credentials_public_buckets_and_corruption(self):
+        class Denied(Exception):
+            response = SimpleNamespace(status_code=403)
+
+        with tempfile.TemporaryDirectory() as directory, patch('time.sleep') as sleep, \
+                patch.dict(os.environ, self.env | {'HF_TOKEN': 'test-only'}), \
+                patch.object(sys, 'argv', ['cache', 'restore', '--directory', directory,
+                                          '--family', 'native-linux-cuda-test']):
+            bucket = Bucket()
+            with patch.dict(sys.modules, huggingface_hub=SimpleNamespace(HfApi=lambda: bucket)):
+                bucket.bucket_info = lambda *_: SimpleNamespace(private=False)
+                with self.assertRaisesRegex(ValueError, 'private'):
+                    CACHE.main()
+                with patch.object(bucket, 'bucket_info', side_effect=Denied), self.assertRaises(Denied):
+                    CACHE.main()
+                bucket.bucket_info = lambda *_: SimpleNamespace(private=True)
+                bucket.write(CACHE.prefix('native-linux-cuda-test', CACHE.MASTER) + '/snapshot.json', b'{')
+                with self.assertRaises(json.JSONDecodeError):
+                    CACHE.main()
+            sleep.assert_not_called()
 
     def test_optional_reader_transport_failure_warns_without_leaking_url(self):
         class Unavailable:

@@ -31,6 +31,7 @@ enum class PrefillTail : std::uint8_t;
 enum class LoopKvCache : std::uint8_t;
 enum class LoopCdReference : std::uint8_t;
 enum class LoopCdMode : std::uint8_t;
+enum class LoopScope : std::uint8_t;
 struct LoopDepthOptions;
 
 // ninfer/kv_cache_storage.h
@@ -46,6 +47,7 @@ struct StartupObserver;
 // ninfer/engine_options.h
 struct KvCapacityPolicy;
 struct KvHostTier;
+struct KvRecallOptions;
 struct SpeculativeOptions;
 enum class DiagnosticLevel : std::uint8_t;
 struct Diagnostic;
@@ -66,6 +68,7 @@ enum class SuspendWeightSource : std::uint8_t;
 struct ModelSuspendOptions;
 struct HybridExpertOptions;
 struct NgramTableOptions;
+enum class QsaIndexerDtype : std::uint8_t;
 struct EngineOptions;
 
 // ninfer/request.h
@@ -164,6 +167,7 @@ struct SlotSaveResult;
 struct SlotRestoreResult;
 class SlotSessionMismatch;
 enum class RopeScalingType : std::uint8_t;
+enum class ModelIo : std::uint8_t;
 struct RopeScalingSummary;
 struct LoadSummary;
 

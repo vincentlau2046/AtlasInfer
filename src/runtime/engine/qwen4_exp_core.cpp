@@ -175,7 +175,7 @@ bool is_qwen4_exp_artifact(const std::filesystem::path& path) {
     return models::qwen4_exp::is_qwen4_exp(*reader);
 }
 
-ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceContext& device) {
+ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& device) {
     const auto start = Clock::now();
     if (options.max_context == 0) {
         throw std::invalid_argument("Engine max_context must be nonzero");
@@ -286,8 +286,12 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     }
     // A lookup's rounds verify as many drafts as it proposes, up to a width of its own; the
     // drafter's rounds keep --draft-tokens.
-    const std::uint32_t lookup_drafts = runtime::lookup_round_width(
+    const runtime::LookupWidths lookups = runtime::lookup_widths(
         speculative, 15, SpeculativeOptions::kAutomaticLookupDraftTokens, family);
+    const std::uint32_t lookup_drafts =
+        lookups.copies != 0 || lookups.rows == 0
+            ? lookups.copies
+            : std::min(lookups.rows, SpeculativeOptions::kAutomaticLookupDraftTokens);
     if (speculative.mtp_policy == MtpDraftPolicy::Adaptive && !drafts) {
         throw std::invalid_argument("--adaptive-mtp requires --spec mtp, dflash2 or dspine");
     }
@@ -366,7 +370,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         }
     }
     inspect.complete();
-    install_device_route_profile_for(options, device);
+    install_device_route_profile_for(options, device, reader.directory());
     models::qwen4_exp::LoadOptions load;
     load.artifact     = options.artifact_path;
     load.ranks        = device.size();
@@ -856,7 +860,7 @@ struct Qwen4ExpCore::Impl {
         std::vector<TokenId> fed;
         std::vector<TokenId> anchor;
         // runtime::lookup_draft's copy source, as its distance from the end of `fed`.
-        std::size_t lookup_lag = 0;
+        runtime::LookupCursor lookup_lag{};
         std::vector<MediaMark> media, anchor_media;
         models::qwen4_exp::SequenceSnapshot snapshot;
         // What `anchor` is: the prompt's turn closure, or its end where a next turn keeps it
@@ -1069,7 +1073,7 @@ struct Qwen4ExpCore::Impl {
         }
         if (drafts > 0 && options.speculative.mtp_policy == MtpDraftPolicy::Adaptive) {
             mtp_controller.emplace();
-            mtp_controller->reset(drafts, 1);
+            mtp_controller->reset(drafts);
         }
         for (std::size_t b = 1; b <= slots.size(); ++b) {
             for (const auto& [width, seconds] : i.executor->batch_widths(b)) {
@@ -1174,7 +1178,7 @@ struct Qwen4ExpCore::Impl {
             const std::string profile = profile_name(options);
             auto* executor            = i.executor.get();
             store.configure(
-                context_image_store_options(cache, budget, reserve, profile, device,
+                context_image_store_options(cache, budget, reserve, profile, device, diagnostics,
                                             [executor](std::uint32_t position) {
                                                 return executor->image_stable_bytes(position);
                                             },
@@ -1548,16 +1552,10 @@ struct Qwen4ExpCore::Impl {
     // A clean stop: what the sequences hold goes to the store, the store to the prefix cache file,
     // and what only host pages hold to the disk tier. A failed Engine writes nothing.
     void persist() noexcept {
-        if (failed || !store.enabled() || (cache_file.empty() && !store.has_disk_tier())) {
-            return;
-        }
-        try {
+        if (failed) { return; }
+        persist_context_cache(store, cache_file, cache_identity, cache_save, diagnostics, [&] {
             for (std::uint32_t s = 0; s < slots.size(); ++s) { retire(s); }
-            if (!cache_file.empty()) {
-                save_prefix_cache(store, cache_file, cache_identity, cache_save, diagnostics);
-            }
-            spill_to_disk_tier(store, diagnostics);
-        } catch (...) {}
+        });
     }
 
     // Ends one request whose logits came out non-finite, or whose sampled or licensed token lies
@@ -4677,6 +4675,20 @@ std::uint32_t Qwen4ExpCore::erase_slot(std::uint32_t slot, const std::string& ex
     });
 }
 
+void Qwen4ExpCore::clear_context_cache() {
+    impl_->session.tasks.run(impl_->queue_mutex, impl_->queue_cv, [&] {
+        if (impl_->vram_tree.enabled()) {
+            impl_->vram_tree.clear([this](models::qwen4_exp::VramPrefixSnapshot& snap) {
+                impl_->instance.executor->release_vram_prefix(snap);
+            });
+        }
+        impl_->spec_stitch_queue.clear();
+        impl_->specstitch_digests.clear();
+        impl_->specstitch_recent_anchors.clear();
+        runtime::clear_context_cache(*impl_);
+    });
+}
+
 std::vector<SlotState> Qwen4ExpCore::slot_states() const {
     std::lock_guard lock(impl_->stats_mutex);
     std::vector<SlotState> states = impl_->session.published;
@@ -4853,7 +4865,8 @@ Qwen4ExpCore::make_request(GroupMember& member, std::optional<std::uint32_t>& bu
         impl_->instance.frontend.thinking_control_token_count());
     request->output = impl_->instance.frontend.make_output_session(
         prompt, options.stop, options.output, options.execution.thinking,
-        options.execution.structured_output, options.execution.bad_words);
+        options.execution.structured_output, options.execution.bad_words,
+        options.execution.banned_scripts);
     // Strict tool arguments bring a grammar without a structured final format.
     if (request->output.grammar_state() && !impl_->structured_output) {
         throw std::invalid_argument(

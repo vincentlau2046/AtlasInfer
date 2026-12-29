@@ -4774,7 +4774,13 @@ void test_shortlist_collision_requires_program_exact_verification() {
 // Enumerates raw owner choices independently of the search frontier/generator and portfolio fold.
 // Each owner can keep its cache, spill it (one relief unit), or drop it (two relief units).
 void test_complete_search_against_small_exhaustive_oracle() {
-    using Planner              = ninfer::runtime::MaterializationPlanner<FakeModelContract>;
+    // This oracle prices a complete search. A descheduled test thread must not spend the
+    // search allowance and turn the comparison into a test of the feasible fallback.
+    struct OracleClock {
+        using time_point = std::chrono::steady_clock::time_point;
+        static time_point now() noexcept { return {}; }
+    };
+    using Planner = ninfer::runtime::MaterializationPlanner<FakeModelContract, OracleClock>;
     constexpr std::uint64_t ms = 1'000'000;
     const std::array<std::uint64_t, 3> rebuild{600 * ms, 200 * ms, 100 * ms};
     const std::array<std::uint64_t, 3> spill{40 * ms, 200 * ms, 10 * ms};
@@ -4879,13 +4885,16 @@ void test_complete_search_against_small_exhaustive_oracle() {
                     }
                 }
                 Planner planner;
-                auto allowance     = ninfer::runtime::PlanningAllowance::boundary(0);
+                auto allowance = ninfer::runtime::PlanningAllowance::boundary(
+                    0, ninfer::runtime::planning_now_ns<OracleClock>());
                 allowance.limit_ns = 5 * ms;
                 auto result =
                     planner.plan(program, FakePreparedPrompt{}, test_cost_model(), candidates, 0,
                                  inputs, goal, Planner::Clock::now(), allowance);
                 require(result && result->plan,
                         "exhaustive-oracle problem lost its feasible fallback");
+                require(!result->diagnostics.budget_exhausted,
+                        "exhaustive-oracle search ran out of budget");
                 if (result->diagnostics.predicted_total_ns != oracle) {
                     std::cerr << "oracle rotation=" << weight_rotation << " relief=" << required
                               << " full=" << full_catalog << " expected=" << oracle
@@ -5171,6 +5180,10 @@ void test_lease_reclaim_releases_least_recent_idle_owners() {
         (void)finish_active(manager, program, request);
     }
     program.retained_kv_pages[82] = {};
+    std::vector<std::uint32_t> observed;
+    manager.set_eviction_observer([&](std::uint32_t, const FakeContinuationHandle& evicted) {
+        observed.push_back(evicted.content_key);
+    });
 
     require(manager.reclaim_device_kv_for_lease(program, 1, 0) == 1 &&
                 program.released_continuation_keys == std::vector<std::uint32_t>{81},
@@ -5180,6 +5193,12 @@ void test_lease_reclaim_releases_least_recent_idle_owners() {
             "lease reclaim released an owner that frees no Device page");
     require(manager.reclaim_device_kv_for_lease(program, 1, 0) == 0,
             "lease reclaim released an owner with no Device page to give back");
+    require(manager.reclaim_oldest_owner(program) == 1 &&
+                program.released_continuation_keys == std::vector<std::uint32_t>{81, 83, 82} &&
+                manager.reclaim_oldest_owner(program) == 0,
+            "an owner with no Device page did not make room for a State image");
+    require(observed == program.released_continuation_keys,
+            "an owner was released before its slot file could be written");
     auto inspection = manager.inspect(program, FakePreparedPrompt{81}, make_base(81), 90);
     require(inspection.choice.has_value() &&
                 inspection.choice->summary().reusable_prompt_tokens == 0,

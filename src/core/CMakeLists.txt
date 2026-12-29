@@ -4,10 +4,12 @@
 # it, with the requirements declared here, instead of compiling copies of these units.
 add_library(ninfer_core_device STATIC
   device.cu
+  device_probe.cu
   device_launch.cpp
   device_wait.cu
   nvlink.cpp
   nvml_library.cpp
+  gpu_socket.cpp
   peer_preflight.cpp
   tensor_parallel.cu
 )
@@ -35,6 +37,7 @@ target_link_libraries(ninfer_core_device PRIVATE ${CMAKE_DL_LIBS})
 add_library(ninfer_core STATIC
   arena.cu
   expert_parallel.cpp
+  fast_decode_exchange.cu
   graph_branch.cpp
   stage_link.cu
   tensor_split.cpp
@@ -49,13 +52,18 @@ add_library(ninfer_core STATIC
   cpu_spin_pool.cpp
   expert_split.cpp
   expert_tier.cpp
+  prompt_span.cpp
   gdn_replay_records.cpp
   cyclic_kv_cache.cpp
   host_kv_arena.cpp
   disk_kv_store.cpp
   disk_kv_bridge.cpp
+  device_readback.cpp
+  snapshot_file.cpp
   direct_storage_reader.cpp
   file_read_queue.cpp
+  file_read_pool.cpp
+  read_pool.cpp
   expert_mirror.cpp
   expert_direct.cpp
   paged_kv_cache.cpp
@@ -64,6 +72,7 @@ add_library(ninfer_core STATIC
   think_stitch_policy.cpp
   storage_io_telemetry.cpp
   kv_expert_loan.cpp
+  workspace_expert_loan.cpp
   linear_attention_state.cpp
   layout.cpp
   tensor.cpp

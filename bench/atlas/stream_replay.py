@@ -11,7 +11,7 @@ from pathlib import Path
 
 import os
 
-MODEL = "qwen4-35b-a3b-nvfp4"
+MODEL = os.environ.get("ATLASINFER_MODEL_ID", "qwen4-35b-a3b-nvfp4")
 URL = os.environ.get("ATLASINFER_REPLAY_URL", "http://127.0.0.1:18990/v1/")
 client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 

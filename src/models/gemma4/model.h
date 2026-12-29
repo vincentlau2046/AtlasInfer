@@ -6,10 +6,11 @@
 
 #include "artifact/materializer.h"
 #include "core/device.h"
-#include "core/expert_delivery.h"
 #include "core/startup.h"
 #include "models/dflash/drafter.h"
 #include "models/dspine/model.h"
+#include "models/expert_banks.h"
+#include "models/stq_experts.h"
 #include "models/expert_parallel.h"
 #include "models/gemma4/config.h"
 #include "models/qwen3_5/frontend/resources.h"
@@ -47,12 +48,7 @@ struct MoeWeights {
     // Expert parallelism: each rank's rows of the two banks (its experts), by rank.
     std::vector<WeightId> gate_up_shares, down_shares;
     WeightId mlp_post_norm; // post_feedforward_layernorm_1 of the dense branch
-};
-
-struct ExpertBanks {
-    QType gate_up_type{}, down_type{};
-    std::uint64_t gate_up_row_bytes = 0, down_row_bytes = 0;
-    ExpertDeliveryLayer delivery;
+    std::optional<StqExpertUses> stq;
 };
 
 struct LayerWeights {
@@ -63,7 +59,7 @@ struct LayerWeights {
 };
 
 struct TextWeights {
-    WeightId output_head, final_norm; // the head is also the token table
+    WeightId output_head, final_norm; // the head is also the token table, STQ rows in its basis
     std::vector<LayerWeights> layers;
 };
 
@@ -108,6 +104,7 @@ enum class VisionPlacement : std::uint8_t {
 
 struct LoadOptions {
     std::filesystem::path artifact;
+    std::optional<std::uint32_t> experts_per_token;
     // Binds the artifact's `mtp` component, which must then exist.
     bool assistant = false;
     // Binds the artifact's `vision` component, which must then exist, in this placement.
@@ -116,6 +113,11 @@ struct LoadOptions {
     // Host experts: at most this many bytes pinned, the rest read from the artifact's files
     // (--expert-host-mib); unset, as many as the host can pin.
     std::optional<std::uint64_t> expert_host_bytes;
+    // Of the host experts not pinned, at most this many bytes held in locked host memory instead
+    // of read from the artifact's files (--expert-locked-mib); unset, as many as the host's
+    // available memory less 4 GiB holds.
+    std::optional<std::uint64_t> expert_locked_bytes;
+    ExpertPinning expert_pinning; // which experts those bytes hold
     // Expert parallelism (`--tensor-parallel`): each device rank's relative share of every MoE
     // block's routed experts; empty for one device. Everything else stays on rank 0, and the
     // experts must be device resident.
@@ -198,6 +200,9 @@ public:
     [[nodiscard]] const BoundWeight& weight(WeightId id) const { return bound_.at(id.index); }
     [[nodiscard]] std::span<const BoundWeight> weight_data() const noexcept { return bound_; }
     [[nodiscard]] ops::WeightInput input(WeightId id) const;
+    [[nodiscard]] RpbhInput rpbh_input(const qwen3_5::RpbhUse& basis, std::size_t rank) const {
+        return replicas_.rpbh_input(bound_, basis, rank);
+    }
     [[nodiscard]] const FrontendResources& resources() const noexcept { return resources_; }
     [[nodiscard]] const InstanceInfo& info() const noexcept { return info_; }
     // The standalone DSpine drafter when the model was loaded with one (LoadOptions::dspine).
@@ -233,6 +238,7 @@ private:
     std::optional<VisionWeights> vision_;
     VisionPlacement vision_placement_ = VisionPlacement::None;
     std::vector<BoundWeight> bound_;
+    qwen3_5::AuxiliaryReplicas replicas_; // of the STQ input bases
     FrontendResources resources_;
     InstanceInfo info_;
     ExpertResidency expert_residency_ = ExpertResidency::Device;
@@ -262,6 +268,7 @@ private:
 [[nodiscard]] std::vector<double> default_expert_split(const artifact::Reader& reader,
                                                        const LoadOptions& options,
                                                        std::span<const std::uint64_t> free_bytes,
-                                                       std::span<const double> speed);
+                                                       std::span<const double> speed,
+                                                       std::optional<std::uint64_t> reserve = {});
 
 } // namespace ninfer::models::gemma4

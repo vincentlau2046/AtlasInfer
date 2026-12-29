@@ -81,6 +81,45 @@ void test_specstitch_concurrency_auto_gating() {
     require(!ninfer::should_interleave_specstitch(1, 1), "queued foreground request blocks interleave");
 }
 
+void test_muse_atem_strips_to_self_and_preserves_tool_call() {
+    const std::string raw =
+        " to=self<|message|>Let me inspect src/foo.cpp before calling bash.<|eom|>"
+        "<|start|>assistant to=bash<|message|>{\"cmd\":\"ls -la\"}<|eom|>";
+    const std::string got  = ninfer::build_muse_specstitch_clean_turn_text(raw);
+    const std::string want = " to=bash<|message|>{\"cmd\":\"ls -la\"}<|eom|>";
+    require(got == want,
+            "Muse ATEM to=self reasoning must be stripped while preserving tool call; got=[" + got +
+                "]");
+}
+
+void test_muse_atem_strips_multiple_to_self_segments_in_one_turn() {
+    const std::string raw =
+        " to=self<|message|>Step 1 internal thought.<|eom|>"
+        "<|start|>assistant to=commentary<|message|>Checking files...<|eom|>"
+        "<|start|>assistant to=self<|message|>Step 2 internal thought.<|eom|>"
+        "<|start|>assistant to=read_file<|message|>{\"path\":\"a.h\"}<|eom|>";
+    const std::string got = ninfer::build_muse_specstitch_clean_turn_text(raw);
+    const std::string want =
+        " to=commentary<|message|>Checking files...<|eom|>"
+        "<|start|>assistant to=read_file<|message|>{\"path\":\"a.h\"}<|eom|>";
+    require(got == want,
+            "All Muse ATEM to=self segments must be stripped while preserving subsequent "
+            "commentary and tool messages; got=[" +
+                got + "]");
+}
+
+void test_muse_atem_returns_empty_when_no_to_self_or_only_reasoning() {
+    const std::string no_reasoning =
+        " to=bash<|message|>{\"cmd\":\"pwd\"}<|eom|>";
+    require(ninfer::build_muse_specstitch_clean_turn_text(no_reasoning).empty(),
+            "Turn without to=self reasoning must return empty (no rewrite needed)");
+
+    const std::string only_reasoning =
+        " to=self<|message|>Thinking without any visible output.<|eom|>";
+    require(ninfer::build_muse_specstitch_clean_turn_text(only_reasoning).empty(),
+            "Reasoning-only turn without visible continuation must return empty");
+}
+
 } // namespace
 
 int main() {
@@ -90,6 +129,9 @@ int main() {
         test_collapses_intermediate_think_blocks_in_prompt_tail();
         test_miss_attribution_and_final_turn_counters();
         test_specstitch_concurrency_auto_gating();
+        test_muse_atem_strips_to_self_and_preserves_tool_call();
+        test_muse_atem_strips_multiple_to_self_segments_in_one_turn();
+        test_muse_atem_returns_empty_when_no_to_self_or_only_reasoning();
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << '\n';
         return 1;

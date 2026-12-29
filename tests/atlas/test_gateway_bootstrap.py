@@ -75,3 +75,28 @@ class Bootstrap(unittest.TestCase):
             with patch.object(atlasfabric, "request", return_value=bad):
                 with self.assertRaises(RuntimeError):
                     atlasfabric.verify_admin_status(18091)
+
+    def test_muse_glimmer_model_route(self):
+        muse_id = "muse-glimmer-1.5-30b-nvfp4"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "af-muse"
+            with patch.object(atlasfabric, "verify_server") as verify:
+                atlasfabric.initialize(root, 18102, model=muse_id)
+                verify.assert_called_once_with(18102, muse_id)
+            profile = json.loads((root / "config/profiles.json").read_text())["profiles"]["atlasinfer"]
+            self.assertEqual(profile["models"], [muse_id])
+        healthy_muse = {
+            "state": "L0_ACTIVE",
+            "model_id": muse_id,
+            "kv_dtype": "int8",
+            "tier_planner": "quartet-cost-aware",
+            "host_cache_budget_mib": 2048.0,
+            "swap_delta_mib": 0.0,
+            "host_weight_shadow_mib": 0.0,
+            "restore_write_overlaps": 0,
+            "ple_read_p99_ms": 0.0,
+            "storage_io_status": "ok",
+        }
+        with patch.object(atlasfabric, "request", return_value=healthy_muse):
+            out = atlasfabric.verify_admin_status(18091, model=muse_id)
+            self.assertEqual(out["model_id"], muse_id)

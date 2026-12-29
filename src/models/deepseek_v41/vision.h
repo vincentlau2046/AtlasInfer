@@ -6,7 +6,8 @@
 // softmax attention with scale 1/sqrt(D) over the image's patches, the output projection with
 // bias) and its SiLU-gated MLP; the final RMS norm leads into the aligner, which projects each
 // downsample_ratio x downsample_ratio cell of the grid (zero past its edge) through the erf GELU
-// into the text model's width. Matrices multiply BF16 inputs into FP32 results (cuBLAS).
+// into the text model's width. Matrices multiply BF16 inputs into FP32 results (cuBLAS); the
+// attention runs in the dense flash Op (16 heads of 64, no score matrix).
 //
 // The span: the learned start row, each aligner row of the grid row by row with the learned
 // newline row after each grid row, the learned end row, rounded to BF16 as the release keeps them.
@@ -51,33 +52,31 @@ public:
 
     // The patches (BF16 [grid_h * grid_w][patch features] on the device) to the span's rows, BF16
     // [span_tokens(aligner rows, aligner columns)][projection_dim] in `out` on the device.
+    // The patch projection finishes reading its input on stream before the final
+    // projection writes the rows. The caller may use the same buffer for both.
     void encode(const __nv_bfloat16* patches, int grid_w, int grid_h, __nv_bfloat16* out,
                 WorkspaceArena& workspace, cudaStream_t stream) const;
 
 private:
-    struct Matrix {
-        const void* data = nullptr; // BF16 [n][k], device or pinned host
-        int n = 0, k = 0;
-        [[nodiscard]] std::size_t bytes() const noexcept { return std::size_t(n) * k * 2; }
-    };
+    // The matrices are BF16 values or STQ rows, on the device or in pinned host memory.
     struct Layer {
-        Matrix qkv, output, gate, up, down;
+        Weight qkv, output, gate, up, down;
         const float *attention_norm = nullptr, *qkv_bias = nullptr, *output_bias = nullptr,
                     *mlp_norm = nullptr;
     };
 
     // out[t][column + j] = sum_k w[j][k] x[t][k] (FP32, row stride ldc) for the w rows.
-    void gemm(const __nv_bfloat16* x, int tokens, const Matrix& w, float* out, int ldc,
-              cudaStream_t stream) const;
+    void gemm(const __nv_bfloat16* x, int tokens, const Weight& w, float* out, int ldc,
+              WorkspaceArena& workspace, cudaStream_t stream) const;
     // Streamed: layer i's matrices in window slot `slot`, uploading them first.
     [[nodiscard]] Layer staged(std::size_t i, int slot) const;
     void upload(std::size_t i, int slot) const;
-    [[nodiscard]] const void* own(const void* host, std::size_t bytes);
+    [[nodiscard]] Weight own(const Weight& host);
 
     VisionConfig config_;
     std::uint32_t max_patches_ = 0;
     bool streamed_             = false;
-    Matrix patch_embedding_, aligner_up_, aligner_out_;
+    Weight patch_embedding_, aligner_up_, aligner_out_;
     const float *patch_bias_ = nullptr, *final_norm_ = nullptr, *aligner_up_bias_ = nullptr,
                 *aligner_out_bias_ = nullptr, *image_start_ = nullptr, *image_newline_ = nullptr,
                 *image_end_ = nullptr;

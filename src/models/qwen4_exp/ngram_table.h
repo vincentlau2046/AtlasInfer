@@ -6,10 +6,11 @@
 // mapping (Mapped). Disk caches recently read rows within its RAM budget. The Ram residency reads
 // the whole table into RAM at startup; RamHot reads the
 // rows a hot-row profile ranks most frequent, as many as a budget holds, and reads the rest from
-// the files. Every mode returns the files' bytes.
+// the files. Every mode returns the staged rows. NF4 expands to BF16 after the read. A table whose
+// rows differ in length has an index (NgramRowIndex), which every mode holds in RAM.
 
 #include "core/file_read_queue.h"
-#include "models/qwen4_exp/read_pool.h"
+#include "core/read_pool.h"
 #include "ninfer/model_enums.h"
 #include "ninfer/observability/resources.h"
 
@@ -20,6 +21,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -34,16 +36,72 @@ struct NgramTableSegment {
     std::uint64_t bytes       = 0;
 };
 
+// Where the rows of an engram_steps_1 table are (docs/hy4-flash.md). They lie one after another,
+// each from a whole byte. The index has an entry for each kGroup rows: the offset of the first one
+// from its layer's first byte (kOffsetBytes, little endian), then a byte a row. Its upper two bits
+// are the row's level, the lower six its length less `base` of its code table, or kRaw for kWidth
+// E4M3 codes. The code table is order * 4 + level; a layer's rows below `second_order` are of order
+// 0 (2-grams), the others of order 1.
+struct NgramRowIndex {
+    static constexpr std::uint32_t kGroup = 64, kOffsetBytes = 5, kWidth = 96, kRaw = 63;
+    static constexpr std::uint32_t kEntryBytes = kOffsetBytes + kGroup;
+    // A staged row (ops::ngram_embed_step_rows): its bytes, zeros up to kWidth, the code table's
+    // number with kRawTag for a raw row, and three zeros.
+    static constexpr std::uint32_t kStagedBytes = 100;
+    static constexpr std::uint8_t kRawTag       = 0x80;
+
+    struct Layer {
+        std::uint64_t first_row    = 0; // of the table's; a layer begins a group
+        std::uint64_t rows         = 0;
+        std::uint64_t second_order = 0; // the table row that begins order 1
+        std::uint64_t first_byte   = 0; // the table's bytes [first_byte, first_byte + bytes)
+        std::uint64_t bytes        = 0;
+        std::array<std::uint8_t, 8> base{};
+    };
+
+    std::vector<NgramTableSegment> segments; // the index's bytes, in order
+    std::vector<Layer> layers;               // in row and byte order, without gaps
+
+    [[nodiscard]] static constexpr std::uint64_t bytes(std::uint64_t rows) noexcept {
+        return (rows + kGroup - 1) / kGroup * kEntryBytes;
+    }
+};
+
 struct NgramTableLayout {
     std::vector<NgramTableSegment> segments; // the table's bytes, in order
     std::uint32_t row_bytes = 0;
     std::uint64_t rows      = 0; // addressable rows
+    std::uint32_t page_bytes = 0; // zero for dense rows
+
+    // NF4 carries one BF16 word for each (scale, code) of each equal-size shard.
+    static constexpr std::size_t kShardBytes = 127 * 16 * 2;
+    std::vector<std::byte> nf4_lut{};
+
+    // Rows of unequal length; row_bytes is then NgramRowIndex::kStagedBytes and position() unused.
+    std::optional<NgramRowIndex> index{};
+
+    [[nodiscard]] std::uint32_t staged_row_bytes() const noexcept {
+        return nf4_lut.empty() ? row_bytes : row_bytes / 9 * 32;
+    }
+
+    [[nodiscard]] std::uint64_t stored_bytes() const noexcept {
+        if (index) { return index->layers.back().first_byte + index->layers.back().bytes; }
+        if (!page_bytes) { return rows * row_bytes; }
+        return (1 + (rows - 1) / (page_bytes / row_bytes)) * page_bytes;
+    }
+
+    [[nodiscard]] std::uint64_t position(std::uint64_t row) const noexcept {
+        if (!page_bytes) { return row * row_bytes; }
+        const auto per = page_bytes / row_bytes;
+        return row / per * page_bytes + row % per * row_bytes;
+    }
 };
 
 struct NgramReadOptions {
     NgramResidency residency = NgramResidency::Disk;
     NgramIo io               = NgramIo::Buffered;
     // Disk: cached rows and their index, zero disables caching. RamHot: resident rows and index.
+    // Both with the row index of a table of unequal rows, which every residency holds.
     std::uint64_t budget_bytes = 0;
     // RamHot: most frequent first; the leading rows that fit become resident.
     std::vector<std::uint32_t> hot_rows;
@@ -52,6 +110,8 @@ struct NgramReadOptions {
     // A batch's rows that the files serve are read once each however often the batch addresses
     // them (repeated n-grams, image positions); the others get copies.
     bool dedupe = true;
+    // Ram and RamHot take their memory and leave its rows zero (EngineOptions::memory_plan).
+    bool zero_rows = false;
 };
 
 class NgramTableReader {
@@ -77,9 +137,9 @@ public:
     [[nodiscard]] const char* io_backend() const noexcept;
 
     // Starts copying the rows `row_ids` addresses, in order, into `out` (row_ids.size() *
-    // row_bytes); the resident rows are copied before it returns. Both spans stay untouched by
-    // the caller until wait(), which also copies a row the batch repeats (options().dedupe). One
-    // batch at a time. A row id past the table throws std::out_of_range.
+    // staged_row_bytes()); the resident rows are copied before it returns. Both spans stay
+    // untouched by the caller until wait(), which also copies a row the batch repeats
+    // (options().dedupe). One batch at a time. A row id past the table throws std::out_of_range.
     void submit(std::span<const std::uint64_t> row_ids, std::span<std::uint8_t> out);
     // Waits for the batch submit() started, reading with the pool, and rethrows a failed read as
     // std::runtime_error.
@@ -116,18 +176,43 @@ public:
     [[nodiscard]] NgramTableStats counters() const;
 
 private:
+    // A row's bytes in the table, and the tag of a staged row of unequal length.
+    struct Extent {
+        std::uint64_t position = 0;
+        std::uint32_t bytes    = 0;
+        std::uint8_t tag       = 0;
+    };
+
+    void expand_nf4();
     struct File;
     class Memory;
+    class RowIndex;
     class RowCache;
     class Lookahead;
     class Hints;
     class Deferred;
     class Warmer;
 
+    [[nodiscard]] Extent extent(std::uint64_t row) const noexcept;
+    // Fills a staged row behind the extent's bytes, which a read or a copy brings.
+    void close_row(const Extent& at, std::uint8_t* destination) const noexcept;
+    // Calls piece(segment, offset in its file, bytes) for each file range of table bytes.
+    template <class F>
+    void each_segment(std::uint64_t offset, std::uint64_t bytes, F&& piece) const;
+    // Queues the reads of one row into its staged place.
+    void queue_row(std::uint64_t row, std::uint8_t* destination,
+                   std::vector<QueuedFileRead>& reads) const;
+    void read_row(std::uint64_t row, std::uint8_t* destination) const;
+    // Copies rows out of a table held in RAM whole.
+    void gather_indexed(std::span<const std::uint64_t> ids, std::uint8_t* out) const;
+
     // Reads `bytes` of the table at table offset `offset`, across segments, from the files.
+    void read_physical(std::uint64_t offset, std::uint8_t* destination, std::size_t bytes) const;
     void read(std::uint64_t offset, std::uint8_t* destination, std::size_t bytes) const;
     // Copies [first, first + count) table rows into `destination` for a residency's load.
     void load(std::uint64_t first, std::uint64_t count, std::uint8_t* destination) const;
+    void load_index();
+    [[nodiscard]] std::uint64_t rows_budget() const;
     void load_resident();
     void load_hot();
     [[nodiscard]] std::int64_t hot_slot(std::uint64_t row) const noexcept;
@@ -136,7 +221,8 @@ private:
     NgramReadOptions options_;
     std::vector<std::unique_ptr<File>> files_; // one per segment
     std::vector<std::uint64_t> starts_;        // table offset of each segment
-    std::unique_ptr<Memory> resident_;         // Ram: the table; RamHot: the hot rows by row id
+    std::unique_ptr<RowIndex> index_;          // rows of unequal length
+    std::unique_ptr<Memory> resident_; // Ram: the table; RamHot: the staged hot rows by row id
     std::unique_ptr<RowCache> cache_;          // Disk: bounded rows, populated after successful reads
     mutable std::mutex cache_mutex_;           // cache_ between the owner and prefetch()
     std::atomic<std::uint64_t> resident_rows_{0};
@@ -157,6 +243,7 @@ private:
     std::vector<std::pair<std::uint64_t, std::uint32_t>> order_, order_scratch_;
     std::vector<std::uint32_t> radix_counts_;
     std::vector<std::uint32_t> admissions_;
+    std::vector<std::size_t> page_groups_;
     std::span<const std::uint64_t> batch_ids_;
     std::span<std::uint8_t> batch_out_;
     std::chrono::steady_clock::time_point batch_start_;

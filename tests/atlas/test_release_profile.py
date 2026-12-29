@@ -1,4 +1,4 @@
-"""Check the shipped profile, version policy and replay failure conditions."""
+"""Check the shipped profiles, version policy and replay failure conditions."""
 import json
 import os
 import subprocess
@@ -15,10 +15,18 @@ class Release(unittest.TestCase):
     def test_version_line_and_image(self):
         version = json.loads((ROOT / "ORIGIN.json").read_text())["version"]
         self.assertRegex(version, r"^0\.2\.\d+$")
-        for path in ("scripts/build-image.sh", "scripts/run-container.sh", "scripts/qwen4-35b.sh",
-                     "compose.yaml", "README.md", "tests/atlas/conftest.py"):
+        for path in (
+            "scripts/build-image.sh",
+            "scripts/run-container.sh",
+            "scripts/qwen4-35b.sh",
+            "scripts/muse-glimmer-1.5.sh",
+            "compose.yaml",
+            "compose.muse-glimmer.yaml",
+            "README.md",
+            "tests/atlas/conftest.py",
+        ):
             with self.subTest(path=path):
-                self.assertIn(f"atlasinfer:qwen4-35b-{version}-sm120a", (ROOT / path).read_text())
+                self.assertIn(f"atlasinfer:{version}-sm120a", (ROOT / path).read_text())
 
     def test_digest_order_and_missing_results(self):
         ref = dict(requests=2, empty=0, hashes=["a", "b"])
@@ -28,7 +36,7 @@ class Release(unittest.TestCase):
         with self.assertRaises(ValueError):
             differences(dict(ref, empty=1), ref)
 
-    def test_launcher_policy(self):
+    def test_qwen4_launcher_policy(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             models = base / "models"
@@ -89,3 +97,69 @@ class Release(unittest.TestCase):
                 text=True, capture_output=True,
             )
             self.assertNotEqual(bad_cache.returncode, 0)
+
+    def test_muse_glimmer_launcher_policy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            models = base / "models"
+            models.mkdir()
+            (models / "Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer").write_text("fixture")
+            docker = base / "docker"
+            docker.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+            docker.chmod(0o700)
+            env = dict(PATH=tmp + os.pathsep + os.environ["PATH"], HOME=tmp,
+                       ATLASINFER_MODEL_DIR=str(models))
+            for profile in ("balanced", "desktop", "longctx", "exact", "typo"):
+                with self.subTest(profile=profile):
+                    env["ATLASINFER_PROFILE"] = profile
+                    proc = subprocess.run(["bash", ROOT / "scripts/muse-glimmer-1.5.sh"], env=env,
+                                          text=True, capture_output=True)
+                    args = proc.stdout.splitlines()
+                    if profile == "typo":
+                        self.assertNotEqual(proc.returncode, 0)
+                        self.assertNotIn("run", args)
+                        continue
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(args[args.index("--model-id") + 1], "muse-glimmer-1.5-30b-nvfp4")
+                    self.assertEqual(args[args.index("--host-weight-policy") + 1], "evict")
+                    self.assertEqual(args[args.index("--tier-planner") + 1], "quartet-cost-aware")
+                    self.assertIn("--recover-invariant-failures", args)
+                    self.assertEqual(args[args.index("--spec") + 1], "dflash2")
+                    self.assertEqual(args[args.index("--draft-tokens") + 1], "7")
+                    self.assertEqual(args[args.index("--host-cache-mib") + 1], "auto")
+                    self.assertNotIn("--vision", args)
+                    if profile == "balanced":
+                        self.assertEqual(args[args.index("--kv-dtype") + 1], "int8")
+                        self.assertEqual(args[args.index("--max-context") + 1], "65536")
+                        self.assertEqual(args[args.index("--max-concurrency") + 1], "8")
+                        self.assertNotIn("--think-stitch", args)
+                        self.assertIn("--disk-kv-restore", args)
+                    elif profile == "desktop":
+                        self.assertEqual(args[args.index("--kv-dtype") + 1], "int8")
+                        self.assertEqual(args[args.index("--think-stitch") + 1], "tool-gap-spec")
+                        self.assertIn("--disk-kv-restore", args)
+                    elif profile == "longctx":
+                        self.assertEqual(args[args.index("--kv-dtype") + 1], "k8v4")
+                        self.assertEqual(args[args.index("--max-context") + 1], "131072")
+                        self.assertEqual(args[args.index("--max-concurrency") + 1], "4")
+                        self.assertIn("--disk-kv-restore", args)
+                    elif profile == "exact":
+                        self.assertEqual(args[args.index("--kv-dtype") + 1], "bf16")
+                        self.assertEqual(args[args.index("--max-concurrency") + 1], "1")
+                        self.assertIn("--nvfp4-w4a16", args)
+                        self.assertIn("--draft-gemv-order", args)
+                        self.assertNotIn("--disk-kv-restore", args)
+            vis_env = dict(env, ATLASINFER_PROFILE="balanced", ATLASINFER_VISION="1",
+                           ATLASINFER_VISION_RESIDENCY="resident")
+            vis_proc = subprocess.run(["bash", ROOT / "scripts/muse-glimmer-1.5.sh"], env=vis_env,
+                                      text=True, capture_output=True)
+            self.assertEqual(vis_proc.returncode, 0, vis_proc.stderr)
+            vis_args = vis_proc.stdout.splitlines()
+            self.assertIn("--vision", vis_args)
+            self.assertEqual(vis_args[vis_args.index("--vision-residency") + 1], "resident")
+            bad_vis = subprocess.run(
+                ["bash", ROOT / "scripts/muse-glimmer-1.5.sh"],
+                env=dict(env, ATLASINFER_PROFILE="balanced", ATLASINFER_VISION="2"),
+                text=True, capture_output=True,
+            )
+            self.assertNotEqual(bad_vis.returncode, 0)

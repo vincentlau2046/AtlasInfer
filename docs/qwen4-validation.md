@@ -1,8 +1,30 @@
 # Qwen4-35B 容器验证记录
 
-2026-12-29，Ubuntu 26.04.1 x86_64，一张 RTX 5090 D 32 GB，驱动 615.71.09，Docker 29.1.3，NVIDIA Container Toolkit 1.20.1。使用已有工具链缓存离线构建 `sm_120a` 镜像（`./scripts/build-image.sh --offline`）。实测 `nvcc 13.1.115`、`libcudart 13.1.80`、`cuBLAS 13.2.2.2`。产品版本以 [ORIGIN.json](../ORIGIN.json)（`0.2.16`）为准，镜像内原生程序报告 `ninfer-serve untagged+unknown`，需用镜像摘要核对具体构建。模型与表的摘要见[部署说明](qwen4-deployment.md)。仅复核此单卡 Linux 平台，未测 Windows、多 GPU、其他 GPU 架构、长时间压测或客户现场。镜像构建和归档不包含模型权重。
+2026-12-29，Ubuntu 26.04.1 x86_64，一张 RTX 5090 D 32 GB，驱动 615.71.09，Docker 29.1.3，NVIDIA Container Toolkit 1.20.1。使用已有工具链缓存离线构建 `sm_120a` 统一镜像（`./scripts/build-image.sh --offline`）。实测 `nvcc 13.1.115`、`libcudart 13.1.80`、`cuBLAS 13.2.2.2`。产品版本以 [ORIGIN.json](../ORIGIN.json)（`0.2.17`）为准，镜像内原生程序报告 `ninfer-serve untagged+unknown`，需用镜像摘要核对具体构建。模型与表的摘要见[部署说明](qwen4-deployment.md)。仅复核此单卡 Linux 平台，未测 Windows、多 GPU、其他 GPU 架构、长时间压测或客户现场。镜像构建和归档不包含模型权重。
 
-## 交付物与离线加载演练（v0.2.16）
+## 交付物与离线加载演练（v0.2.17）
+
+| 交付物 | 值 |
+|---|---|
+| 统一镜像标签 | `atlasinfer:0.2.17-sm120a` |
+| 本地 OCI 镜像摘要（ID） | `sha256:1ab9de471a20e953be86b46fb4f7de1270a8876af73a89fb12012cb8c0659075` |
+| `docker save` 离线归档大小 | `560 MiB`（展开镜像 `1.48 GB`） |
+| `docker save` 归档 SHA-256 | `ff26f769080087c5a48ed470d5a3d2c682217d6988ffcc282560ee47a9bf3c72` |
+
+已在本机完整执行离线交付闭环：`docker save` → `sha256sum` → `docker rmi` 删除本地镜像 → `docker load` 恢复且镜像 ID 完全一致 → 基于重载镜像通过 [scripts/qwen4-35b.sh](../scripts/qwen4-35b.sh) 完成 `persistent` 档位全链路零回归实测。
+
+### v0.2.17 零回归实测（对比 v0.2.16）
+
+| 版本 | 耗时（s） | token/s | 首内容 P50 | 首内容 P95 | 最大间隔 | ≥1s 卡顿 | 停机（s） | 宿主匿名峰值（MiB） | PLE P50/P99 (ms) | 重叠数 | 状态 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---|
+| v0.2.16 交付镜像 | 23.18 | 187.81 | 984.32 | 5832.15 | 631.94 | 0 | 1.23 | 3048 | 0.50 / 5.00 | 0 | `ok` |
+| v0.2.17 初测（per-4MiB `fdatasync` 退化，已修） | 34.41 | 126.72 | 1979.90 | 7429.37 | 806.85 | 0 | 8.75 | 3121 | 0.50 / 20.00 | 0 | `degraded_spill_wait` |
+| **v0.2.17 最终交付镜像（`sync_file_range` 修复）** | **22.54** | **193.06** | 1013.01 | **5243.72** | **453.04** | **0** | 2.03 | 3120 | 0.50 / 20.00 | **0** | **`ok`** |
+
+- **零回归达标且小幅提速**：最终交付镜像在 8 路 74 轮编码轨迹上达到 **`193.06 tok/s`**（相比 `v0.2.16` 提升 **+2.8%**，首内容 P95 由 `5,832 ms` 降至 `5,244 ms`，最大间隔由 `632 ms` 降至 `453 ms`，`0` 卡顿，`host_weight_shadow_mib = 0.0`，`swap_delta_mib = 0.0`，`restore_write_overlaps = 0`，`storage_io_status = ok`）。
+- **诚实披露的次要观测**：因上游 `ContextImageStore` 开启写前预刷（`write_ahead()`），本轮 8 路 74 轮期间产生 `84` 次后台异步写盘与 `50` 次同步等待（`spill_sync_wait_ms_max = 174.1 ms`），`ple_read_p99_ms` 较 `v0.2.16` 的 `5.0 ms` 升至 `20.0 ms`（仍在 `25 ms` 告警阈值内，整体吞吐与最大间隔更优），停机刷盘 `2.03 s`（vs `1.23 s`）。写前预刷调度与高并发溢写策略将在 `v0.2.18/v0.2.19` 统一压测优化。
+
+## 历史交付物记录（v0.2.16）
 
 | 交付物 | 值 |
 |---|---|

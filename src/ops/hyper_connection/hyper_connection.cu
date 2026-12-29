@@ -11,28 +11,36 @@
 // input staged in shared memory. Q8_0 matrices take kernels of their own: a warp copies runs of
 // 34-byte blocks into shared memory in 16-byte vectors, and each lane decodes four weights at a
 // time into FP32 once and multiplies them with the FP32 activations of every token, the lanes'
-// activation vectors adjacent. Wider calls run the down and up products as cuBLAS tensor-core GEMMs
-// over BF16 operands (the normalized stack and the low-rank activation rounded to BF16, as the
-// checkpoint's own arithmetic keeps them, Q8_0 matrices rounded to BF16 first) and keep the four
-// inject rows on the FP32 GEMVs. On sm_90+ devices a call of up to eight tokens whose matrices
-// share a format takes two launches instead of the first three, the fused write included
-// (hc_cluster_down_kernel and hc_cluster_mix_kernel), unless the device's route profile names the
-// `narrow` launches above for its width (read_key); its products keep FP32 operands and sum in
-// another order.
+// activation vectors adjacent. 12-bit BF16 matrices take those of coded_read.cu. Wider calls run
+// the down and up products on tensor cores over BF16 operands (the normalized stack and the
+// low-rank activation rounded to BF16, as the checkpoint's own arithmetic keeps them, Q8_0 matrices
+// rounded to BF16 first) and the four inject rows in FP32: from Ampere on in the launches of
+// prompt_read.cu, on older cards, whose BF16 products are emulated, as cuBLAS GEMMs beside the FP32
+// GEMVs. On sm_90+ devices a call of up to eight tokens whose matrices are all BF16 or all Q8_0
+// takes two launches instead of the first three, the fused write included (hc_cluster_down_kernel
+// and hc_cluster_mix_kernel), unless the device's route profile names the `narrow` launches above
+// for its width (read_key); its products keep FP32 operands and sum in another order. Independent
+// decode columns past eight take the narrow launches in groups (column_groups.cuh), or the cluster
+// launches and the BF16 rows of hidden 5120 eight columns at a time.
 #include "ninfer/ops/hyper_connection.h"
 #include "ops/common/bf16_lt.h"
+#include "ops/common/cublas_call.h"
 #include "ops/common/device_route_lookup.h"
 #include "ops/common/direct_weight.cuh"
+#include "ops/hyper_connection/coded_read.h"
+#include "ops/hyper_connection/column_groups.cuh"
+#include "ops/hyper_connection/prompt_read.h"
+#include "ops/linear/sm70/sm70_gemm.h"
 
 #include "core/device_launch.h"
 #include "core/layout.h"
 #include "core/pdl_arch.cuh"
-#include "ops/common/math.h"
+#include "ops/common/math.cuh"
 
 #include <cooperative_groups.h>
-#include <cublas_v2.h>
 #include <cuda_bf16.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -46,8 +54,6 @@ constexpr std::int32_t kStreams = 4;
 constexpr int kColumnChunk = 8;
 // The down GEMV: one CTA per row, its warps splitting the streams * hidden input.
 constexpr int kDownWarps = 8;
-// Rows of [down; inject] one narrow down CTA takes: they share each activation load.
-constexpr int kDownRows = 2;
 // The up GEMV: per CTA eight hidden indices, one warp per stream, four lanes per low-rank row.
 constexpr int kUpRows  = 8;
 constexpr int kUpLanes = 4;
@@ -77,6 +83,11 @@ struct Geometry {
     // vectors a lane.
     static constexpr int kDownSlice   = kWidth / kDownWarps;
     static constexpr int kDownVectors = kDownSlice / 256;
+    // Rows of [down; inject] one narrow down CTA takes: they share each activation load. On an RTX
+    // 3090 four rows were the faster at hidden 2048 in every call and at 2560 in one of more than
+    // eight tokens, two at 2560 in one of three to eight and at 5120.
+    template <class Columns>
+    static constexpr int kDownRows = Hidden == 2048 || (Hidden == 2560 && Columns::kWide) ? 4 : 2;
     static constexpr int kUpVectors   = Lowrank / 8; // 16-byte vectors of one up row
     // The norm: one thread per kNormValues values of a stream (four, or eight past 4096 values so
     // that a block stays within 1024 threads), kNormValues / 4 float4 vectors kNormThreads apart.
@@ -119,8 +130,6 @@ __device__ __forceinline__ float warp_sum(float value) {
     return value;
 }
 
-__device__ __forceinline__ float sigmoid_f(float x) { return 1.0f / (1.0f + __expf(-x)); }
-
 __device__ __forceinline__ float to_float(float value) { return value; }
 __device__ __forceinline__ float to_float(__nv_bfloat16 value) { return __bfloat162float(value); }
 
@@ -140,6 +149,13 @@ __device__ __forceinline__ void load_f32x8(const float* p, float (&out)[8]) {
     const float4 b = *reinterpret_cast<const float4*>(p + 4);
     out[0] = a.x, out[1] = a.y, out[2] = a.z, out[3] = a.w;
     out[4] = b.x, out[5] = b.y, out[6] = b.z, out[7] = b.w;
+}
+
+__device__ __forceinline__ float dot4(const float4& w, const float4& x, float sum) {
+    sum = fmaf(w.x, x.x, sum);
+    sum = fmaf(w.y, x.y, sum);
+    sum = fmaf(w.z, x.z, sum);
+    return fmaf(w.w, x.w, sum);
 }
 
 // One block per (stream, token), G::kNormValues values per thread (float4 vectors
@@ -168,11 +184,17 @@ __device__ __forceinline__ void normalize_stream(
             reinterpret_cast<float4*>(stack + base)[at] = x[v];
         }
     }
-    float local = x[0].x * x[0].x + x[0].y * x[0].y + x[0].z * x[0].z + x[0].w * x[0].w;
+    // Fix the first rounded square. Otherwise the compiler can contract either of
+    // the first two products with the addition and change the FP32 injection.
+    const auto square_sum = [](float4 v) {
+        float sum = __fmul_rn(v.y, v.y);
+        sum = fmaf(v.x, v.x, sum);
+        sum = fmaf(v.z, v.z, sum);
+        return fmaf(v.w, v.w, sum);
+    };
+    float local = square_sum(x[0]);
 #pragma unroll
-    for (int v = 1; v < kVectors; ++v) {
-        local += x[v].x * x[v].x + x[v].y * x[v].y + x[v].z * x[v].z + x[v].w * x[v].w;
-    }
+    for (int v = 1; v < kVectors; ++v) { local += square_sum(x[v]); }
     float sum = warp_sum(local);
     if ((threadIdx.x & 31) == 0) { partial[threadIdx.x >> 5] = sum; }
     __syncthreads();
@@ -268,30 +290,32 @@ __global__ void __launch_bounds__(kDownWarps * 32)
     v /= kStreams;
     const int t = t0 + lane;
     if (row < G::kLowrank) {
-        low[static_cast<std::int64_t>(t) * G::kLowrank + row] = v * sigmoid_f(v);
+        low[static_cast<std::int64_t>(t) * G::kLowrank + row] = v * sigmoid_approx(v);
     } else {
         inject_weights[static_cast<std::int64_t>(t) * kStreams + row - G::kLowrank] =
-            2.0f * sigmoid_f(v);
+            2.0f * sigmoid_approx(v);
     }
 }
 
-// The narrow form of hc_down_kernel for T tokens (all of them): one block per kDownRows rows of
-// [down; inject] (`rows` of them), each warp a G::kDownSlice-wide slice of every row. A thread loads
-// its rows' weight vectors first and each activation vector once for all of them; every row
-// accumulates in the same order as hc_down_kernel, so the two agree bit for bit.
-template <class G, int T>
+// The narrow form of hc_down_kernel for the call's columns (column_groups.cuh): one block per
+// G::kDownRows rows of [down; inject] (`rows` of them), each warp a G::kDownSlice-wide slice of
+// every row. A thread loads its rows' weight vectors first and each activation vector once for all
+// of them.
+template <class G, class Columns>
 __global__ void __launch_bounds__(kDownWarps * 32)
     hc_down_narrow_kernel(const float* __restrict__ normalized,
                           const __nv_bfloat16* __restrict__ down,
                           const __nv_bfloat16* __restrict__ inject, int rows,
-                          float* __restrict__ low, float* __restrict__ inject_weights) {
-    __shared__ float partial[kDownWarps][kDownRows][T];
-    const int row0 = static_cast<int>(blockIdx.x) * kDownRows;
+                          float* __restrict__ low, float* __restrict__ inject_weights,
+                          Columns columns) {
+    constexpr int T = Columns::kGroup, kRows = G::template kDownRows<Columns>;
+    __shared__ float partial[Columns::kBuffers][kDownWarps][kRows][T];
+    const int row0 = static_cast<int>(blockIdx.x) * kRows;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int first = warp * G::kDownSlice;
-    uint4 w[kDownRows][G::kDownVectors];
+    uint4 w[kRows][G::kDownVectors];
 #pragma unroll
-    for (int r = 0; r < kDownRows; ++r) {
+    for (int r = 0; r < kRows; ++r) {
         const int row = min(row0 + r, rows - 1);
         const __nv_bfloat16* weights =
             row < G::kLowrank ? down + static_cast<std::int64_t>(row) * G::kWidth
@@ -302,57 +326,54 @@ __global__ void __launch_bounds__(kDownWarps * 32)
         }
     }
     ninfer::pdl::arch_wait_release();
-    const float* const xn   = ninfer::pdl::arch_coherent(normalized);
-    float acc[kDownRows][T] = {};
+    const float* const xn = ninfer::pdl::arch_coherent(normalized) + first;
+    for (int group = 0; group < columns.groups(); ++group) {
+        auto& sums          = partial[columns.buffer(group)];
+        float acc[kRows][T] = {};
 #pragma unroll
-    for (int i = 0; i < G::kDownVectors; ++i) {
-        const int k = first + 8 * (lane + 32 * i);
+        for (int i = 0; i < G::kDownVectors; ++i) {
 #pragma unroll
-        for (int j = 0; j < T; ++j) {
-            float x[8];
-            load_f32x8(xn + static_cast<std::int64_t>(j) * G::kWidth + k, x);
+            for (int j = 0; j < T; ++j) {
+                float x[8];
+                load_f32x8(xn + columns.at(group, j) * G::kWidth + 8 * (lane + 32 * i), x);
 #pragma unroll
-            for (int r = 0; r < kDownRows; ++r) {
-                float v[8];
-                unpack_bf16x8(w[r][i], v);
+                for (int r = 0; r < kRows; ++r) {
+                    float v[8];
+                    unpack_bf16x8(w[r][i], v);
 #pragma unroll
-                for (int e = 0; e < 8; ++e) { acc[r][j] = fmaf(v[e], x[e], acc[r][j]); }
+                    for (int e = 0; e < 8; ++e) { acc[r][j] = fmaf(v[e], x[e], acc[r][j]); }
+                }
             }
         }
-    }
+        detail::store_warp_sums(acc, sums[warp], lane);
+        __syncthreads();
+        if (threadIdx.x >= kRows * T) { continue; }
+        const int r = threadIdx.x / T, j = threadIdx.x % T;
+        const int row = row0 + r;
+        if (row >= rows || !columns.holds(group, j)) { continue; }
+        const std::int64_t t = columns.at(group, j);
+        float v              = 0.0f;
 #pragma unroll
-    for (int r = 0; r < kDownRows; ++r) {
-#pragma unroll
-        for (int j = 0; j < T; ++j) {
-            const float v = warp_sum(acc[r][j]);
-            if (lane == 0) { partial[warp][r][j] = v; }
+        for (int w8 = 0; w8 < kDownWarps; ++w8) { v += sums[w8][r][j]; }
+        v /= kStreams;
+        if (row < G::kLowrank) {
+            low[t * G::kLowrank + row] = v * sigmoid_approx(v);
+        } else {
+            inject_weights[t * kStreams + row - G::kLowrank] = 2.0f * sigmoid_approx(v);
         }
-    }
-    __syncthreads();
-    if (threadIdx.x >= kDownRows * T) { return; }
-    const int r = threadIdx.x / T, t = threadIdx.x % T;
-    const int row = row0 + r;
-    if (row >= rows) { return; }
-    float v = 0.0f;
-#pragma unroll
-    for (int w8 = 0; w8 < kDownWarps; ++w8) { v += partial[w8][r][t]; }
-    v /= kStreams;
-    if (row < G::kLowrank) {
-        low[static_cast<std::int64_t>(t) * G::kLowrank + row] = v * sigmoid_f(v);
-    } else {
-        inject_weights[static_cast<std::int64_t>(t) * kStreams + row - G::kLowrank] =
-            2.0f * sigmoid_f(v);
     }
 }
 
-// One block per eight consecutive hidden indices, for T tokens (all of them), one warp per stream
+// One block per eight consecutive hidden indices, for the call's columns, one warp per stream
 // c: the eight gate rows c * hidden + d of `up` are contiguous (each lowrank wide), four lanes on
 // each, their weight vectors loaded before the products and the low-rank input staged in shared
 // memory. Then mixed[d] = (1/n) sum_c sigmoid(gate_c) xn[c, d].
-template <class G, int T>
+template <class G, class Columns>
 __global__ void __launch_bounds__(kStreams * 32)
     hc_up_mix_kernel(const float* __restrict__ normalized, const float* __restrict__ low,
-                     const __nv_bfloat16* __restrict__ up, __nv_bfloat16* __restrict__ mixed) {
+                     const __nv_bfloat16* __restrict__ up, __nv_bfloat16* __restrict__ mixed,
+                     Columns columns) {
+    constexpr int T        = Columns::kGroup;
     constexpr int kVectors = G::kUpVectors / kUpLanes;
     __shared__ float gated[kStreams][kUpRows][T];
     __shared__ __align__(16) float staged[T][G::kLowrank];
@@ -370,40 +391,43 @@ __global__ void __launch_bounds__(kStreams * 32)
     ninfer::pdl::arch_wait_release();
     normalized = ninfer::pdl::arch_coherent(normalized);
     low        = ninfer::pdl::arch_coherent(low);
-    for (int i = threadIdx.x; i < T * G::kLowrank / 4; i += kStreams * 32) {
-        reinterpret_cast<float4*>(&staged[0][0])[i] = reinterpret_cast<const float4*>(low)[i];
-    }
-    __syncthreads();
-    float acc[T] = {};
+    for (int group = 0; group < columns.groups(); ++group) {
+        // The group before has read its gates and inputs.
+        if (group != 0) { __syncthreads(); }
+        columns.template stage<G::kLowrank, 1, kStreams * 32>(low, group, &staged[0][0]);
+        __syncthreads();
+        float acc[T] = {};
 #pragma unroll
-    for (int i = 0; i < kVectors; ++i) {
-        const int v = part + kUpLanes * i;
-        float wf[8];
-        unpack_bf16x8(w[i], wf);
+        for (int i = 0; i < kVectors; ++i) {
+            const int v = part + kUpLanes * i;
+            float wf[8];
+            unpack_bf16x8(w[i], wf);
+#pragma unroll
+            for (int j = 0; j < T; ++j) {
+                float x[8];
+                load_f32x8(&staged[j][8 * v], x);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) { acc[j] = fmaf(wf[e], x[e], acc[j]); }
+            }
+        }
 #pragma unroll
         for (int j = 0; j < T; ++j) {
-            float x[8];
-            load_f32x8(&staged[j][8 * v], x);
-#pragma unroll
-            for (int e = 0; e < 8; ++e) { acc[j] = fmaf(wf[e], x[e], acc[j]); }
+            acc[j] += __shfl_xor_sync(0xffffffffu, acc[j], 1);
+            acc[j] += __shfl_xor_sync(0xffffffffu, acc[j], 2);
+            if (part == 0) {
+                gated[c][r][j] = sigmoid_approx(acc[j]) *
+                                 normalized[columns.at(group, j) * G::kWidth + c * G::kHidden + d];
+            }
         }
-    }
+        __syncthreads();
+        if (threadIdx.x >= kUpRows * T) { continue; }
+        const int row = threadIdx.x / T, j = threadIdx.x % T;
+        if (!columns.holds(group, j)) { continue; }
+        float sum = 0.0f;
 #pragma unroll
-    for (int j = 0; j < T; ++j) {
-        acc[j] += __shfl_xor_sync(0xffffffffu, acc[j], 1);
-        acc[j] += __shfl_xor_sync(0xffffffffu, acc[j], 2);
-        if (part == 0) {
-            gated[c][r][j] = sigmoid_f(acc[j]) *
-                             normalized[static_cast<std::int64_t>(j) * G::kWidth + c * G::kHidden + d];
-        }
+        for (int s = 0; s < kStreams; ++s) { sum += gated[s][row][j]; }
+        mixed[columns.at(group, j) * G::kHidden + d0 + row] = __float2bfloat16_rn(sum / kStreams);
     }
-    __syncthreads();
-    if (threadIdx.x >= kUpRows * T) { return; }
-    const int row = threadIdx.x / T, j = threadIdx.x % T;
-    float sum = 0.0f;
-#pragma unroll
-    for (int s = 0; s < kStreams; ++s) { sum += gated[s][row][j]; }
-    mixed[static_cast<std::int64_t>(j) * G::kHidden + d0 + row] = __float2bfloat16_rn(sum / kStreams);
 }
 
 // Two codes of a 16-bit word as floats: each two's-complement byte, biased by 128, becomes the low
@@ -451,13 +475,6 @@ __device__ __forceinline__ Q8Quad read_q8x4(const std::uint8_t* block, int quad)
             __half2float(__ushort_as_half(words[0]))};
 }
 
-__device__ __forceinline__ float dot4(const float4& w, const float4& x, float sum) {
-    sum = fmaf(w.x, x.x, sum);
-    sum = fmaf(w.y, x.y, sum);
-    sum = fmaf(w.z, x.z, sum);
-    return fmaf(w.w, x.w, sum);
-}
-
 // A run's three 16-byte vectors per lane (the third only on four lanes).
 struct Q8Run {
     uint4 v[3];
@@ -487,14 +504,16 @@ __device__ __forceinline__ void store_q8_run(const Q8Run& run, std::uint8_t* sta
 // inputs) of each, all loads before the first product; lane l then takes the run's 16-byte input
 // vectors l, l + 32, ... (four values of block 4 m + l / 8 each), so a warp's activation loads are
 // contiguous.
-template <class G, int T>
+template <class G, class Columns>
 __global__ void __launch_bounds__(G::kDownQ8Warps * 32)
     hc_down_narrow_q8_kernel(const float* __restrict__ normalized,
                              const std::uint8_t* __restrict__ down,
                              const std::uint8_t* __restrict__ inject, int rows,
-                             float* __restrict__ low, float* __restrict__ inject_weights) {
+                             float* __restrict__ low, float* __restrict__ inject_weights,
+                             Columns columns) {
+    constexpr int T = Columns::kGroup;
     __shared__ __align__(16) std::uint8_t staged[G::kDownQ8Warps][G::kDownQ8Rows][kQ8RunBytes];
-    __shared__ float partial[G::kDownQ8Warps][G::kDownQ8Rows][T];
+    __shared__ float partial[Columns::kBuffers][G::kDownQ8Warps][G::kDownQ8Rows][T];
     const int row0 = static_cast<int>(blockIdx.x) * G::kDownQ8Rows;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     Q8Run runs[G::kDownQ8Rows];
@@ -519,53 +538,52 @@ __global__ void __launch_bounds__(G::kDownQ8Warps * 32)
         }
     }
     ninfer::pdl::arch_wait_release();
-    const float* x0              = ninfer::pdl::arch_coherent(normalized) + warp * 32 * kQ8Values;
-    float acc[G::kDownQ8Rows][T] = {};
+    const float* const x0 = ninfer::pdl::arch_coherent(normalized) + warp * 32 * kQ8Values;
+    for (int group = 0; group < columns.groups(); ++group) {
+        auto& sums                   = partial[columns.buffer(group)];
+        float acc[G::kDownQ8Rows][T] = {};
 #pragma unroll
-    for (int m = 0; m < 8; ++m) {
-        const int vector = lane + 32 * m;
-        float4 w[G::kDownQ8Rows];
+        for (int m = 0; m < 8; ++m) {
+            const int vector = lane + 32 * m;
+            float4 w[G::kDownQ8Rows];
 #pragma unroll
-        for (int r = 0; r < G::kDownQ8Rows; ++r) { w[r] = quads[m][r].values(); }
+            for (int r = 0; r < G::kDownQ8Rows; ++r) { w[r] = quads[m][r].values(); }
 #pragma unroll
-        for (int j = 0; j < T; ++j) {
-            const float4 x = *reinterpret_cast<const float4*>(x0 + std::int64_t(j) * G::kWidth + 4 * vector);
+            for (int j = 0; j < T; ++j) {
+                const float4 x = *reinterpret_cast<const float4*>(
+                    x0 + columns.at(group, j) * G::kWidth + 4 * vector);
 #pragma unroll
-            for (int r = 0; r < G::kDownQ8Rows; ++r) { acc[r][j] = dot4(w[r], x, acc[r][j]); }
+                for (int r = 0; r < G::kDownQ8Rows; ++r) { acc[r][j] = dot4(w[r], x, acc[r][j]); }
+            }
         }
-    }
+        detail::store_warp_sums(acc, sums[warp], lane);
+        __syncthreads();
+        if (threadIdx.x >= G::kDownQ8Rows * T) { continue; }
+        const int r = threadIdx.x / T, j = threadIdx.x % T;
+        const int row = row0 + r;
+        if (row >= rows || !columns.holds(group, j)) { continue; }
+        const std::int64_t t = columns.at(group, j);
+        float v              = 0.0f;
 #pragma unroll
-    for (int r = 0; r < G::kDownQ8Rows; ++r) {
-#pragma unroll
-        for (int j = 0; j < T; ++j) {
-            const float v = warp_sum(acc[r][j]);
-            if (lane == 0) { partial[warp][r][j] = v; }
+        for (int w = 0; w < G::kDownQ8Warps; ++w) { v += sums[w][r][j]; }
+        v /= kStreams;
+        if (row < G::kLowrank) {
+            low[t * G::kLowrank + row] = v * sigmoid_approx(v);
+        } else {
+            inject_weights[t * kStreams + row - G::kLowrank] = 2.0f * sigmoid_approx(v);
         }
-    }
-    __syncthreads();
-    if (threadIdx.x >= G::kDownQ8Rows * T) { return; }
-    const int r = threadIdx.x / T, t = threadIdx.x % T;
-    const int row = row0 + r;
-    if (row >= rows) { return; }
-    float v = 0.0f;
-#pragma unroll
-    for (int w = 0; w < G::kDownQ8Warps; ++w) { v += partial[w][r][t]; }
-    v /= kStreams;
-    if (row < G::kLowrank) {
-        low[static_cast<std::int64_t>(t) * G::kLowrank + row] = v * sigmoid_f(v);
-    } else {
-        inject_weights[static_cast<std::int64_t>(t) * kStreams + row - G::kLowrank] =
-            2.0f * sigmoid_f(v);
     }
 }
 
 // hc_up_mix_kernel over Q8_0 rows: warp c stages the eight rows c * hidden + d0.. of the CTA, the
 // low-rank input staged in shared memory; lane part p of row r takes the row's 16-byte input
 // vectors p, p + 4, ..., so the four lanes of a row read consecutive low-rank vectors.
-template <class G, int T>
+template <class G, class Columns>
 __global__ void __launch_bounds__(kStreams * 32)
     hc_up_mix_q8_kernel(const float* __restrict__ normalized, const float* __restrict__ low,
-                        const std::uint8_t* __restrict__ up, __nv_bfloat16* __restrict__ mixed) {
+                        const std::uint8_t* __restrict__ up, __nv_bfloat16* __restrict__ mixed,
+                        Columns columns) {
+    constexpr int T      = Columns::kGroup;
     constexpr int kLoads = (G::kUpQ8Vectors + 31) / 32;
     __shared__ __align__(16) std::uint8_t staged_rows[kStreams][G::kUpQ8Bytes];
     __shared__ __align__(16) float staged[T][G::kLowrank];
@@ -599,35 +617,40 @@ __global__ void __launch_bounds__(kStreams * 32)
     ninfer::pdl::arch_wait_release();
     normalized = ninfer::pdl::arch_coherent(normalized);
     low        = ninfer::pdl::arch_coherent(low);
-    for (int i = threadIdx.x; i < T * G::kLowrank / 4; i += kStreams * 32) {
-        reinterpret_cast<float4*>(&staged[0][0])[i] = reinterpret_cast<const float4*>(low)[i];
-    }
-    __syncthreads();
-    float acc[T] = {};
+    for (int group = 0; group < columns.groups(); ++group) {
+        // The group before has read its gates and inputs.
+        if (group != 0) { __syncthreads(); }
+        columns.template stage<G::kLowrank, 1, kStreams * 32>(low, group, &staged[0][0]);
+        __syncthreads();
+        float acc[T] = {};
 #pragma unroll
-    for (int m = 0; m < kQuads; ++m) {
-        const int vector = part + kUpLanes * m;
+        for (int m = 0; m < kQuads; ++m) {
+            const int vector = part + kUpLanes * m;
+#pragma unroll
+            for (int j = 0; j < T; ++j) {
+                acc[j] =
+                    dot4(w[m], *reinterpret_cast<const float4*>(&staged[j][4 * vector]), acc[j]);
+            }
+        }
 #pragma unroll
         for (int j = 0; j < T; ++j) {
-            acc[j] = dot4(w[m], *reinterpret_cast<const float4*>(&staged[j][4 * vector]), acc[j]);
+            acc[j] += __shfl_xor_sync(0xffffffffu, acc[j], 1);
+            acc[j] += __shfl_xor_sync(0xffffffffu, acc[j], 2);
+            if (part == 0) {
+                gated[c][r][j] =
+                    sigmoid_approx(acc[j]) *
+                    normalized[columns.at(group, j) * G::kWidth + c * G::kHidden + d0 + r];
+            }
         }
-    }
+        __syncthreads();
+        if (threadIdx.x >= G::kUpQ8Rows * T) { continue; }
+        const int rr = threadIdx.x / T, j = threadIdx.x % T;
+        if (!columns.holds(group, j)) { continue; }
+        float sum = 0.0f;
 #pragma unroll
-    for (int j = 0; j < T; ++j) {
-        acc[j] += __shfl_xor_sync(0xffffffffu, acc[j], 1);
-        acc[j] += __shfl_xor_sync(0xffffffffu, acc[j], 2);
-        if (part == 0) {
-            gated[c][r][j] = sigmoid_f(acc[j]) *
-                             normalized[static_cast<std::int64_t>(j) * G::kWidth + c * G::kHidden + d0 + r];
-        }
+        for (int s = 0; s < kStreams; ++s) { sum += gated[s][rr][j]; }
+        mixed[columns.at(group, j) * G::kHidden + d0 + rr] = __float2bfloat16_rn(sum / kStreams);
     }
-    __syncthreads();
-    if (threadIdx.x >= G::kUpQ8Rows * T) { return; }
-    const int rr = threadIdx.x / T, j = threadIdx.x % T;
-    float sum = 0.0f;
-#pragma unroll
-    for (int s = 0; s < kStreams; ++s) { sum += gated[s][rr][j]; }
-    mixed[static_cast<std::int64_t>(j) * G::kHidden + d0 + rr] = __float2bfloat16_rn(sum / kStreams);
 }
 
 // The wide path's inject rows over Q8_0, kept in FP32 like hc_down_kernel's: CTA (c, chunk) takes
@@ -675,128 +698,7 @@ __global__ void __launch_bounds__(G::kDownQ8Warps * 32)
 #pragma unroll
     for (int w8 = 0; w8 < G::kDownQ8Warps; ++w8) { v += partial[w8][lane]; }
     inject_weights[static_cast<std::int64_t>(t0 + lane) * kStreams + c] =
-        2.0f * sigmoid_f(v / kStreams);
-}
-
-// Reuse each FP32 activation vector for two or four inject rows. Per-row dot
-// and warp/block reduction order exactly match hc_inject_q8_kernel.
-template <class G, int Rows>
-__global__ void __launch_bounds__(G::kDownQ8Warps * 32)
-    hc_inject_grouped_q8_kernel(const float* __restrict__ normalized,
-                                const std::uint8_t* __restrict__ inject, int tokens,
-                                float* __restrict__ inject_weights) {
-    __shared__ __align__(16) std::uint8_t staged[G::kDownQ8Warps][Rows][kQ8RunBytes];
-    __shared__ float partial[G::kDownQ8Warps][Rows][kColumnChunk];
-    const int c = blockIdx.x * Rows, t0 = blockIdx.y * kColumnChunk;
-    const int count = min(kColumnChunk, tokens - t0);
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-#pragma unroll
-    for (int r = 0; r < Rows; ++r) {
-        const auto* row =
-            inject + std::int64_t(c + r) * G::kDownQ8RowBytes + std::int64_t(warp) * kQ8RunBytes;
-        store_q8_run(load_q8_run(row, lane), staged[warp][r], lane);
-    }
-    __syncwarp();
-    float4 w[Rows][8];
-#pragma unroll
-    for (int r = 0; r < Rows; ++r) {
-#pragma unroll
-        for (int m = 0; m < 8; ++m) {
-            const int vector = lane + 32 * m;
-            w[r][m]          = decode_q8x4(staged[warp][r] + (vector >> 3) * kQ8Bytes, vector & 7);
-        }
-    }
-    const float* x0 = normalized + warp * 32 * kQ8Values;
-#pragma unroll
-    for (int j = 0; j < kColumnChunk; ++j) {
-        float v[Rows] = {};
-        if (j < count) {
-#pragma unroll
-            for (int m = 0; m < 8; ++m) {
-                const float4 x = *reinterpret_cast<const float4*>(
-                    x0 + std::int64_t(t0 + j) * G::kWidth + 4 * (lane + 32 * m));
-#pragma unroll
-                for (int r = 0; r < Rows; ++r) v[r] = dot4(w[r][m], x, v[r]);
-            }
-        }
-#pragma unroll
-        for (int r = 0; r < Rows; ++r) {
-            float sum = warp_sum(v[r]);
-            if (lane == 0) partial[warp][r][j] = sum;
-        }
-    }
-    __syncthreads();
-    if (warp != 0 || lane >= count) return;
-#pragma unroll
-    for (int r = 0; r < Rows; ++r) {
-        float v = 0.f;
-#pragma unroll
-        for (int w8 = 0; w8 < G::kDownQ8Warps; ++w8) v += partial[w8][r][lane];
-        inject_weights[std::int64_t(t0 + lane) * kStreams + c + r] = 2.f * sigmoid_f(v / kStreams);
-    }
-}
-
-// A CTA normalizes the smallest group of adjacent streams that covers whole Q8 runs.
-// A 2,560-value stream needs its neighbor so that no ordered 1,024-value dot crosses CTAs.
-template <class G>
-constexpr int kStreamsPerNormGroup = G::kHidden % (32 * kQ8Values) == 0 ? 1 : 2;
-
-template <class G, bool Write, class Y>
-__global__ void __launch_bounds__(G::kNormThreads)
-    hc_fused_norm_inject_kernel(float* stack, const Y* y, const float* previous, DirectWeight norm,
-                                float eps, bool unit_offset, float* normalized,
-                                __nv_bfloat16* normalized_bf16, const std::uint8_t* inject,
-                                float* parts) {
-    constexpr int kGroupStreams = kStreamsPerNormGroup<G>;
-    constexpr int kGroupValues = kGroupStreams * G::kHidden;
-    constexpr int kRuns = kGroupValues / (32 * kQ8Values);
-    constexpr int kWarps = kStreams * kRuns;
-    static_assert(kRuns * 32 * kQ8Values == kGroupValues && kWarps * 32 <= G::kNormThreads);
-    static_assert(kGroupValues * sizeof(float) + kWarps * kQ8RunBytes +
-                      G::kNormThreads / 32 * sizeof(float) <= 48 * 1024);
-    __shared__ float norm_partial[G::kNormThreads / 32];
-    __shared__ float4 staged_norm[kGroupValues / 4];
-    __shared__ __align__(16) std::uint8_t staged_weight[kWarps][kQ8RunBytes];
-    const int t = blockIdx.y;
-    const int first = blockIdx.x * kGroupStreams;
-#pragma unroll
-    for (int c = 0; c < kGroupStreams; ++c) {
-        normalize_stream<G, Write>(stack, y, previous, norm, eps, unit_offset, normalized,
-                                   normalized_bf16, first + c, t, norm_partial,
-                                   staged_norm + c * G::kHidden / 4);
-        __syncthreads();
-    }
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    if (warp >= kWarps) { return; }
-    const int row = warp / kRuns, run = warp % kRuns;
-    const int global_run = blockIdx.x * kRuns + run;
-    const auto* src = inject + std::int64_t(row) * G::kDownQ8RowBytes +
-                      std::int64_t(global_run) * kQ8RunBytes;
-    store_q8_run(load_q8_run(src, lane), staged_weight[warp], lane);
-    __syncwarp();
-    float value = 0.0f;
-#pragma unroll
-    for (int m = 0; m < 8; ++m) {
-        const int vector = lane + 32 * m;
-        const auto w = decode_q8x4(staged_weight[warp] + (vector >> 3) * kQ8Bytes, vector & 7);
-        value = dot4(w, staged_norm[run * 256 + vector], value);
-    }
-    value = warp_sum(value);
-    if (lane == 0) {
-        parts[(std::int64_t(t) * kStreams + row) * G::kDownQ8Warps + global_run] = value;
-    }
-}
-
-template <class G>
-__global__ void hc_finish_inject_kernel(const float* parts, float* out, int tokens) {
-    const auto i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= std::int64_t(tokens) * kStreams) { return; }
-    float value = 0.0f;
-#pragma unroll
-    for (int w = 0; w < G::kDownQ8Warps; ++w) {
-        value += parts[i * G::kDownQ8Warps + w];
-    }
-    out[i] = 2.0f * sigmoid_f(value / kStreams);
+        2.0f * sigmoid_approx(v / kStreams);
 }
 
 // The wide path's BF16 operand of a Q8_0 matrix: a warp per run of 32 blocks, block i's values
@@ -826,41 +728,61 @@ __global__ void __launch_bounds__(256)
 
 // The narrow read's operands: `rows` of [down; inject] (the inject rows only with an inject).
 struct NarrowRead {
+    using Format = HyperConnectionMatrix::Format;
     const float* normalized;
     const void* down;
     const void* inject;
     int rows;
     const void* up;
-    bool down_q8; // down and inject
-    bool up_q8;
+    Format down_format; // down and inject
+    Format up_format;
     float* low;
     float* inject_out;
     __nv_bfloat16* mixed;
 };
 
-// The narrow read's two GEMVs for T tokens.
-template <class G, int T>
-void narrow_products(const NarrowRead& a, cudaStream_t stream) {
-    if (a.down_q8) {
-        ninfer::pdl::launch_arch(
-            dim3(div_up(a.rows, G::kDownQ8Rows)), dim3(G::kDownQ8Warps * 32), 0, stream,
-            hc_down_narrow_q8_kernel<G, T>, a.normalized, static_cast<const std::uint8_t*>(a.down),
-            static_cast<const std::uint8_t*>(a.inject), a.rows, a.low, a.inject_out);
+// The narrow read's two GEMVs for `tokens` tokens (column_groups.cuh).
+template <class G>
+void narrow_products(const NarrowRead& a, int tokens, cudaStream_t stream) {
+    if (a.down_format == NarrowRead::Format::BF16_C12) {
+        detail::launch_coded_down(G::kHidden, tokens, a.normalized, a.down, a.inject, a.rows, a.low,
+                                  a.inject_out, stream);
     } else {
-        ninfer::pdl::launch_arch(
-            dim3(div_up(a.rows, kDownRows)), dim3(kDownWarps * 32), 0, stream,
-            hc_down_narrow_kernel<G, T>, a.normalized, static_cast<const __nv_bfloat16*>(a.down),
-            static_cast<const __nv_bfloat16*>(a.inject), a.rows, a.low, a.inject_out);
+        detail::with_columns(tokens, [&](auto columns) {
+            if (a.down_format == NarrowRead::Format::Q8_0) {
+                ninfer::pdl::launch_arch(dim3(div_up(a.rows, G::kDownQ8Rows)),
+                                         dim3(G::kDownQ8Warps * 32), 0, stream,
+                                         hc_down_narrow_q8_kernel<G, decltype(columns)>,
+                                         a.normalized, static_cast<const std::uint8_t*>(a.down),
+                                         static_cast<const std::uint8_t*>(a.inject), a.rows, a.low,
+                                         a.inject_out, columns);
+            } else {
+                ninfer::pdl::launch_arch(
+                    dim3(div_up(a.rows, G::template kDownRows<decltype(columns)>)),
+                    dim3(kDownWarps * 32), 0, stream, hc_down_narrow_kernel<G, decltype(columns)>,
+                    a.normalized, static_cast<const __nv_bfloat16*>(a.down),
+                    static_cast<const __nv_bfloat16*>(a.inject), a.rows, a.low, a.inject_out,
+                    columns);
+            }
+        });
     }
     CUDA_CHECK(cudaGetLastError());
-    if (a.up_q8) {
-        ninfer::pdl::launch_arch(dim3(G::kHidden / G::kUpQ8Rows), dim3(kStreams * 32), 0, stream,
-                                 hc_up_mix_q8_kernel<G, T>, a.normalized, a.low,
-                                 static_cast<const std::uint8_t*>(a.up), a.mixed);
+    if (a.up_format == NarrowRead::Format::BF16_C12) {
+        detail::launch_coded_up(G::kHidden, tokens, a.normalized, a.low, a.up, a.mixed, stream);
     } else {
-        ninfer::pdl::launch_arch(dim3(G::kHidden / kUpRows), dim3(kStreams * 32), 0, stream,
-                                 hc_up_mix_kernel<G, T>, a.normalized, a.low,
-                                 static_cast<const __nv_bfloat16*>(a.up), a.mixed);
+        detail::with_columns(tokens, [&](auto columns) {
+            if (a.up_format == NarrowRead::Format::Q8_0) {
+                ninfer::pdl::launch_arch(dim3(G::kHidden / G::kUpQ8Rows), dim3(kStreams * 32), 0,
+                                         stream, hc_up_mix_q8_kernel<G, decltype(columns)>,
+                                         a.normalized, a.low,
+                                         static_cast<const std::uint8_t*>(a.up), a.mixed, columns);
+            } else {
+                ninfer::pdl::launch_arch(dim3(G::kHidden / kUpRows), dim3(kStreams * 32), 0, stream,
+                                         hc_up_mix_kernel<G, decltype(columns)>, a.normalized,
+                                         a.low, static_cast<const __nv_bfloat16*>(a.up), a.mixed,
+                                         columns);
+            }
+        });
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -877,40 +799,6 @@ void narrow_products(const NarrowRead& a, cudaStream_t stream) {
 constexpr int kClusterRows   = 8;
 constexpr int kClusterValues = 8; // of a stream, a thread
 constexpr int kClusterTokens = 4; // tokens held in registers at once
-
-// The N values (8, 16 or 32) of each lane summed over a warp, every value in the same order of
-// lanes whatever N is: distances 4, 2, 1, 8, 16. Lane l < N holds the sum of value
-// warp_sum_of<N>(l).
-template <int N>
-__device__ __forceinline__ float warp_sums(float (&v)[N], int lane) {
-    constexpr int kDistances[5] = {4, 2, 1, 8, 16};
-#pragma unroll
-    for (int step = 0; step < 5; ++step) {
-        const int distance = kDistances[step];
-        const int n        = N >> (step + 1); // values kept
-        if (n == 0) {
-            v[0] += __shfl_xor_sync(0xffffffffu, v[0], distance);
-            continue;
-        }
-        const bool high = (lane & distance) != 0;
-#pragma unroll
-        for (int i = 0; i < N / 2; ++i) {
-            if (i >= n) { continue; }
-            const float mine  = high ? v[i + n] : v[i];
-            const float yours = high ? v[i] : v[i + n];
-            v[i]              = mine + __shfl_xor_sync(0xffffffffu, yours, distance);
-        }
-    }
-    return v[0];
-}
-
-template <int N>
-__device__ __forceinline__ int warp_sum_of(int lane) {
-    const int low = lane & 7;
-    if constexpr (N == 8) { return low; }
-    if constexpr (N == 16) { return 2 * low + (lane >> 3 & 1); }
-    return 4 * low + 2 * (lane >> 3 & 1) + (lane >> 4 & 1);
-}
 
 __device__ __forceinline__ void load_gains(const DirectWeight& norm, std::int64_t at, float offset,
                                            float (&out)[kClusterValues]) {
@@ -1053,8 +941,8 @@ __global__ void __launch_bounds__(G::kHidden / kClusterValues)
                 sums[j * kClusterRows + r] = sum;
             }
         }
-        const float sum = warp_sums<kSums>(sums, lane);
-        const int value = warp_sum_of<kSums>(lane);
+        const float sum = detail::warp_sums<kSums>(sums, lane);
+        const int value = detail::warp_sum_of<kSums>(lane);
         if (lane < kSums && value < count * kClusterRows) {
             partial[warp][t0 * kClusterRows + value] = sum;
         }
@@ -1085,9 +973,9 @@ __global__ void __launch_bounds__(G::kHidden / kClusterValues)
     for (int c = 0; c < kStreams; ++c) { v += gathered[c][threadIdx.x]; }
     v /= kStreams;
     if (row < G::kLowrank) {
-        low[std::int64_t(t) * G::kLowrank + row] = v * sigmoid_f(v);
+        low[std::int64_t(t) * G::kLowrank + row] = v * sigmoid_approx(v);
     } else {
-        notes[(2 * T + t) * kStreams + row - G::kLowrank] = 2.0f * sigmoid_f(v);
+        notes[(2 * T + t) * kStreams + row - G::kLowrank] = 2.0f * sigmoid_approx(v);
     }
 #endif
 }
@@ -1232,9 +1120,9 @@ __global__ void __launch_bounds__(kStreams * 32)
         }
     }
     // The streams' parts in the order (0 + 1) + (2 + 3) at every T.
-    float mix = __fmul_rn(sigmoid_f(sums[0]), xn[0]);
+    float mix = __fmul_rn(sigmoid_approx(sums[0]), xn[0]);
     if constexpr (kHeld == 2) {
-        mix += __fmul_rn(sigmoid_f(sums[1]), xn[1]);
+        mix += __fmul_rn(sigmoid_approx(sums[1]), xn[1]);
         mix += __shfl_xor_sync(0xffffffffu, mix, 1);
     } else {
         mix += __shfl_xor_sync(0xffffffffu, mix, kOwner);
@@ -1319,7 +1207,7 @@ __global__ void __launch_bounds__(256)
     const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= count) { return; }
     const float x = v[i] / kStreams;
-    low[i]        = __float2bfloat16_rn(x * sigmoid_f(x));
+    low[i]        = __float2bfloat16_rn(x * sigmoid_approx(x));
 }
 
 // The wide path's mix over the up product's gate logits FP32 [tokens][streams * hidden]:
@@ -1335,7 +1223,7 @@ __global__ void __launch_bounds__(256)
 #pragma unroll
     for (int c = 0; c < kStreams; ++c) {
         const std::int64_t at = t * G::kWidth + c * G::kHidden + d;
-        sum += sigmoid_f(gates[at]) * normalized[at];
+        sum += sigmoid_approx(gates[at]) * normalized[at];
     }
     mixed[i] = __float2bfloat16_rn(sum / kStreams);
 }
@@ -1347,29 +1235,17 @@ void check_blas(cublasStatus_t status, const char* what) {
     }
 }
 
-// One handle per device, created on first use and kept: the stream is set per call.
-cublasHandle_t blas_handle() {
-    static constexpr int kMaxDevices = 16;
-    static cublasHandle_t handles[kMaxDevices]{};
-    int device = 0;
-    CUDA_CHECK(cudaGetDevice(&device));
-    if (device < 0 || device >= kMaxDevices) {
-        throw std::runtime_error("hyper_connection: device index out of range");
-    }
-    if (handles[device] == nullptr) { check_blas(cublasCreate(&handles[device]), "create"); }
-    return handles[device];
-}
-
 // C FP32 (m x n, column-major, ldc = m) = A^T B for A BF16 stored k-contiguous per output row
-// (k x m column-major) and B BF16 k-contiguous per token (k x n column-major).
+// (k x m column-major) and B BF16 k-contiguous per token (k x n column-major). `fp16` is the room
+// of sm70::bf16_product on a device whose products take it, else null.
 void gemm_bf16(cudaStream_t stream, int m, int n, int k, const __nv_bfloat16* a,
-               const __nv_bfloat16* b, float* c) {
+               const __nv_bfloat16* b, float* c, void* fp16 = nullptr) {
+    if (fp16 != nullptr) { return detail::sm70::bf16_product(a, m, k, b, n, c, m, fp16, stream); }
     if (detail::bf16_lt::try_projection(b, a, c, n, m, k, m, CUDA_R_32F, stream)) { return; }
-    const cublasHandle_t handle = blas_handle();
-    check_blas(cublasSetStream(handle, stream), "set stream");
+    const detail::CublasCall blas(stream);
     const float one = 1.0f, zero = 0.0f;
-    check_blas(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &one, a, CUDA_R_16BF, k, b,
-                            CUDA_R_16BF, k, &zero, c, CUDA_R_32F, m, CUBLAS_COMPUTE_32F,
+    check_blas(cublasGemmEx(blas.handle(), CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &one, a, CUDA_R_16BF,
+                            k, b, CUDA_R_16BF, k, &zero, c, CUDA_R_32F, m, CUBLAS_COMPUTE_32F,
                             CUBLAS_GEMM_DEFAULT_TENSOR_OP),
                "GEMM");
 }
@@ -1438,9 +1314,19 @@ bool q8(const HyperConnectionMatrix& matrix) {
     return matrix.format == HyperConnectionMatrix::Format::Q8_0;
 }
 
-// A Q8_0 matrix of `values` values as BF16 in `out`.
-void dequantize(const HyperConnectionMatrix& matrix, std::int64_t values, __nv_bfloat16* out,
-                cudaStream_t stream) {
+bool coded(const HyperConnectionMatrix& matrix) {
+    return matrix.format == HyperConnectionMatrix::Format::BF16_C12;
+}
+
+// A Q8_0 or 12-bit matrix of `values` values as BF16 in `out`.
+template <class G>
+void to_bf16(const HyperConnectionMatrix& matrix, std::int64_t values, __nv_bfloat16* out,
+             cudaStream_t stream) {
+    if (coded(matrix)) {
+        detail::launch_coded_decode(detail::coded_bf16_block(G::kLowrank), matrix.data, values, out,
+                                    stream);
+        return;
+    }
     const std::int64_t runs = values / (32 * kQ8Values);
     hc_dequantize_q8_kernel<<<static_cast<unsigned>(div_up(runs, std::int64_t{8})), 256, 0,
                               stream>>>(static_cast<const std::uint8_t*>(matrix.data), out, runs);
@@ -1513,18 +1399,59 @@ void normalize(const Tensor& stack, const Tensor* y, const Tensor* previous_inje
     CUDA_CHECK(cudaGetLastError());
 }
 
-template <class G> std::size_t read_workspace_bytes(std::int32_t tokens) {
+// A read of more than kColumnChunk tokens on the launches of prompt_read.h.
+template <class G>
+std::size_t prompt_workspace_bytes(std::int32_t tokens) {
     WorkspaceLayoutBuilder layout;
+    (void)layout.alloc(DType::BF16, {G::kWidth, tokens});
+    (void)layout.alloc(DType::BF16, {G::kLowrank, tokens});
+    (void)layout.alloc(DType::FP32, {kStreams, tokens});
+    (void)layout.alloc(DType::FP32, {kStreams * kStreams, tokens});
+    if (tokens <= detail::prompt_down_tokens(G::kHidden)) {
+        (void)layout.alloc(DType::FP32,
+                           {G::kLowrank, tokens, detail::prompt_down_parts(G::kHidden)});
+        return layout.peak_bytes(1);
+    }
+    (void)layout.alloc(DType::FP32, {G::kLowrank, tokens});
+    (void)layout.alloc(DType::BF16, {G::kWidth, G::kLowrank}); // a Q8_0 or 12-bit down matrix
+    return std::max(layout.peak_bytes(1),
+                    prompt_workspace_bytes<G>(detail::prompt_down_tokens(G::kHidden)));
+}
+
+// The room of the wide path's two products, one after the other, where they run in FP16.
+template <class G>
+std::size_t fp16_product_bytes(std::int32_t tokens) {
+    return std::max(detail::sm70::bf16_product_bytes(G::kLowrank, G::kWidth, tokens),
+                    detail::sm70::bf16_product_bytes(G::kWidth, G::kLowrank, tokens));
+}
+
+// The narrow read's room, which the wider reads' starts with.
+template <class G>
+void narrow_workspace(WorkspaceLayoutBuilder& layout, std::int32_t tokens) {
     (void)layout.alloc(DType::FP32, {G::kWidth, tokens});
     (void)layout.alloc(DType::FP32, {G::kLowrank, tokens});
     (void)layout.alloc(DType::FP32, {kStreams, tokens});
+    (void)layout.alloc(DType::BF16, {G::kWidth, kStreams}); // 12-bit inject rows on their own
+}
+
+template <class G>
+std::size_t read_workspace_bytes(std::int32_t tokens) {
+    WorkspaceLayoutBuilder layout;
+    if (tokens > kColumnChunk && detail::runs_prompt_read()) {
+        narrow_workspace<G>(layout, std::min(tokens, kHyperConnectionColumns));
+        return std::max(prompt_workspace_bytes<G>(tokens), layout.peak_bytes(1));
+    }
+    narrow_workspace<G>(layout, tokens);
     if (tokens > kColumnChunk) {
         (void)layout.alloc(DType::BF16, {G::kWidth, tokens});
         (void)layout.alloc(DType::BF16, {G::kLowrank, tokens});
         (void)layout.alloc(DType::FP32, {G::kWidth, tokens});
-        // Q8_0 matrices' BF16 operands of the tensor-core products: down and up.
+        // Q8_0 or 12-bit matrices' BF16 operands of the tensor-core products: down and up.
         (void)layout.alloc(DType::BF16, {G::kWidth, G::kLowrank});
         (void)layout.alloc(DType::BF16, {G::kLowrank, G::kWidth});
+        if (detail::sm70::takes_bf16_product()) {
+            (void)layout.alloc_bytes(fp16_product_bytes<G>(tokens));
+        }
     }
     return layout.peak_bytes(1);
 }
@@ -1534,10 +1461,69 @@ template <class G> std::string read_key(bool q8) {
     return std::string("hyper_connection/") + (q8 ? "q8_0/" : "bf16/") + std::to_string(G::kHidden);
 }
 
+// A matrix in BF16: a Q8_0 one rounded, a 12-bit one decoded in the workspace.
+template <class G>
+const __nv_bfloat16* bf16_operand(const HyperConnectionMatrix& matrix, std::int32_t n0,
+                                  std::int32_t n1, WorkspaceArena& workspace, cudaStream_t stream) {
+    if (!q8(matrix) && !coded(matrix)) { return static_cast<const __nv_bfloat16*>(matrix.data); }
+    auto* out = static_cast<__nv_bfloat16*>(workspace.alloc(DType::BF16, {n0, n1}).data);
+    to_bf16<G>(matrix, std::int64_t(n0) * n1, out, stream);
+    return out;
+}
+
+template <class G>
+void read_prompt(const Tensor& stack, const Tensor* y, const Tensor* previous_inject,
+                 const HyperConnectionWeights& weights, float eps, WorkspaceArena& workspace,
+                 Tensor& mixed, Tensor* inject_weights, cudaStream_t stream) {
+    const std::int32_t tokens = stack.ne[2];
+    auto* const normalized =
+        static_cast<__nv_bfloat16*>(workspace.alloc(DType::BF16, {G::kWidth, tokens}).data);
+    auto* const low =
+        static_cast<__nv_bfloat16*>(workspace.alloc(DType::BF16, {G::kLowrank, tokens}).data);
+    auto* const scales = static_cast<float*>(workspace.alloc(DType::FP32, {kStreams, tokens}).data);
+    auto* const parts =
+        static_cast<float*>(workspace.alloc(DType::FP32, {kStreams * kStreams, tokens}).data);
+    const detail::PromptRead prompt{.hidden      = G::kHidden,
+                                    .tokens      = tokens,
+                                    .stack       = static_cast<float*>(stack.data),
+                                    .norm        = direct_weight(*weights.norm),
+                                    .eps         = eps,
+                                    .unit_offset = weights.unit_offset,
+                                    .scales      = scales};
+    detail::PromptWrite write;
+    if (y != nullptr) {
+        write = {.y        = y->data,
+                 .fp32     = y->dtype == DType::FP32,
+                 .previous = static_cast<const float*>(previous_inject->data)};
+    }
+    detail::launch_prompt_norm(
+        prompt, write, weights.inject, normalized, parts,
+        inject_weights != nullptr ? static_cast<float*>(inject_weights->data) : nullptr, stream);
+    if (tokens <= detail::prompt_down_tokens(G::kHidden)) {
+        Tensor partial = workspace.alloc(
+            DType::FP32, {G::kLowrank, tokens, detail::prompt_down_parts(G::kHidden)});
+        detail::launch_prompt_down(prompt, weights.down, normalized,
+                                   static_cast<float*>(partial.data), low, stream);
+    } else {
+        auto* const products =
+            static_cast<float*>(workspace.alloc(DType::FP32, {G::kLowrank, tokens}).data);
+        gemm_bf16(stream, G::kLowrank, tokens, G::kWidth,
+                  bf16_operand<G>(weights.down, G::kWidth, G::kLowrank, workspace, stream),
+                  normalized, products);
+        const std::int64_t values = std::int64_t(G::kLowrank) * tokens;
+        hc_low_kernel<<<static_cast<unsigned>(div_up(values, std::int64_t{256})), 256, 0, stream>>>(
+            products, low, values);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    detail::launch_prompt_mix(prompt, weights.up, low, static_cast<__nv_bfloat16*>(mixed.data),
+                              stream);
+}
+
 template <class G>
 void read(const Tensor& stack, const Tensor* y, const Tensor* previous_inject,
           const HyperConnectionWeights& weights, float eps, WorkspaceArena& workspace,
-          Tensor& mixed, Tensor* inject_weights, cudaStream_t stream) {
+          Tensor& mixed, Tensor* inject_weights, cudaStream_t stream,
+          HyperConnectionOrder order) {
     require(aligned16(stack.data), "the read's stack must be 16-byte aligned");
     const std::int32_t tokens = stack.ne[2];
     require(tokens > 0, "tokens must be positive");
@@ -1560,7 +1546,41 @@ void read(const Tensor& stack, const Tensor* y, const Tensor* previous_inject,
                 mixed.ne[0] == G::kHidden && mixed.ne[1] == tokens,
             "mixed must be contiguous BF16 [hidden, tokens]");
 
-    auto scope         = workspace.scope();
+    // Whether the products take the launches over clusters.
+    const int route_width = order == HyperConnectionOrder::Profiled ? tokens : 1;
+    const bool wide       = tokens > kColumnChunk;
+    const bool columns    = wide && order == HyperConnectionOrder::DecodeColumns;
+    const bool clusters =
+        (!wide || columns) && ninfer::pdl::arch_device() && !coded(weights.down) &&
+        weights.down.format == weights.up.format &&
+        (!has_inject || weights.inject.format == weights.down.format) &&
+        device_route_schedule(read_key<G>(q8(weights.down)), route_width) != "narrow";
+    if (columns) {
+        require(tokens <= kHyperConnectionColumns, "too many tokens for independent columns");
+    }
+    // At hidden 5120 the BF16 rows of one call would hold too many registers: on an RTX 3090 a call
+    // of 16 tokens took 321 us against 250 us in two of eight.
+    const bool apart = clusters || (G::kHidden == 5120 &&
+                                    weights.down.format == HyperConnectionMatrix::Format::BF16);
+    if (columns && apart) {
+        for (std::int32_t c = 0; c < tokens; c += kColumnChunk) {
+            const std::int32_t n = std::min(kColumnChunk, tokens - c);
+            const auto part      = [&](const Tensor* t) {
+                return t != nullptr ? t->slice(1, c, n) : Tensor{};
+            };
+            const Tensor output = part(y), previous = part(previous_inject);
+            Tensor into = part(&mixed), weights_out = part(inject_weights);
+            read<G>(stack.slice(2, c, n), y != nullptr ? &output : nullptr,
+                    y != nullptr ? &previous : nullptr, weights, eps, workspace, into,
+                    has_inject ? &weights_out : nullptr, stream, HyperConnectionOrder::Decode);
+        }
+        return;
+    }
+    auto scope = workspace.scope();
+    if (wide && !columns && detail::runs_prompt_read()) {
+        return read_prompt<G>(stack, y, previous_inject, weights, eps, workspace, mixed,
+                              inject_weights, stream);
+    }
     Tensor normalized  = workspace.alloc(DType::FP32, {G::kWidth, tokens});
     Tensor low         = workspace.alloc(DType::FP32, {G::kLowrank, tokens});
     Tensor scratch     = workspace.alloc(DType::FP32, {kStreams, tokens});
@@ -1569,83 +1589,42 @@ void read(const Tensor& stack, const Tensor* y, const Tensor* previous_inject,
 
     auto* normalized_p   = static_cast<float*>(normalized.data);
     const int chunks     = div_up(tokens, kColumnChunk);
-    if (tokens > kColumnChunk) {
+    if (wide && !columns) {
         Tensor normalized_bf16 = workspace.alloc(DType::BF16, {G::kWidth, tokens});
         Tensor low_bf16        = workspace.alloc(DType::BF16, {G::kLowrank, tokens});
         Tensor products        = workspace.alloc(DType::FP32, {G::kWidth, tokens});
         auto* xn16             = static_cast<__nv_bfloat16*>(normalized_bf16.data);
         auto* low16            = static_cast<__nv_bfloat16*>(low_bf16.data);
         auto* products_p       = static_cast<float*>(products.data);
-        // The tensor-core products take BF16 operands: Q8_0 matrices are rounded to BF16 first.
-        const auto operand = [&](const HyperConnectionMatrix& matrix, std::int32_t n0,
-                                 std::int32_t n1) -> const __nv_bfloat16* {
-            if (!q8(matrix)) { return static_cast<const __nv_bfloat16*>(matrix.data); }
-            auto* out = static_cast<__nv_bfloat16*>(workspace.alloc(DType::BF16, {n0, n1}).data);
-            dequantize(matrix, std::int64_t(n0) * n1, out, stream);
-            return out;
-        };
-        const __nv_bfloat16* down_w = operand(weights.down, G::kWidth, G::kLowrank);
-        const __nv_bfloat16* up_w   = operand(weights.up, G::kLowrank, G::kWidth);
-        const auto inject_route = has_inject && q8(weights.inject)
-                                      ? device_route_schedule(
-                                            "hyper_connection_prompt/q8_0/" +
-                                                std::to_string(G::kHidden), tokens)
-                                      : std::string_view{};
-        if (inject_route == "fused") {
-            // The wide path's FP32 low-rank plane is free for the ordered injection partials.
-            static_assert(G::kLowrank >= kStreams * G::kDownQ8Warps);
-            const auto launch = [&]<bool Write, class Y>(const Y* y_data) {
-                hc_fused_norm_inject_kernel<G, Write, Y>
-                    <<<dim3(kStreams / kStreamsPerNormGroup<G>, tokens), G::kNormThreads, 0,
-                       stream>>>(static_cast<float*>(stack.data), y_data,
-                                 Write ? static_cast<const float*>(previous_inject->data)
-                                       : nullptr,
-                                 direct_weight(*weights.norm), eps, weights.unit_offset,
-                                 normalized_p, xn16,
-                                 static_cast<const std::uint8_t*>(weights.inject.data),
-                                 static_cast<float*>(low.data));
-            };
-            if (y == nullptr) {
-                launch.template operator()<false>(static_cast<const float*>(nullptr));
-            } else if (y->dtype == DType::FP32) {
-                launch.template operator()<true>(static_cast<const float*>(y->data));
-            } else {
-                launch.template operator()<true>(static_cast<const __nv_bfloat16*>(y->data));
-            }
+        const __nv_bfloat16* down_w =
+            bf16_operand<G>(weights.down, G::kWidth, G::kLowrank, workspace, stream);
+        const __nv_bfloat16* up_w =
+            bf16_operand<G>(weights.up, G::kLowrank, G::kWidth, workspace, stream);
+        void* const fp16 = detail::sm70::takes_bf16_product()
+                               ? workspace.alloc_bytes(fp16_product_bytes<G>(tokens)).data
+                               : nullptr;
+        normalize<G>(stack, y, previous_inject, *weights.norm, eps, weights.unit_offset,
+                     normalized_p, xn16, true, stream);
+        if (has_inject && q8(weights.inject)) {
+            hc_inject_q8_kernel<G><<<dim3(kStreams, chunks), G::kDownQ8Warps * 32, 0, stream>>>(
+                normalized_p, static_cast<const std::uint8_t*>(weights.inject.data), tokens,
+                inject_out);
             CUDA_CHECK(cudaGetLastError());
-            hc_finish_inject_kernel<G><<<div_up(tokens * kStreams, 256), 256, 0, stream>>>(
-                static_cast<const float*>(low.data), inject_out, tokens);
+        } else if (has_inject) {
+            hc_down_kernel<G><<<dim3(kStreams, chunks), kDownWarps * 32, 0, stream>>>(
+                normalized_p, down_w,
+                bf16_operand<G>(weights.inject, G::kWidth, kStreams, workspace, stream), tokens,
+                G::kLowrank, nullptr, inject_out);
             CUDA_CHECK(cudaGetLastError());
-        } else {
-            normalize<G>(stack, y, previous_inject, *weights.norm, eps, weights.unit_offset,
-                         normalized_p, xn16, true, stream);
-            if (inject_route == "grouped") {
-                constexpr int rows = G::kDownQ8Rows;
-                hc_inject_grouped_q8_kernel<G, rows>
-                    <<<dim3(kStreams / rows, chunks), G::kDownQ8Warps * 32, 0, stream>>>(
-                        normalized_p, static_cast<const std::uint8_t*>(weights.inject.data),
-                        tokens, inject_out);
-                CUDA_CHECK(cudaGetLastError());
-            } else if (has_inject && q8(weights.inject)) {
-                hc_inject_q8_kernel<G><<<dim3(kStreams, chunks), G::kDownQ8Warps * 32, 0, stream>>>(
-                    normalized_p, static_cast<const std::uint8_t*>(weights.inject.data), tokens,
-                    inject_out);
-                CUDA_CHECK(cudaGetLastError());
-            } else if (has_inject) {
-                hc_down_kernel<G><<<dim3(kStreams, chunks), kDownWarps * 32, 0, stream>>>(
-                    normalized_p, down_w, static_cast<const __nv_bfloat16*>(weights.inject.data),
-                    tokens, G::kLowrank, nullptr, inject_out);
-                CUDA_CHECK(cudaGetLastError());
-            }
         }
         // v [tokens][lowrank] = down . xn, then low = silu(v / n); the gate logits
         // [tokens][streams * hidden] = up . low reuse the same plane.
-        gemm_bf16(stream, G::kLowrank, tokens, G::kWidth, down_w, xn16, products_p);
+        gemm_bf16(stream, G::kLowrank, tokens, G::kWidth, down_w, xn16, products_p, fp16);
         const std::int64_t low_count = std::int64_t(G::kLowrank) * tokens;
         hc_low_kernel<<<static_cast<unsigned>(div_up(low_count, std::int64_t{256})), 256, 0,
                         stream>>>(products_p, low16, low_count);
         CUDA_CHECK(cudaGetLastError());
-        gemm_bf16(stream, G::kWidth, tokens, G::kLowrank, up_w, low16, products_p);
+        gemm_bf16(stream, G::kWidth, tokens, G::kLowrank, up_w, low16, products_p, fp16);
         const std::int64_t mixed_count = std::int64_t(G::kHidden) * tokens;
         hc_mix_kernel<G><<<static_cast<unsigned>(div_up(mixed_count, std::int64_t{256})), 256, 0,
                            stream>>>(normalized_p, products_p,
@@ -1653,9 +1632,7 @@ void read(const Tensor& stack, const Tensor* y, const Tensor* previous_inject,
         CUDA_CHECK(cudaGetLastError());
         return;
     }
-    if (ninfer::pdl::arch_device() && q8(weights.down) == q8(weights.up) &&
-        (!has_inject || q8(weights.inject) == q8(weights.down)) &&
-        device_route_schedule(read_key<G>(q8(weights.down)), tokens) != "narrow") {
+    if (clusters) {
         const ClusterRead read{
             .stack    = static_cast<float*>(stack.data),
             .y        = y != nullptr ? y->data : nullptr,
@@ -1700,45 +1677,37 @@ void read(const Tensor& stack, const Tensor* y, const Tensor* previous_inject,
         }
     }
     // The normalisation starts under the kernel before it (core/pdl_arch.cuh) in a call of several
-    // tokens and before Q8_0 rows; before BF16 rows a one-token call measured 1.2% slower with it
-    // (Qwen4-35B-A3B on an RTX 5090).
+    // tokens and before Q8_0 or 12-bit rows; before BF16 rows a one-token call measured 1.2% slower
+    // with it (Qwen4-35B-A3B on an RTX 5090).
     normalize<G>(stack, y, previous_inject, *weights.norm, eps, weights.unit_offset, normalized_p,
-                 nullptr, tokens > 1 || q8(weights.down), stream);
+                 nullptr, tokens > 1 || q8(weights.down) || coded(weights.down), stream);
     // The inject rows join the down GEMV when they share its format; an inject of the other
     // format (a BF16 prompt injection beside Q8_0 matrices) runs as the wide path's inject rows.
-    const bool joined = has_inject && q8(weights.inject) == q8(weights.down);
+    const bool joined = has_inject && weights.inject.format == weights.down.format;
     if (has_inject && !joined) {
         if (q8(weights.inject)) {
-            hc_inject_q8_kernel<G><<<dim3(kStreams, 1), G::kDownQ8Warps * 32, 0, stream>>>(
+            hc_inject_q8_kernel<G><<<dim3(kStreams, chunks), G::kDownQ8Warps * 32, 0, stream>>>(
                 normalized_p, static_cast<const std::uint8_t*>(weights.inject.data), tokens,
                 inject_out);
         } else {
-            hc_down_kernel<G><<<dim3(kStreams, 1), kDownWarps * 32, 0, stream>>>(
-                normalized_p, nullptr, static_cast<const __nv_bfloat16*>(weights.inject.data),
-                tokens, G::kLowrank, nullptr, inject_out);
+            hc_down_kernel<G><<<dim3(kStreams, chunks), kDownWarps * 32, 0, stream>>>(
+                normalized_p, nullptr,
+                bf16_operand<G>(weights.inject, G::kWidth, kStreams, workspace, stream), tokens,
+                G::kLowrank, nullptr, inject_out);
         }
         CUDA_CHECK(cudaGetLastError());
     }
-    const NarrowRead read{.normalized = normalized_p,
-                          .down       = weights.down.data,
-                          .inject     = joined ? weights.inject.data : nullptr,
-                          .rows       = G::kLowrank + (joined ? kStreams : 0),
-                          .up         = weights.up.data,
-                          .down_q8    = q8(weights.down),
-                          .up_q8      = q8(weights.up),
-                          .low        = static_cast<float*>(low.data),
-                          .inject_out = inject_out,
-                          .mixed      = static_cast<__nv_bfloat16*>(mixed.data)};
-    switch (tokens) {
-    case 1: return narrow_products<G, 1>(read, stream);
-    case 2: return narrow_products<G, 2>(read, stream);
-    case 3: return narrow_products<G, 3>(read, stream);
-    case 4: return narrow_products<G, 4>(read, stream);
-    case 5: return narrow_products<G, 5>(read, stream);
-    case 6: return narrow_products<G, 6>(read, stream);
-    case 7: return narrow_products<G, 7>(read, stream);
-    default: return narrow_products<G, 8>(read, stream);
-    }
+    const NarrowRead read{.normalized  = normalized_p,
+                          .down        = weights.down.data,
+                          .inject      = joined ? weights.inject.data : nullptr,
+                          .rows        = G::kLowrank + (joined ? kStreams : 0),
+                          .up          = weights.up.data,
+                          .down_format = weights.down.format,
+                          .up_format   = weights.up.format,
+                          .low         = static_cast<float*>(low.data),
+                          .inject_out  = inject_out,
+                          .mixed       = static_cast<__nv_bfloat16*>(mixed.data)};
+    narrow_products<G>(read, tokens, stream);
 }
 
 template <class G>
@@ -1809,20 +1778,20 @@ std::size_t hyper_connection_read_workspace_bytes(std::int32_t streams, std::int
 
 void hyper_connection_read(const Tensor& stack, const HyperConnectionWeights& weights, float eps,
                            WorkspaceArena& workspace, Tensor& mixed, Tensor* inject_weights,
-                           cudaStream_t stream) {
+                           cudaStream_t stream, HyperConnectionOrder order) {
     with_stack(stack, [&](auto g) {
         read<decltype(g)>(stack, nullptr, nullptr, weights, eps, workspace, mixed, inject_weights,
-                          stream);
+                          stream, order);
     });
 }
 
 void hyper_connection_write_read(Tensor& stack, const Tensor& y, const Tensor& previous_inject,
                                  const HyperConnectionWeights& weights, float eps,
                                  WorkspaceArena& workspace, Tensor& mixed, Tensor* inject_weights,
-                                 cudaStream_t stream) {
+                                 cudaStream_t stream, HyperConnectionOrder order) {
     with_stack(stack, [&](auto g) {
         read<decltype(g)>(stack, &y, &previous_inject, weights, eps, workspace, mixed,
-                          inject_weights, stream);
+                          inject_weights, stream, order);
     });
 }
 

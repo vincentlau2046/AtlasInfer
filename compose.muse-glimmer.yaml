@@ -1,0 +1,77 @@
+# AtlasInfer — Meta Muse Glimmer 1.5 30B NVFP4 on single NVIDIA Blackwell GPU (RTX 5090 / 5090 D 32 GB).
+# Enforces read-only /models mount, non-root writable /cache mount, memlock=-1, swappiness=0,
+# 24 GiB Cgroup ceiling, and host loopback-only dual-port bindings (127.0.0.1:18090 / :18091).
+services:
+  atlasinfer-muse:
+    image: ${ATLASINFER_IMAGE:-atlasinfer:0.2.17-sm120a}
+    build:
+      context: .
+      args:
+        ARCHS: "120a"
+    container_name: ${ATLASINFER_CONTAINER_NAME:-atlasinfer-muse-glimmer}
+    user: "${ATLASINFER_UID:-1000}:${ATLASINFER_GID:-1000}"
+    shm_size: "1g"
+    mem_swappiness: 0
+    mem_limit: 24g
+    memswap_limit: 24g
+    stop_grace_period: 90s
+    pull_policy: never
+    ulimits:
+      memlock: -1
+    ports:
+      - "127.0.0.1:${ATLASINFER_DATA_PORT:-18090}:8080"
+      - "127.0.0.1:${ATLASINFER_ADMIN_PORT:-18091}:8081"
+    volumes:
+      - ${ATLASINFER_MODEL_DIR:-${HOME}/models/muse-glimmer-1.5-nvfp4}:/models:ro
+      - ${ATLASINFER_CACHE_DIR:-${HOME}/.cache/atlasinfer/muse-glimmer-1.5}:/cache:rw
+    command:
+      - atlasinfer-serve
+      - /models/${ATLASINFER_MODEL_FILE:-Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer}
+      - --model-id
+      - ${ATLASINFER_MODEL_ID:-muse-glimmer-1.5-30b-nvfp4}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --admin-host
+      - 0.0.0.0
+      - --admin-port
+      - "8081"
+      - --host-weight-policy
+      - evict
+      - --kv-dtype
+      - ${ATLASINFER_KV_DTYPE:-int8}
+      - --tier-planner
+      - ${ATLASINFER_TIER_PLANNER:-quartet-cost-aware}
+      - --recover-invariant-failures
+      - --spec
+      - dflash2
+      - --draft-tokens
+      - "7"
+      - --lookup-ngram
+      - "8"
+      - --max-context
+      - "65536"
+      - --max-concurrency
+      - "8"
+      - --host-cache-mib
+      - auto
+      - --host-cache-max-mib
+      - ${ATLASINFER_HOST_CACHE_MAX_MIB:-2048}
+      - --host-cache-reserve-mib
+      - ${ATLASINFER_HOST_CACHE_RESERVE_MIB:-6144}
+      - --disk-kv-path
+      - /cache/spill
+      - --disk-kv-restore
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${ATLASINFER_GPU_ID:-0}"]
+              capabilities: [gpu]

@@ -2,6 +2,7 @@
 
 #include "serve/atlas_agent_http.h"
 #include "serve/generation_service.h"
+#include "serve/json_dump.h"
 #include "serve/openai_common.h"
 
 #include <nlohmann/json.hpp>
@@ -217,7 +218,7 @@ Json stream_choice(Json delta, Json finish_reason = nullptr, Json logprobs = nul
                 {"finish_reason", std::move(finish_reason)}};
 }
 
-std::string event(Json payload) { return "data: " + payload.dump() + "\n\n"; }
+std::string event(Json payload) { return "data: " + dump_response(payload) + "\n\n"; }
 
 // The catalog cell and session digest a retained session can be saved from, beside the final
 // usage and timings; absent when the session was not retained.
@@ -311,7 +312,7 @@ std::string make_chat_completion_response(const OpenAIChatResponseIdentity& iden
     payload["timings"]         = timings_json(outcome_timings(outcome));
     payload["x_atlas_metrics"] = build_x_atlas_metrics_json(outcome, trial_id);
     add_slot_identity(payload, &outcome);
-    return payload.dump();
+    return dump_response(payload);
 }
 
 OpenAIChatStream::OpenAIChatStream(OpenAIChatResponseIdentity identity, bool include_usage,

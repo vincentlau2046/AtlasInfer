@@ -12,10 +12,11 @@
 
 #include "artifact/materializer.h"
 #include "core/device.h"
-#include "core/expert_delivery.h"
 #include "core/startup.h"
 #include "models/deepseek_v41/config.h"
 #include "models/dspine/model.h"
+#include "models/expert_banks.h"
+#include "models/stq_experts.h"
 #include "models/qwen3_5/frontend/resources.h"
 #include "models/qwen3_5/model.h"
 #include "models/qwen3_5/weights.h"
@@ -58,6 +59,9 @@ struct AttentionWeights {
 struct MoeWeights {
     WeightId router, router_bias, shared_gate, shared_up, shared_down;
     std::optional<WeightId> gate_up, down;
+    // Set where the gate and up rows lie in two banks; gate_up is then the gate rows' bank.
+    std::optional<WeightId> up;
+    std::optional<StqExpertUses> stq; // experts in STQ (models/stq_experts.h)
 };
 
 struct EngramWeights {
@@ -74,8 +78,10 @@ struct LayerWeights {
 
 // A loop adapter's parameters (TextConfig::loop), FP32 as stored (tools/convert/deepseek_v41.py
 // build_loop_overlay): per entry slot its gate rows over the streams ([hc * hidden] each) and the
-// projection every stream shares (down [rank, 2 hidden], up [hidden, rank]), and per block of the
-// core and coda the low-rank updates it adds (down [rank, inputs], up [outputs, rank]); the
+// projection every stream shares (down [rank, 2 hidden], up [hidden, rank]), with a horizon its gate
+// rows' additions per count of passes left ([rows, hc * hidden]); the halting head's weights over
+// the collapsed streams ([hidden]), of the streams in that collapse ([hc]) and its bias; and per
+// block of the core and coda the low-rank updates it adds (down [rank, inputs], up [outputs, rank]); the
 // grouped output projection's, one per group.
 struct LoopLoraWeights {
     WeightId down, up;
@@ -89,16 +95,23 @@ struct LoopLayerWeights {
 
 struct LoopEntryWeights {
     WeightId state_gate, mix_gate, down, up;
+    std::optional<WeightId> state_gate_remaining, mix_gate_remaining;
+};
+
+struct LoopHaltWeights {
+    WeightId weight, streams, bias;
 };
 
 struct LoopWeights {
     std::vector<LoopEntryWeights> entries;
+    std::optional<LoopHaltWeights> halt;
     // Stored blocks [core_begin, coda_end).
     std::vector<LoopLayerWeights> layers;
 };
 
 struct TextWeights {
     WeightId token_embedding, output_head, final_norm;
+    std::optional<qwen3_5::RpbhUse> token_basis; // of an STQ token table
     std::vector<LayerWeights> layers;
     std::optional<LoopWeights> loop;
 };
@@ -150,18 +163,18 @@ enum class VisionPlacement : std::uint8_t {
     Pinned,
 };
 
-struct ExpertBanks {
-    QType gate_up_type{}, down_type{};
-    std::uint64_t gate_up_row_bytes = 0, down_row_bytes = 0;
-    ExpertDeliveryLayer delivery;
-};
-
 struct LoadOptions {
     std::filesystem::path artifact;
+    std::optional<std::uint32_t> experts_per_token;
     ExpertResidency experts = ExpertResidency::Device;
     // Host experts: at most this many bytes pinned, the rest read from the artifact's files
     // (--expert-host-mib); unset, as many as the host can pin.
     std::optional<std::uint64_t> expert_host_bytes;
+    // Of the host experts not pinned, at most this many bytes held in locked host memory instead
+    // of read from the artifact's files (--expert-locked-mib); unset, as many as the host's
+    // available memory less 4 GiB holds.
+    std::optional<std::uint64_t> expert_locked_bytes;
+    ExpertPinning expert_pinning; // which experts those bytes hold
     bool dspark             = false; // bind the artifact's DSpark drafter
     // The drafter's routed experts each block keeps on the device (kDSparkExpertRanking's first),
     // the rest pinned on the host; 0 or the block's whole count keeps every one on the device.
@@ -232,6 +245,13 @@ public:
     [[nodiscard]] const BoundWeight& weight(WeightId id) const { return bound_.at(id.index); }
     [[nodiscard]] std::span<const BoundWeight> weight_data() const noexcept { return bound_; }
     [[nodiscard]] ops::WeightInput input(WeightId id) const;
+    [[nodiscard]] Weight token_table() const {
+        return qwen3_5::token_table(bound_, replicas_, weights_.token_embedding,
+                                    weights_.token_basis);
+    }
+    [[nodiscard]] RpbhInput rpbh_input(const qwen3_5::RpbhUse& basis, std::size_t rank) const {
+        return replicas_.rpbh_input(bound_, basis, rank);
+    }
     [[nodiscard]] const FrontendResources& resources() const noexcept { return resources_; }
     [[nodiscard]] const InstanceInfo& info() const noexcept { return info_; }
     // The compressed id of every token, the Engram hash's alphabet.
@@ -258,6 +278,7 @@ private:
     std::optional<VisionWeights> vision_;
     VisionPlacement vision_placement_ = VisionPlacement::None;
     std::vector<BoundWeight> bound_;
+    qwen3_5::AuxiliaryReplicas replicas_; // of the STQ input bases
     FrontendResources resources_;
     InstanceInfo info_;
     std::vector<std::int32_t> engram_token_map_;

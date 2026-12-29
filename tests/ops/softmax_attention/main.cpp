@@ -8,6 +8,7 @@ int run_softmax_attention_dflash2_tests();
 int run_softmax_attention_int8_prompt_tests();
 int run_softmax_attention_prompt_split_tests();
 int run_softmax_attention_small_t_tier_tests();
+int run_softmax_attention_fp8_decode_tests();
 int run_softmax_attention_fp8_prompt_tests();
 int run_softmax_attention_pack_gqa_tests();
 int run_softmax_attention_nvfp4_tests();
@@ -67,6 +68,8 @@ int main(int argc, char** argv) {
     }
     if (argc == 2 && std::string_view(argv[1]) == "--small-t-tiers-only")
         return run_guarded("small-T tiers", run_softmax_attention_small_t_tier_tests);
+    if (argc == 2 && std::string_view(argv[1]) == "--fp8-decode-only")
+        return run_guarded("fp8 decode", run_softmax_attention_fp8_decode_tests);
     if (argc == 2 && std::string_view(argv[1]) == "--fp8-prompt-only")
         return run_guarded("fp8 prompt", run_softmax_attention_fp8_prompt_tests);
     if (argc == 2 && std::string_view(argv[1]) == "--pack-gqa-only") {
@@ -104,6 +107,9 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--history-rescale-only") {
         return run_guarded("history rescale", run_softmax_attention_history_rescale_tests);
     }
+    if (argc == 2 && std::string_view(argv[1]) == "--plain-packed-only") {
+        return run_guarded("plain/packed", run_softmax_attention_plain_and_packed_tests);
+    }
     if (argc != 1) {
         std::cerr
             << "usage: ninfer_softmax_attention_test "
@@ -111,7 +117,7 @@ int main(int argc, char** argv) {
                "--int8-prompt-only|--prompt-splits-only|--small-t-tiers-only|--fp8-prompt-only|"
                "--pack-gqa-only|--wide-only|--parallel-tiles-only|--quantized-depth-only|"
                "--tensor-shares-only|--position-split-only|--invariant-only|"
-               "--history-rescale-only]\n";
+               "--history-rescale-only|--plain-packed-only]\n";
         return 2;
     }
     const int causal = run_guarded("causal cache", run_softmax_attention_causal_cache_tests);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/device_snapshot.h"
+#include "core/snapshot_file.h"
 #include "ninfer/base.h"
 #include "ninfer/observability/execution.h"
 #include "ninfer/observability/resources.h"
@@ -12,6 +13,7 @@
 #include "runtime/contract/resources.h"
 #include "models/qwen3_5/frontend/graft.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
+#include "models/qwen3_5/program/vision_embedding_key.h"
 #include "runtime/prefix_cache/cost.h"
 
 #include <cstddef>
@@ -140,7 +142,7 @@ struct ContinuationSummary {
 // A retained continuation serialized for disk: the session snapshot bytes, the resident depth
 // and the session digest (FNV-1a 64 of the token ledger, 16 hex characters).
 struct SessionSnapshot {
-    std::vector<std::uint8_t> bytes;
+    SnapshotBytes bytes;
     std::uint32_t tokens = 0;
     std::string session_digest;
 };
@@ -241,6 +243,8 @@ public:
     struct HostTierShape {
         std::size_t page_bytes = 0;
         std::size_t planes     = 0;
+        // What a page takes on the device wherever its planes lie: its --kv-recall records.
+        std::size_t device_page_bytes = 0;
     };
     [[nodiscard]] HostTierShape host_tier_shape() const;
 
@@ -249,7 +253,7 @@ public:
     std::unique_ptr<detail::SequencePlannerImpl> impl_;
 
     friend SequencePlanner make_sequence_planner(const execution::Parameters&, DeviceContext&,
-                                                 const EngineOptions&, std::uint32_t);
+                                                 const EngineOptions&, std::uint32_t, bool);
 };
 
 // Hybrid prefix cache admission quote (docs/maintainer/hybrid-prefix-cache-spec.md §6). The
@@ -296,6 +300,7 @@ struct HybridPrefixCacheStats {
     std::uint64_t endpoints_created          = 0;
     std::uint64_t host_image_writes          = 0;
     std::uint64_t host_block_writes          = 0;
+    std::uint64_t host_copies_refused        = 0;
     std::uint64_t host_image_restores        = 0;
     std::uint64_t host_block_restores        = 0;
     std::uint64_t host_tail_restores         = 0;
@@ -880,15 +885,22 @@ private:
     friend struct detail::RuntimeContractAccess;
 };
 
+using runtime::PrefillProceed;
+
 struct PrefillProgress {
     runtime::BeginSummary summary;
     std::uint32_t processed_prompt_tokens = 0;
+    // The prompt chunks the step ran; zero when a shared pass had computed them.
+    std::uint32_t chunks                  = 0;
     bool complete                         = false;
     runtime::ExecutionTiming timing;
     std::optional<PendingBatch> pending;
     std::optional<CaptureOffer> capture;
     // A completed branched read: one record per branch, in branch order.
     std::vector<runtime::RawTokenLogprob> branches;
+    // A scored prompt's records since its previous step, in prompt order
+    // (ExecutionOptions::prompt_logprobs).
+    std::vector<runtime::RawTokenLogprob> prompt_logprobs;
 };
 
 // One sequence's share of a shared prefill pass (Program::prefill_batch_unit).
@@ -1103,9 +1115,10 @@ public:
     [[nodiscard]] std::uint64_t device_state_backing_bytes() const noexcept;
     // Every rank's persistent state: the largest snapshot a suspend can take.
     [[nodiscard]] std::uint64_t persistent_capacity_bytes() const noexcept;
-    // Whether the orderly stop writes anything out (a hybrid prefix cache file, the disk tier):
-    // only then is a suspended model worth resuming at shutdown.
-    [[nodiscard]] bool shutdown_persists() const noexcept;
+    // Whether the orderly stop reads device memory for what it writes out (the disk tier): only
+    // then is a suspended model worth resuming at shutdown. The hybrid prefix cache file is
+    // written from the Host tier, which a suspend keeps.
+    [[nodiscard]] bool shutdown_reads_device() const noexcept;
     DeviceSnapshot::Stats suspend_device_state(DeviceSnapshot& snapshot);
     DeviceSnapshot::Stats resume_device_state(DeviceSnapshot& snapshot);
     // True while the sequence's next media item is still encoding in a concurrent overlay Vision
@@ -1127,10 +1140,15 @@ public:
     // prefill steps in this unit.
     [[nodiscard]] std::uint32_t prefill_chunk() const noexcept;
     // Runs one prefill step. `max_tokens` (0: none) cuts a text step below the planned chunk, as a
-    // capture frontier cuts it; a step through a media item runs as planned.
-    [[nodiscard]] PrefillProgress
-    advance_prefill(SequenceHandle sequence, runtime::ExecutionTiming* failed_timing = nullptr,
-                    std::uint32_t max_tokens = 0);
+    // capture frontier cuts it; a step through a media item runs as planned. Where
+    // prefill_overlap() is above one, an uncapped step goes on chunk after chunk, its stages
+    // overlapped, while `proceed` allows it.
+    [[nodiscard]] PrefillProgress advance_prefill(SequenceHandle sequence,
+                                                  runtime::ExecutionTiming* failed_timing = nullptr,
+                                                  std::uint32_t max_tokens                = 0,
+                                                  const PrefillProceed& proceed           = {});
+    // The prompt chunks one step may run at once: the pipeline stages, else one.
+    [[nodiscard]] std::uint32_t prefill_overlap() const noexcept;
     // The columns and segments a sequence's next prefill step adds to a pass shared with other
     // sequences' last chunks; empty when its step must run alone (a media prompt, a capture or tap
     // inside the rest of the prompt, drafter work, more than one chunk left, ...). A branched read
@@ -1141,6 +1159,9 @@ public:
     // The most columns and segments one shared pass computes.
     [[nodiscard]] std::uint32_t prefill_batch_capacity() const noexcept;
     [[nodiscard]] std::uint32_t prefill_batch_segments() const noexcept;
+    // Behind the whole pieces of a wide prompt chunk, a tail of fewer columns runs faster in a step
+    // of its own: it routes to a part of a layer's experts only. 0 for a dense model.
+    [[nodiscard]] std::uint32_t prefill_short_tail() const noexcept;
     // Whether a branched read (ResolvedExecutionOptions::branches) can run: its steps need the
     // shared pass, which a staged Program does not have.
     [[nodiscard]] bool runs_branched_reads() const noexcept;
@@ -1234,6 +1255,8 @@ public:
     // Host KV extent outlives its owner; the usage that survived the ordinary cleanup is returned
     // then, for diagnostics.
     [[nodiscard]] std::optional<PhysicalUsageSnapshot> fail_all_cleanup() noexcept;
+    // Drops every page of the disk tier, when there is one.
+    void clear_disk_tier();
     // fail_all_cleanup for the Engine's orderly stop. With a hybrid cache file attached, the Host
     // tier is saved once every lane has written its blocks through and before the cleanup drops
     // it; hybrid_shutdown_save() reports the result.
@@ -1259,11 +1282,12 @@ public:
 
     // Hybrid prefix cache mode (ContextCacheMode::Hybrid). Admission runs as the same context
     // transaction the Engine drives for Legacy materialization: quote, reserve, then
-    // progress_context_transaction publishes the started sequence.
+    // progress_context_transaction publishes the started sequence. Without `may_wait` a quote
+    // reports TemporarilyBlocked where it would otherwise wait for copies in flight.
     [[nodiscard]] bool hybrid_prefix_cache() const noexcept;
     [[nodiscard]] HybridAdmissionQuote hybrid_quote(const PreparedPrompt& prompt,
                                                     const RequestBasePlan& base,
-                                                    runtime::LaneId destination);
+                                                    runtime::LaneId destination, bool may_wait);
     [[nodiscard]] runtime::ContextTransactionReserveStatus
     hybrid_reserve_materialization(HybridAdmissionQuote&& quote, PreparedPrompt&& prompt,
                                    runtime::CancellationFlagView cancellation);
@@ -1326,7 +1350,7 @@ private:
     friend std::unique_ptr<Program> create_program(const execution::Parameters&, SequencePlan&&,
                                                    DeviceContext&, const StartupObserver&,
                                                    std::unique_ptr<execution::NativeExpertRuntime>,
-                                                   const Steering*);
+                                                   const Steering*, const VisionEmbeddings&);
 };
 
 namespace detail {
@@ -1482,10 +1506,12 @@ struct RuntimeContractAccess {
 
 } // namespace detail
 
+// `without_drafts` plans the same loaded model as if it drafted nothing: what drafts cost its pool.
 [[nodiscard]] SequencePlanner make_sequence_planner(const execution::Parameters& parameters,
                                                     DeviceContext& device,
                                                     const EngineOptions& options,
-                                                    std::uint32_t resident_main_pages = 0);
+                                                    std::uint32_t resident_main_pages = 0,
+                                                    bool without_drafts               = false);
 
 // Overlay Vision residency: sizes one encode window for these options, checks that the evictable
 // weight tail covers it and captures the weight pool's window mirror. Call once after load and
@@ -1498,11 +1524,12 @@ struct RuntimeContractAccess {
 [[nodiscard]] std::unique_ptr<Program> create_program(const execution::Parameters& parameters,
                                                       SequencePlan&& plan, DeviceContext& device,
                                                       const StartupObserver& startup_observer);
-// `steering`, when given, holds the LoRA adapters and control vectors the plan was sized for.
-[[nodiscard]] std::unique_ptr<Program> create_program(const execution::Parameters& parameters,
-                                                      SequencePlan&& plan, DeviceContext& device,
-                                                      const StartupObserver& startup_observer,
-                                                      std::unique_ptr<execution::NativeExpertRuntime> experts,
-                                                      const Steering* steering);
+// `steering`, when given, holds the LoRA adapters and control vectors the plan was sized for;
+// `embeddings` is the cache of encoded media.
+[[nodiscard]] std::unique_ptr<Program>
+create_program(const execution::Parameters& parameters, SequencePlan&& plan, DeviceContext& device,
+               const StartupObserver& startup_observer,
+               std::unique_ptr<execution::NativeExpertRuntime> experts, const Steering* steering,
+               const VisionEmbeddings& embeddings);
 
 } // namespace ninfer::models::qwen3_5

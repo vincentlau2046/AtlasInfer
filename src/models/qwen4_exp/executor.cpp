@@ -100,10 +100,6 @@ constexpr std::int32_t kTensorPieceColumns = 1024;
 constexpr std::uint32_t kMaxChunk = 4096;
 static_assert((kMaxChunk + kTensorPieceColumns - 1) / kTensorPieceColumns <=
               TensorParallelExchange::kPieces);
-// The family name of Flash-Next's built-in routing profiles (models/expert_profile.h), and of a
-// latent MoE's (Edge0), whose experts route as they were trained for it.
-constexpr std::string_view kExpertProfileFamily = "qwen3.8-flash-next";
-constexpr std::string_view kLatentProfileFamily = "edge0";
 // Zero bytes after every device slot's down matrix (see expert_stream.cpp and moe_experts_gguf).
 constexpr std::uint64_t kSlotTail = 256;
 
@@ -2720,7 +2716,7 @@ struct Executor::Impl {
             bytes = std::max({bytes,
                               ops::moe_experts_gguf_workspace_bytes(hidden, experts, t,
                                                                     config.expert_output_scales),
-                              ops::moe_route_workspace_bytes(t, experts)});
+                              ops::moe_route_workspace_bytes(t, experts, hidden)});
         }
         if (tensor() && !config.dense()) {
             // A rank's experts' fixed-point part, held beside the part's own workspace.
@@ -2743,7 +2739,7 @@ struct Executor::Impl {
             if (!config.dense()) {
                 const auto drafted = static_cast<std::int32_t>(model.mtp_config()->num_experts);
                 bytes = std::max(
-                    {bytes, ops::moe_route_workspace_bytes(t, drafted),
+                    {bytes, ops::moe_route_workspace_bytes(t, drafted, hidden),
                      // The MTP block's calls over cached experts only: their kept ids and weights.
                      ops::moe_experts_gguf_workspace_bytes(hidden, drafted, t) +
                          2 * ((std::size_t(config.num_experts_per_tok) * t * 4 + 255) / 256 *
@@ -2926,7 +2922,8 @@ struct Executor::Impl {
         const auto streams     = static_cast<std::int32_t>(config.hc_count);
         const std::uint64_t u  = round_up(std::uint64_t(128) * t * 4);
         std::size_t bytes      = u + ops::moe_route_workspace_bytes(
-                                    t, static_cast<std::int32_t>(config.num_experts));
+                                    t, static_cast<std::int32_t>(config.num_experts),
+                                    static_cast<std::int32_t>(config.hidden_size));
         if (visit.entry) {
             bytes = std::max<std::size_t>(
                 bytes, ops::loop_stack_entry_workspace_bytes(
@@ -6005,8 +6002,7 @@ struct Executor::Impl {
                     ops::kv_cache_append(ko, v3, positions, staged, s);
                     rank.kv_staged_end = in.first + std::uint32_t(n);
                 }
-                ops::kv_stream_evict(state.map, block(in.first),
-                                     block(in.first + std::uint32_t(n) - 1) + 1, s);
+                ops::kv_stream_evict(state.map, first, n, s);
             }
             if (in.keep_tail) {
                 ops::qsa_indexer_pool(index, first, iw, config.rms_norm_eps, yarn, tail, pooled, s);
@@ -6039,8 +6035,7 @@ struct Executor::Impl {
         }
         qsa_attend(a, state, rank, part, t, index, first, read, pooled_read ? &cache : nullptr);
         if (streamed && !pooled_read) {
-            ops::kv_stream_evict(state.map, block(in.first),
-                                 block(in.first + std::uint32_t(n) - 1) + 1, s);
+            ops::kv_stream_evict(state.map, first, n, s);
         }
     }
 
@@ -6659,7 +6654,7 @@ struct Executor::Impl {
                                        cudaMemcpyDeviceToHost, s));
             CUDA_CHECK(ninfer::wait_for_stream(s));
             stream->prepare(layer, std::span<const std::int32_t>(host, std::size_t(top) * t),
-                            span_last);
+                            span_last ? SpanCall::Last : SpanCall::Inner);
         }
         Tensor y(rank.y, DType::FP32, {h, t});
         auto scope = ws.scope();
@@ -7436,11 +7431,8 @@ struct Executor::Impl {
                         take_back(r, rank, p);
                         const bool contributes = r < contributors;
                         compute(r, rank, p, contributes ? exchange.partial(r, slot) : nullptr);
-                        const cudaStream_t side = exchange.side_stream(r);
-                        CUDA_CHECK(cudaEventRecord(exchange.piece_ready(r, p), rank.stream));
-                        CUDA_CHECK(cudaStreamWaitEvent(side, exchange.piece_ready(r, p), 0));
-                        exchange.publish(r, slot, contributes ? std::size_t(values) * 4 : 0,
-                                         out(rank, run), side, sum, fence, partials);
+                        exchange.publish_piece(r, slot, contributes ? std::size_t(values) * 4 : 0,
+                                               out(rank, run), rank.stream, sum, fence, partials);
                     });
                 }
                 for (std::size_t r = 0; r < n; ++r) {

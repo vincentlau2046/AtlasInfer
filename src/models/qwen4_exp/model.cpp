@@ -1,3 +1,4 @@
+#include "models/expert_routing.h"
 #include "models/qwen4_exp/model.h"
 
 #include "artifact/binder.h"
@@ -6,8 +7,12 @@
 #include "core/qtype.h"
 #include "core/tensor_split.h"
 #include "models/expert_parallel.h"
+#include "models/expert_pinning.h"
+#include "models/proposal_rows.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "models/qwen3_5/load/bindings.h"
+#include "ops/common/device_tier.h"
+#include "runtime/engine/diagnostics.h"
 
 #include <algorithm>
 #include <cmath>
@@ -437,7 +442,73 @@ ExpertLocation locate(const artifact::Reader& reader, const std::string& name, s
     }
     const auto& part     = found->second.parts.front();
     const auto& geometry = reader.geometry(part.object);
-    if (!is_gguf(geometry.format) || geometry.shape.size() != 2 || geometry.shape[1] != k ||
+    if (geometry.format == QType::FP8_E4M3FN_ROW_BF16) {
+        // Row-scaled FP8: a fused parent stores every expert's projection as one row range, with
+        // the codes plane (one byte per element) and the BF16 scale plane (one scale per output
+        // row) apart -- the scales sit after the parent's 256-aligned code plane. `runs`/`bytes`
+        // carry the codes; `scale_runs`/`scale_bytes` the scales.
+        if (geometry.shape.size() != 2 || geometry.shape[1] != k ||
+            part.end - part.begin != rows * k || part.begin % k != 0) {
+            throw artifact::ArtifactError(
+                name + ": a row-scaled FP8 expert's rows do not tile its stored region");
+        }
+        const std::uint64_t object_offset = reader.directory().tensor(part.object).offset;
+        const std::uint64_t code_plane    = geometry.shape[0] * geometry.shape[1];
+        const std::uint64_t scale_offset  = (code_plane + 255) / 256 * 256;
+        const auto codes = reader.segments(object_offset + part.begin, part.end - part.begin);
+        if (codes.empty() || codes.size() > 2) {
+            throw artifact::ArtifactError(
+                name + ": a disk-resident expert's codes span more than two files");
+        }
+        const auto scales =
+            reader.segments(object_offset + scale_offset + part.begin / k * 2, rows * 2);
+        if (scales.empty() || scales.size() > 2) {
+            throw artifact::ArtifactError(
+                name + ": a disk-resident expert's scales span more than two files");
+        }
+        ExpertLocation out{.runs      = {},
+                           .bytes     = part.end - part.begin,
+                           .format    = geometry.format,
+                           .row_bytes = static_cast<std::int64_t>(k),
+                           .rows      = static_cast<std::int32_t>(rows)};
+        for (std::size_t i = 0; i < codes.size(); ++i) {
+            out.runs[i] = {codes[i].file_index, codes[i].file_offset, codes[i].bytes};
+        }
+        out.scale_bytes = rows * 2;
+        for (std::size_t i = 0; i < scales.size(); ++i) {
+            out.scale_runs[i] = {scales[i].file_index, scales[i].file_offset, scales[i].bytes};
+        }
+        return out;
+    }
+    const auto segments_of = [&](std::uint64_t logical, ExpertLocation out) {
+        const auto segments = reader.segments(logical, out.bytes);
+        if (segments.empty() || segments.size() > 2) {
+            throw artifact::ArtifactError(name +
+                                          ": a disk-resident expert spans more than two files");
+        }
+        for (std::size_t i = 0; i < segments.size(); ++i) {
+            out.runs[i] = {segments[i].file_index, segments[i].file_offset, segments[i].bytes};
+        }
+        return out;
+    };
+    if (is_stq(geometry.format)) {
+        // The tiles and, from the next multiple of 256 bytes on, the rows' BF16 norms.
+        if (geometry.layout != QuantLayout::TrellisTiles || geometry.shape.size() != 2 ||
+            geometry.shape[0] != rows || geometry.shape[1] != k || part.begin != 0 ||
+            part.end != rows * k) {
+            throw artifact::ArtifactError(name + ": an STQ expert's matrix is one whole object");
+        }
+        const std::uint64_t row_bytes = k * std::uint64_t(stq_rate(geometry.format)) / 128;
+        const std::uint64_t norms     = (rows * row_bytes + 255) / 256 * 256;
+        return segments_of(reader.directory().tensor(part.object).offset,
+                           {.bytes     = norms + rows * 2,
+                            .format    = geometry.format,
+                            .row_bytes = static_cast<std::int64_t>(row_bytes),
+                            .rows      = static_cast<std::int32_t>(rows),
+                            .norms     = norms});
+    }
+    if (!is_gguf(geometry.format) || geometry.layout != QuantLayout::GgufBlocks ||
+        geometry.shape.size() != 2 || geometry.shape[1] != k ||
         part.end - part.begin != rows * k || part.begin % k != 0) {
         throw artifact::ArtifactError(name + ": disk-resident experts must be GGUF block rows");
     }
@@ -445,19 +516,10 @@ ExpertLocation locate(const artifact::Reader& reader, const std::string& name, s
     const std::uint64_t row_bytes = k / block.elements * block.bytes;
     const std::uint64_t logical =
         reader.directory().tensor(part.object).offset + part.begin / k * row_bytes;
-    const auto segments = reader.segments(logical, rows * row_bytes);
-    if (segments.empty() || segments.size() > 2) {
-        throw artifact::ArtifactError(name + ": a disk-resident expert spans more than two files");
-    }
-    ExpertLocation out{.runs      = {},
-                       .bytes     = rows * row_bytes,
-                       .format    = geometry.format,
-                       .row_bytes = static_cast<std::int64_t>(row_bytes),
-                       .rows      = static_cast<std::int32_t>(rows)};
-    for (std::size_t i = 0; i < segments.size(); ++i) {
-        out.runs[i] = {segments[i].file_index, segments[i].file_offset, segments[i].bytes};
-    }
-    return out;
+    return segments_of(logical, {.bytes     = rows * row_bytes,
+                                 .format    = geometry.format,
+                                 .row_bytes = static_cast<std::int64_t>(row_bytes),
+                                 .rows      = static_cast<std::int32_t>(rows)});
 }
 
 // Zero bytes after each down bank, and after each latent gate and up bank; see bind_moe. A
@@ -649,8 +711,79 @@ void bind_latent_experts(Bindings& b, const TextConfig& c, const std::string& p,
 
 // `split` divides the routed experts over the ranks (expert parallelism; device residency only),
 // a latent MoE's by whole groups (latent_group_ends).
+bool fp8_text_experts(const artifact::Reader& reader) {
+    const auto& bindings = reader.directory().bindings;
+    const auto gate = bindings.find("text/layers/0/moe/experts/0/gate");
+    return gate != bindings.end() && !gate->second.parts.empty() &&
+           reader.geometry(gate->second.parts.front().object).format == QType::FP8_E4M3FN_ROW_BF16;
+}
+
+// Whether the matrix `name` ("text/layers/0/moe/experts/7/gate") is stored as `format`.
+bool stored_as(const artifact::Reader& reader, const std::string& name, QType format) {
+    const auto found = reader.directory().bindings.find(name);
+    return found != reader.directory().bindings.end() && !found->second.parts.empty() &&
+           reader.geometry(found->second.parts.front().object).format == format;
+}
+
+// Whether the block at `prefix` has routed experts in TernaryNet's formats.
+bool ternary_experts(const artifact::Reader& reader, const std::string& prefix) {
+    return stored_as(reader, prefix + "experts/0/gate", QType::GGUF_T3_2) ||
+           stored_as(reader, prefix + "experts/0/gate", QType::GGUF_P5_1);
+}
+
+// Whether the block at `prefix` has the routed experts of an OrbitQuant calibration.
+bool stq_experts(const artifact::Reader& reader, const std::string& prefix) {
+    const auto found = reader.directory().bindings.find(prefix + "experts/0/gate_up");
+    return found != reader.directory().bindings.end() && !found->second.parts.empty() &&
+           is_stq(reader.geometry(found->second.parts.front().object).format);
+}
+
+// Those experts: experts/E/gate_up, one STQ matrix of the gate rows and then the up rows, and
+// experts/E/down. The Uses of expert 0 name the bases of every expert's inputs.
+void bind_stq_experts(Bindings& b, const TextConfig& c, const std::string& m,
+                      const std::string& input, ExpertResidency residency, MoeWeights& out) {
+    const std::uint64_t h = c.hidden_size, w = c.moe_intermediate_size;
+    const std::string first = m + "experts/0/";
+    if (c.latent_moe || c.expert_rotation || c.expert_output_scales) {
+        throw artifact::ArtifactError(first + "gate_up: STQ experts read the hidden width in their "
+                                              "own basis and take no multipliers");
+    }
+    out.input_basis  = b.input_basis(first + "gate_up", input, h);
+    out.middle_basis = b.input_basis(first + "down", first + "product", w);
+    if (!out.input_basis || !out.middle_basis) {
+        throw artifact::ArtifactError(first + "gate_up: STQ experts need the RPBH tables of their "
+                                              "inputs in the Uses of expert 0");
+    }
+    const auto storage = residency == ExpertResidency::Host ? artifact::Residency::PinnedOrFiles
+                                                            : artifact::Residency::Device;
+    for (std::uint32_t e = 0; e < c.num_experts; ++e) {
+        const std::string x = m + "experts/" + std::to_string(e) + "/";
+        if (residency != ExpertResidency::Device) {
+            const auto& reader = b.binder.reader();
+            out.located_gate.push_back(locate(reader, x + "gate_up", 2 * w, h));
+            // The gate's place without bytes: the up bank has none.
+            ExpertLocation& up = out.located_up.emplace_back(out.located_gate.back());
+            up.runs            = {};
+            up.bytes           = 0;
+            out.located_down.push_back(locate(reader, x + "down", h, w));
+        }
+        if (residency == ExpertResidency::Disk) { continue; }
+        out.gate.push_back(b.parameter(x + "gate_up", {2 * w, h}, {}, {}, storage));
+        out.up.push_back(out.gate.back());
+        out.down.push_back(b.parameter(x + "down", {h, w}, {}, {}, storage));
+    }
+}
+
+[[noreturn]] void throw_undivided() {
+    throw std::invalid_argument(
+        "this artifact's matrices are ternary or stored in a rotated basis: it "
+        "runs on one device or in pipeline stages (--devices without "
+        "--tensor-parallel)");
+}
+
 MoeWeights bind_moe(Bindings& b, const TextConfig& c, const std::string& p,
-                    ExpertResidency residency, std::span<const double> split = {}) {
+                    ExpertResidency residency, std::span<const double> split = {},
+                    bool stream_fp8 = false) {
     const std::uint64_t h = c.hidden_size, w = c.moe_intermediate_size;
     const std::string m = p + "moe/", input = p + "ffn_input";
     MoeWeights out;
@@ -658,6 +791,10 @@ MoeWeights bind_moe(Bindings& b, const TextConfig& c, const std::string& p,
     out.shared_score = b.parameter(m + "shared_score", {1, h}, {input});
     if (c.expert_output_scales) {
         out.expert_scales = b.direct(m + "expert_scales", {c.num_experts, 3}, QType::FP32);
+    }
+    if (c.expert_rotation) {
+        out.input_signs  = b.direct(m + "input_signs", {h}, QType::FP32);
+        out.middle_signs = b.direct(m + "middle_signs", {w}, QType::FP32);
     }
     // A latent MoE's experts read and write its latent width: gate and up [w, width] from the
     // group's encoded input, down [width, w] into the group's sum.
@@ -684,11 +821,28 @@ MoeWeights bind_moe(Bindings& b, const TextConfig& c, const std::string& p,
         k            = width;
         expert_input = m + "latent/input";
     }
+    if (!split.empty() && stq_experts(b.binder.reader(), m)) { throw_undivided(); }
     if (!split.empty() && !c.latent_moe) {
         bind_expert_shares(b, c, m, input, expert_ends(c.num_experts, split), out);
     }
-    for (std::uint32_t e = 0; e < c.num_experts && split.empty(); ++e) {
+    const bool stq = stq_experts(b.binder.reader(), m);
+    if (stq) { bind_stq_experts(b, c, m, input, residency, out); }
+    for (std::uint32_t e = 0; e < c.num_experts && split.empty() && !stq; ++e) {
         const std::string x = m + "experts/" + std::to_string(e) + "/";
+        // Pieces of their own: the downs share an object with those of experts that move.
+        const bool fixed = residency != ExpertResidency::Device &&
+                           (stored_as(b.binder.reader(), x + "gate", QType::GGUF_P5_1) ||
+                            stored_as(b.binder.reader(), x + "up", QType::GGUF_P5_1));
+        if (fixed) {
+            const auto matrix = [&](const char* role, std::uint64_t rows, std::uint64_t columns,
+                                    const std::string& use) {
+                return b.piece(x + role, {rows, columns}, {use}, {}, {},
+                               {Piece::Cut::Rows, {{0, rows}}});
+            };
+            out.fixed.push_back({e, matrix("gate", w, k, expert_input),
+                                 matrix("up", w, k, expert_input),
+                                 matrix("down", k, w, x + "product")});
+        }
         if (residency == ExpertResidency::Disk) {
             const auto& reader = b.binder.reader();
             out.located_gate.push_back(locate(reader, x + "gate", w, k));
@@ -707,7 +861,7 @@ MoeWeights bind_moe(Bindings& b, const TextConfig& c, const std::string& p,
             const bool blocks = std::all_of(parts.begin(), parts.end(), [&](const auto& part) {
                 return is_gguf(reader.geometry(part.object).format);
             });
-            if (blocks) { return artifact::Residency::PinnedOrFiles; }
+            if (blocks || stream_fp8) { return artifact::Residency::PinnedOrFiles; }
             // Native banks are registered independently, so each layer's objects stay within
             // one registration. Windows keeps pageable banks and uses bounded copy staging.
 #if defined(__linux__)
@@ -716,11 +870,19 @@ MoeWeights bind_moe(Bindings& b, const TextConfig& c, const std::string& p,
             return artifact::Residency::Host;
 #endif
         };
-        out.gate.push_back(b.parameter(x + "gate", {w, k}, {expert_input}, {}, storage("gate")));
-        out.up.push_back(b.parameter(x + "up", {w, k}, {expert_input}, {}, storage("up")));
-        out.down.push_back(b.parameter(x + "down", {k, w}, {x + "product"}, {}, storage("down")));
+        if (fixed) {
+            out.gate.push_back(out.fixed.back().gate);
+            out.up.push_back(out.fixed.back().up);
+            out.down.push_back(out.fixed.back().down);
+        } else {
+            out.gate.push_back(
+                b.parameter(x + "gate", {w, k}, {expert_input}, {}, storage("gate")));
+            out.up.push_back(b.parameter(x + "up", {w, k}, {expert_input}, {}, storage("up")));
+            out.down.push_back(
+                b.parameter(x + "down", {k, w}, {x + "product"}, {}, storage("down")));
+        }
         // Host GGUF experts the pinned block may not hold are read where they lie in the files.
-        if (storage("gate") == artifact::Residency::PinnedOrFiles) {
+        if (fixed || storage("gate") == artifact::Residency::PinnedOrFiles) {
             const auto& reader = b.binder.reader();
             out.located_gate.push_back(locate(reader, x + "gate", w, k));
             out.located_up.push_back(locate(reader, x + "up", w, k));
@@ -746,6 +908,7 @@ MoeWeights bind_moe(Bindings& b, const TextConfig& c, const std::string& p,
             downs.insert(downs.end(), out.up.begin(), out.up.end());
         }
     }
+    for (const auto& expert : out.fixed) { downs.push_back(expert.down); }
     for (const WeightId id : downs) {
         for (const auto& part : b.at(id).reference.binding.parts) {
             if (is_gguf(b.binder.geometry(part.object).format)) {
@@ -766,6 +929,11 @@ void bind_shared_run(Bindings& b, const TextConfig& c, const std::string& p,
     if (c.expert_output_scales && rank != 0) {
         out.expert_scales =
             replica(b, m + "expert_scales", {c.num_experts, 3}, {}, QType::FP32, rank);
+    }
+    if (c.expert_rotation && rank != 0) {
+        out.input_signs  = replica(b, m + "input_signs", {h}, {}, QType::FP32, rank);
+        out.middle_signs =
+            replica(b, m + "middle_signs", {c.moe_intermediate_size}, {}, QType::FP32, rank);
     }
     const Range run{share.shared_begin, share.shared_end};
     out.shared_gate = b.piece(m + "shared/gate", {s, h}, {input}, {}, rank, row_piece(run));
@@ -1020,15 +1188,37 @@ MtpWeights bind_mtp(Bindings& b, const TextConfig& c, const MtpConfig& mtp,
     // The MTP block keeps the base model's experts.
     experts.latent_moe.reset();
     experts.expert_output_scales = false;
+    experts.expert_rotation      = false;
+    experts.shared_expert_rotation = false;
+    // Keep the draft layer resident for streamed FP8 text experts. GGUF draft
+    // experts beside GGUF text use their own pool, as before. Native draft experts
+    // beside GGUF text (UD-Q8_K_XL) always stay on the device.
+    const auto& reader  = b.binder.reader();
+    const auto in_blocks = [&](const std::string& name) {
+        const auto found = reader.directory().bindings.find(name);
+        if (found == reader.directory().bindings.end()) { return false; }
+        const auto& parts = found->second.parts;
+        return std::all_of(parts.begin(), parts.end(), [&](const auto& part) {
+            return is_gguf(reader.geometry(part.object).format);
+        });
+    };
+    if (residency == ExpertResidency::Disk && fp8_text_experts(reader)) {
+        residency = ExpertResidency::Device;
+    }
+    if (residency != ExpertResidency::Device && in_blocks("text/layers/0/moe/experts/0/gate") &&
+        !in_blocks(p + "moe/experts/0/gate")) {
+        residency = ExpertResidency::Device;
+    }
     out.layer.moe       = bind_moe(b, experts, p, residency, split);
     out.final_mixer     = bind_hc(b, c, "mtp/final_mixer/", false);
     return out;
 }
 
 // The artifact's indexed proposal head over the public tokens, for the drafts of the MTP block or
-// the DFlash2 drafter, whose final hidden (`input`) it reads.
+// the DFlash2 drafter, whose final hidden (`input`) it reads: its own stored matrix, or with
+// `head` (LoadOptions::proposal_head_rows) the text head's rows its token IDs name.
 ProposalWeights bind_proposal(Bindings& b, const TextConfig& c, std::uint32_t public_tokens,
-                              const std::string& input) {
+                              const std::string& input, std::optional<WeightId> head) {
     const auto& proposal = b.binder.reader().directory().component("text").proposal;
     if (!proposal) {
         throw artifact::ArtifactError("--lm-head-draft: the artifact stores no proposal head");
@@ -1039,8 +1229,17 @@ ProposalWeights bind_proposal(Bindings& b, const TextConfig& c, std::uint32_t pu
             " public tokens");
     }
     ProposalWeights out;
-    out.rows      = static_cast<std::uint32_t>(proposal->rows);
-    out.head      = b.parameter("proposal/head", {proposal->rows, c.hidden_size}, {input});
+    out.rows = static_cast<std::uint32_t>(proposal->rows);
+    if (head) {
+        if (!models::proposal_head_layout(b.binder.reader(), input)) {
+            throw std::invalid_argument("the proposal head's rows are not the text head's own "
+                                        "rows of one GGUF block type that the drafts may read");
+        }
+        out.head      = *head;
+        out.head_rows = true;
+    } else {
+        out.head = b.parameter("proposal/head", {proposal->rows, c.hidden_size}, {input});
+    }
     out.token_ids = b.direct("proposal/token_ids", {proposal->rows}, QType::INT32);
     std::set<std::int32_t> unique;
     for (const auto id :
@@ -1075,6 +1274,7 @@ std::vector<WeightId> layer_weights(const LayerWeights& layer, bool with_experts
     }
     const MoeWeights& m = layer.moe;
     if (m.expert_scales) { out.push_back(*m.expert_scales); }
+    if (m.input_signs) { out.insert(out.end(), {*m.input_signs, *m.middle_signs}); }
     if (!layer.dense) {
         out.insert(out.end(),
                    {m.router, m.shared_score, m.shared_gate, m.shared_up, m.shared_down});
@@ -1088,6 +1288,9 @@ std::vector<WeightId> layer_weights(const LayerWeights& layer, bool with_experts
         out.insert(out.end(), m.gate.begin(), m.gate.end());
         out.insert(out.end(), m.up.begin(), m.up.end());
         out.insert(out.end(), m.down.begin(), m.down.end());
+    }
+    for (const auto& expert : m.fixed) {
+        out.insert(out.end(), {expert.gate, expert.up, expert.down});
     }
     if (layer.ple) {
         const PleWeights& p = *layer.ple;
@@ -1139,11 +1342,14 @@ DFlash2Weights bind_dflash2(Bindings& b, const TextConfig& c, const DFlash2Confi
     }
     out.selector_projection = b.parameter(n + "candidate_selector/hidden_projection",
                                           {extra.selector_rank, h}, {n + "final_hidden"});
-    // The codebooks are rows the selector gathers, BF16 or as a GGUF drafter stores them.
-    out.predecessor_codebook = b.parameter(n + "candidate_selector/predecessor_codebook",
-                                           {c.vocab_size, extra.selector_rank});
-    out.successor_codebook   = b.parameter(n + "candidate_selector/successor_codebook",
-                                           {c.vocab_size, extra.selector_rank});
+    // The codebooks are rows the selector gathers, BF16 or as a GGUF drafter stores them. It reads
+    // a few rows a round, so they stay in mapped host memory and the GPU reads them over the bus.
+    out.predecessor_codebook =
+        b.parameter(n + "candidate_selector/predecessor_codebook",
+                    {c.vocab_size, extra.selector_rank}, {}, {}, artifact::Residency::Mapped);
+    out.successor_codebook =
+        b.parameter(n + "candidate_selector/successor_codebook",
+                    {c.vocab_size, extra.selector_rank}, {}, {}, artifact::Residency::Mapped);
     return out;
 }
 
@@ -1156,7 +1362,10 @@ std::vector<WeightId> dflash2_parameters(const DFlash2Weights& d) {
                     l.context_value, l.query_norm, l.key_norm, l.output, l.gate, l.up, l.down,
                     l.attention_base, l.attention_projection, l.mlp_base, l.mlp_projection});
     }
-    if (d.proposal) { out.insert(out.end(), {d.proposal->head, d.proposal->token_ids}); }
+    if (d.proposal) {
+        out.push_back(d.proposal->token_ids);
+        if (!d.proposal->head_rows) { out.push_back(d.proposal->head); }
+    }
     return out;
 }
 
@@ -1164,7 +1373,10 @@ std::vector<WeightId> mtp_parameters(const MtpWeights& mtp, bool with_experts) {
     std::vector<WeightId> out = layer_weights(mtp.layer, with_experts);
     out.insert(out.end(), {mtp.embedding_norm, mtp.hidden_norm, mtp.fc_embedding, mtp.fc_hidden,
                            mtp.final_mixer.norm, mtp.final_mixer.down, mtp.final_mixer.up});
-    if (mtp.proposal) { out.insert(out.end(), {mtp.proposal->head, mtp.proposal->token_ids}); }
+    if (mtp.proposal) {
+        out.push_back(mtp.proposal->token_ids);
+        if (!mtp.proposal->head_rows) { out.push_back(mtp.proposal->head); }
+    }
     return out;
 }
 
@@ -1175,7 +1387,10 @@ std::uint64_t stored_bytes(const Bindings& b, std::span<const WeightId> ids,
     for (const WeightId id : ids) {
         for (const auto& part : b.at(id).reference.binding.parts) {
             if (seen.insert(part.object.index).second) {
-                bytes += artifact::object_bytes(b.binder.reader().directory().object(part.object));
+                bytes +=
+                    b.binder.selected(part.object)
+                        ? b.binder.geometry(part.object).bytes
+                        : artifact::object_bytes(b.binder.reader().directory().object(part.object));
             }
         }
     }
@@ -1289,26 +1504,53 @@ std::vector<std::uint64_t> expert_ends(std::uint32_t experts, std::span<const do
     return split_shares(experts, unit_positions(experts, 1), split);
 }
 
+namespace {
+
+// Whether a load of `options` binds the artifact's parameter `name`.
+bool loads(const LoadOptions& options, std::string_view name) {
+    return name.starts_with("text/") || (options.mtp && name.starts_with("mtp/")) ||
+           (options.proposal && name.starts_with("proposal/") &&
+            !(options.proposal_head_rows && name == "proposal/head")) ||
+           (options.dflash2 && name.starts_with("dflash2/")) ||
+           (options.vision && name.starts_with("vision/"));
+}
+
+// The standalone drafters' weights (--draft-model), which rank 0 or the head's rank holds.
+std::uint64_t drafter_bytes(const LoadOptions& options) {
+    if (options.dspine.empty()) { return 0; }
+    return dspine::weight_bytes(options.dspine) +
+           dspine::head_write_bytes(dspine::read_config(options.dspine));
+}
+
+} // namespace
+
+std::uint64_t weight_bytes(const artifact::Reader& reader, const LoadOptions& options) {
+    return drafter_bytes(options) + models::stored_bytes(reader, [&](std::string_view name) {
+               return loads(options, name) &&
+                      !(options.host_embedding && name == "text/token_embedding") &&
+                      !name.starts_with("dflash2/candidate_selector/predecessor_codebook") &&
+                      !name.starts_with("dflash2/candidate_selector/successor_codebook") &&
+                      !(options.vision_overlay && name.starts_with("vision/"));
+           });
+}
+
+std::uint64_t routed_expert_bytes(const artifact::Reader& reader, const LoadOptions& options) {
+    return models::stored_bytes(reader, [&](std::string_view name) {
+        return loads(options, name) && name.find("/moe/experts/") != std::string_view::npos;
+    });
+}
+
 std::vector<double> default_tensor_split(const artifact::Reader& reader, const LoadOptions& options,
                                          std::span<const std::uint64_t> free_bytes,
                                          std::span<const double> speed) {
     // A DSpine drafter and its head-write table also sit on rank 0.
     std::vector<std::uint64_t> rank_free(free_bytes.begin(), free_bytes.end());
-    if (!options.dspine.empty() && !rank_free.empty()) {
-        const std::uint64_t drafter =
-            dspine::weight_bytes(options.dspine) +
-            dspine::head_write_bytes(dspine::read_config(options.dspine));
-        rank_free.front() -= std::min(rank_free.front(), drafter);
+    if (!rank_free.empty()) {
+        rank_free.front() -= std::min(rank_free.front(), drafter_bytes(options));
     }
     // The MTP block's experts stay whole on rank 0 with the rest of the block.
     return models::default_expert_split(
-        reader,
-        [&](std::string_view name) {
-            return name.starts_with("text/") || (options.mtp && name.starts_with("mtp/")) ||
-                   (options.proposal && name.starts_with("proposal/")) ||
-                   (options.dflash2 && name.starts_with("dflash2/")) ||
-                   (options.vision && name.starts_with("vision/"));
-        },
+        reader, [&](std::string_view name) { return loads(options, name); },
         [](std::string_view name) {
             // What the split divides: the routed experts, or dense Qwen4's MLP rows (the mixers'
             // heads divide with them; the MLP is the bulk of a dense layer).
@@ -1334,15 +1576,30 @@ ops::WeightInput Model::input(WeightId id, std::string_view use_name) const {
     if (use == parameter.uses.end()) {
         throw std::invalid_argument(parameter.name + ": no use " + std::string(use_name));
     }
-    if (use->hadamard_signs) {
-        throw std::invalid_argument(parameter.name +
-                                    ": Hadamard-rotated matrices are not supported");
-    }
     ops::WeightInput result{parameter.view, use->policy, use->activation_input_divisor};
+    if (use->hadamard_signs) {
+        // The input the executor rotates (Projection::signs): a whole matrix's, since a rotated
+        // artifact has no tensor-parallel pieces.
+        const auto& signs = weight(*use->hadamard_signs).view;
+        result.basis =
+            HadamardSigns{replicas_.on_rank(bound_, *use->hadamard_signs, parameter.rank),
+                          static_cast<std::int32_t>(qwen3_5::hadamard_block(signs.shape))};
+    }
     if (use->input_columns) {
         result.input_columns = replicas_.on_rank(bound_, *use->input_columns, parameter.rank);
     }
+    if (use->rpbh) { result.basis = rpbh_input(*use->rpbh, parameter.rank); }
     return result;
+}
+
+RpbhInput Model::rpbh_input(const qwen3_5::RpbhUse& basis, std::size_t rank) const {
+    return replicas_.rpbh_input(bound_, basis, rank);
+}
+
+Weight Model::token_table(std::size_t rank) const {
+    Weight table = native_weight(weight(embedding(rank)).view);
+    if (weights_.token_basis) { table.rpbh = rpbh_input(*weights_.token_basis, rank); }
+    return table;
 }
 
 bool is_qwen4_exp(const artifact::Reader& reader) {
@@ -1362,70 +1619,136 @@ const char* family_name(const TextConfig& config) noexcept {
     return config.hidden_size == 2048 ? "Qwen4-35B-A3B" : "Qwen3.8-Flash-Next";
 }
 
-// Host GGUF experts (Residency::PinnedOrFiles): when the pinned block holds every one, they stay
-// host experts and their file places go. Otherwise every MoE block serves its experts as disk
-// experts do, through the device expert cache, each copied from its pinned bytes where the block
-// holds it (ExpertLocation::pinned) and read from the files where it does not; the residency
-// becomes Disk.
-void settle_host_experts(TextWeights& weights, std::optional<MtpWeights>& mtp,
-                         const std::vector<BoundWeight>& bound, LoadOptions& options,
-                         const artifact::MaterializedArtifact& backing) {
+// Every MoE block of the model, the text layers' and then the MTP block's.
+std::vector<MoeWeights*> moe_blocks(TextWeights& weights, std::optional<MtpWeights>& mtp) {
     std::vector<MoeWeights*> blocks;
     for (auto& layer : weights.layers) { blocks.push_back(&layer.moe); }
     if (mtp) { blocks.push_back(&mtp->layer.moe); }
-    bool held = true;
-    std::size_t located = 0;
-    // A block with file places and bound experts is one of host GGUF experts; disk experts have
-    // no bound ones.
-    const auto settles = [](const MoeWeights& moe) {
-        return !moe.located_gate.empty() && !moe.gate.empty();
-    };
-    for (const MoeWeights* moe : blocks) {
-        if (!settles(*moe)) { continue; }
-        ++located;
-        for (const auto* ids : {&moe->gate, &moe->up, &moe->down}) {
-            for (const WeightId id : *ids) { held = held && !bound.at(id.index).view.parts.empty(); }
-        }
-    }
-    if (located == 0) { return; }
-    for (MoeWeights* moe : blocks) {
-        if (!settles(*moe)) { continue; }
-        if (!held) {
-            const std::pair<std::vector<WeightId>*, std::vector<ExpertLocation>*> projections[] = {
-                {&moe->gate, &moe->located_gate},
-                {&moe->up, &moe->located_up},
-                {&moe->down, &moe->located_down}};
-            for (const auto& [ids, places] : projections) {
-                for (std::size_t e = 0; e < ids->size(); ++e) {
-                    const auto& view = bound.at((*ids)[e].index).view;
-                    if (!view.parts.empty()) {
-                        auto& location = (*places)[e];
-                        location.pinned = static_cast<const std::byte*>(native_weight(view).qdata);
-                        location.pinned_device = static_cast<const std::byte*>(
-                            backing.pinned_device_alias(location.pinned, std::size_t(location.bytes)));
-                        if (!location.pinned_device) {
-                            throw artifact::ArtifactError("pinned expert is outside the pinned block");
-                        }
-                    }
-                }
-                ids->clear();
+    return blocks;
+}
+
+// A block of host GGUF or row-scaled FP8 experts, which are bound and have their file places; disk
+// experts are not bound.
+bool host_experts(const MoeWeights& moe) {
+    return !moe.located_gate.empty() && !moe.gate.empty();
+}
+
+// The file places of an expert's projections.
+std::array<ExpertLocation*, 3> expert_places(MoeWeights& moe, std::size_t expert) {
+    return {&moe.located_gate.at(expert), &moe.located_up.at(expert), &moe.located_down.at(expert)};
+}
+
+// Where each block's host experts ([block][expert]) lie in their banks: per projection a row-scaled
+// FP8 expert's scales, then the codes, so an expert whose codes the pinned block holds has its
+// scales there too. A block without host experts has none, nor has an expert that lives in device
+// memory (MoeWeights::fixed).
+std::vector<std::vector<ExpertPieces>>
+host_expert_pieces(const std::vector<MoeWeights*>& blocks, const artifact::Reader& reader,
+                   const std::vector<qwen3_5::loading::PendingWeight>& pending) {
+    std::vector<std::vector<ExpertPieces>> out(blocks.size());
+    for (std::size_t block = 0; block < blocks.size(); ++block) {
+        MoeWeights& moe = *blocks[block];
+        if (!host_experts(moe)) { continue; }
+        out[block].resize(moe.gate.size());
+        for (std::size_t expert = 0; expert < moe.gate.size(); ++expert) {
+            if (std::any_of(moe.fixed.begin(), moe.fixed.end(),
+                            [&](const auto& fixed) { return fixed.expert == expert; })) {
+                continue;
             }
-            continue;
+            const std::array ids{moe.gate[expert], moe.up[expert], moe.down[expert]};
+            const auto places = expert_places(moe, expert);
+            for (std::size_t k = 0; k < ids.size(); ++k) {
+                const ExpertLocation& place = *places[k];
+                if (place.bytes == 0) { continue; } // the up bank of STQ experts
+                const auto& part = pending.at(ids[k].index).reference.binding.parts.front();
+                const auto& shape           = reader.geometry(part.object).shape;
+                const std::uint64_t row     = part.begin / shape[1];
+                if (place.scale_bytes != 0) {
+                    const std::uint64_t codes = shape[0] * shape[1];
+                    out[block][expert].push_back(
+                        {part.object, (codes + 255) / 256 * 256 + row * 2, place.scale_bytes});
+                }
+                out[block][expert].push_back(
+                    {part.object, row * std::uint64_t(place.row_bytes), place.bytes});
+            }
         }
-        moe->located_gate.clear();
-        moe->located_up.clear();
-        moe->located_down.clear();
     }
-    if (!held) { options.experts = ExpertResidency::Disk; }
+    return out;
+}
+
+// Host experts (Residency::PinnedOrFiles): when the pinned block holds every one, their file places
+// go. Otherwise each block keeps the places of all its experts with the pinned bytes of those the
+// block holds (ExpertLocation::pinned): they stay host experts, and the expert cache, its misses
+// and the slot pools read the others from the files, or copy them from the locked block where that
+// holds them (ExpertLocation::locked). Row-scaled FP8 experts run through the expert
+// stream whether the block holds them or not. A GPU-only partial placement can use
+// that same stream with pinned sources for the projections the block holds.
+void settle_host_experts(const std::vector<MoeWeights*>& blocks,
+                         const std::vector<std::vector<ExpertPieces>>& pieces,
+                         LoadOptions& options, const artifact::MaterializedArtifact& backing) {
+    bool held = true, streamed = false;
+    const auto pinned = [&](const artifact::PinnedPiece& piece) {
+        return backing.pinned_bytes(piece.object, piece.begin, piece.bytes);
+    };
+    const auto locked = [&](const artifact::PinnedPiece& piece) {
+        return backing.locked_bytes(piece.object, piece.begin, piece.bytes);
+    };
+    for (std::size_t block = 0; block < blocks.size(); ++block) {
+        for (std::size_t expert = 0; expert < pieces[block].size(); ++expert) {
+            if (pieces[block][expert].empty()) { continue; }
+            auto piece = pieces[block][expert].begin();
+            const ExpertLocation& gate = *expert_places(*blocks[block], expert).front();
+            for (ExpertLocation* place : expert_places(*blocks[block], expert)) {
+                if (place->bytes == 0) {
+                    place->pinned        = gate.pinned;
+                    place->pinned_device = gate.pinned_device;
+                    place->locked        = gate.locked;
+                    continue;
+                }
+                if (place->scale_bytes != 0) {
+                    place->pinned_scales = pinned(*piece);
+                    place->locked_scales = place->pinned_scales ? nullptr : locked(*piece);
+                    ++piece;
+                    streamed = true;
+                }
+                place->pinned = pinned(*piece);
+                place->locked = place->pinned ? nullptr : locked(*piece);
+                ++piece;
+                held = held && place->pinned;
+                if (!place->pinned) { continue; }
+                place->pinned_device = static_cast<const std::byte*>(
+                    backing.pinned_device_alias(place->pinned, std::size_t(place->bytes)));
+                if (!place->pinned_device) {
+                    throw artifact::ArtifactError("pinned expert is outside the pinned block");
+                }
+            }
+        }
+    }
+    for (MoeWeights* moe : blocks) {
+        if (!host_experts(*moe)) { continue; }
+        if (held && !streamed) {
+            moe->located_gate.clear();
+            moe->located_up.clear();
+            moe->located_down.clear();
+        } else {
+            moe->gate.clear();
+            moe->up.clear();
+            moe->down.clear();
+        }
+    }
+    if (streamed || (!held && options.stream_partial)) { options.experts = ExpertResidency::Disk; }
 }
 
 std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOptions& options,
-                                  DeviceContext& device, const StartupObserver* observer) {
+                                  DeviceContext& device, const StartupObserver* observer,
+                                  const DiagnosticObserver* diagnostics) {
     if (!is_qwen4_exp(reader)) {
         throw artifact::ArtifactError(
             "the artifact's text component is not Qwen4ExpForCausalLM or Qwen4ForCausalLM");
     }
     TextConfig config = parse_text_config(reader.directory(), options.loop_depth);
+    override_experts_per_token(config.num_experts_per_tok, config.num_experts,
+                               options.experts_per_token);
     const std::string family = family_name(config);
     if (options.ranks == 0 || options.ranks != device.size()) {
         throw std::invalid_argument(family + " stages must match the device ranks");
@@ -1434,6 +1757,10 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         throw std::invalid_argument("dense Qwen4 has no routed experts: --expert-residency "
                                     "host and disk apply to MoE models");
     }
+    // Host FP8 experts go through the stream on every card: its slots serve all layers, where the
+    // native host banks' cache gives each layer the same number and admits one expert a call. The
+    // slots retain the stored E4M3 codes and BF16 scales on both A16 and A8 routes.
+    const bool stream_fp8 = options.experts == ExpertResidency::Host && fp8_text_experts(reader);
     const bool tensor_parallel = !options.tensor_split.empty();
     if (tensor_parallel) {
         if (options.tensor_split.size() != options.ranks || options.ranks < 2) {
@@ -1447,6 +1774,11 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         }
         if (!options.stage_layers.empty()) {
             throw std::invalid_argument("--tensor-parallel and --stage-layers exclude each other");
+        }
+        // Their middles and mixer inputs rotate in blocks that a device's share would cut, and the
+        // ranks' expert tables take one block type.
+        if (config.shared_expert_rotation || ternary_experts(reader, "text/layers/0/moe/")) {
+            throw_undivided();
         }
     }
     artifact::Binder binder(reader);
@@ -1482,6 +1814,15 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         dflash2_config = parse_dflash2_config(reader.directory().component("dflash2").config,
                                               config);
     }
+    if (!options.dmtp.empty() &&
+        (!options.mtp || options.dflash2 || !options.dspine.empty() || options.proposal ||
+         options.ranks != 1 || options.host_embedding || options.vision ||
+         config.hidden_size != 2048 || config.num_hidden_layers != 40 ||
+         config.vocab_size != 248320 || config.hc_count != 4 || config.num_experts != 256 ||
+         config.moe_intermediate_size != 512 || config.loop)) {
+        throw std::invalid_argument("DMTP requires Qwen4-35B-A3B with MTP, device embeddings, "
+                                    "the full head and one GPU, without Vision or a loop adapter");
+    }
     if (!options.dspine.empty()) {
         if (options.ranks > 1 && !tensor_parallel) {
             throw std::invalid_argument("the DSpine drafter runs on one device or under tensor "
@@ -1505,9 +1846,16 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     weights.token_embedding = b.parameter(
         "text/token_embedding", {config.vocab_size, config.hidden_size}, {}, {},
         options.host_embedding ? artifact::Residency::Mapped : artifact::Residency::Device);
+    weights.token_basis = b.table_basis("text/token_embedding", config.hidden_size);
     std::vector<std::string> head_uses{"text/final_hidden"};
     if (mtp_config) { head_uses.emplace_back("mtp/final_hidden"); }
-    if (dflash2_config && !options.proposal) { head_uses.emplace_back("dflash2/final_hidden"); }
+    if (dflash2_config && (!options.proposal || options.proposal_head_rows)) {
+        head_uses.emplace_back("dflash2/final_hidden");
+    }
+    if (options.proposal_head_rows && !options.proposal) {
+        throw std::invalid_argument("the proposal head reads the text head's rows only for the "
+                                    "drafts that take it (--lm-head-draft)");
+    }
     if (tensor_parallel) {
         // Every rank projects its rows of the head for the text and the shared draft heads,
         // in proportion to the split and ending on the head's stored row bounds and on whole
@@ -1526,7 +1874,13 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                 b.piece("text/output_head", shape, head_uses, {}, rank,
                         row_piece({weights.head_rows[rank], weights.head_rows[rank + 1]})));
         }
+        // The whole head on rank 0 projects the long prompt passes' logits and, when the proposal
+        // head is its rows, the drafts' through them.
         head_uses = {"text/final_hidden"};
+        if (options.proposal_head_rows && mtp_config) { head_uses.emplace_back("mtp/final_hidden"); }
+        if (options.proposal_head_rows && dflash2_config) {
+            head_uses.emplace_back("dflash2/final_hidden");
+        }
     }
     weights.output_head = b.parameter("text/output_head", {config.vocab_size, config.hidden_size},
                                       std::move(head_uses));
@@ -1556,7 +1910,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                               ? bind_dense_share(b, config, p, shares[0], 0)
                               : bind_dense(b, config, p, config.intermediate_size);
         } else {
-            layer.moe = bind_moe(b, config, p, options.experts, options.tensor_split);
+            layer.moe = bind_moe(b, config, p, options.experts, options.tensor_split, stream_fp8);
             if (tensor_parallel) { bind_shared_run(b, config, p, shares[0], 0, layer.moe); }
         }
         if (ple_layer(i)) { layer.ple = bind_ple(b, config, p); }
@@ -1609,10 +1963,13 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     }
     std::optional<MtpWeights> mtp_weights;
     if (mtp_config) {
-        mtp_weights = bind_mtp(b, config, *mtp_config, options.experts, {});
+        mtp_weights = bind_mtp(b, config, *mtp_config,
+                               stream_fp8 ? ExpertResidency::Device : options.experts, {});
         if (options.proposal) {
             mtp_weights->proposal =
-                bind_proposal(b, config, resources.public_token_count, "mtp/final_hidden");
+                bind_proposal(b, config, resources.public_token_count, "mtp/final_hidden",
+                              options.proposal_head_rows ? std::optional(weights.output_head)
+                                                         : std::nullopt);
         }
     }
     std::optional<DFlash2Weights> dflash2_weights;
@@ -1620,7 +1977,9 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         dflash2_weights = bind_dflash2(b, config, *dflash2_config);
         if (options.proposal) {
             dflash2_weights->proposal =
-                bind_proposal(b, config, resources.public_token_count, "dflash2/final_hidden");
+                bind_proposal(b, config, resources.public_token_count, "dflash2/final_hidden",
+                              options.proposal_head_rows ? std::optional(weights.output_head)
+                                                         : std::nullopt);
         }
     }
     // The tower stays on rank 0, with the token embedding its output joins, or in pinned host
@@ -1701,18 +2060,95 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     info.metadata_json   = reader.directory().metadata.dump();
     info.provenance_json = reader.directory().provenance.dump();
     info.artifact_id     = reader.artifact_id();
+    info.base_artifact_id = reader.base_artifact_id();
+    info.expert_counts   = reader.directory().expert_counts;
     std::vector<std::filesystem::path> files;
     for (const auto& record : reader.directory().files) {
         files.push_back(record.path ? options.artifact.parent_path() / *record.path
                                     : options.artifact);
     }
+    if (!options.tensor_split.empty() &&
+        (weights.token_basis ||
+         std::any_of(b.weights.begin(), b.weights.end(), [](const auto& weight) {
+             return std::any_of(weight.uses.begin(), weight.uses.end(), [](const auto& use) {
+                 return use.hadamard_signs.has_value() || use.rpbh.has_value();
+             });
+         }))) {
+        throw_undivided();
+    }
+    // The FP8 A8 / NVFP4 A4 permissions a stored weight asked for, and what this load did with
+    // them: one line per load so the serve log shows the activation policy that is live. An
+    // sm_89 load without --ada-fp8, or a build without the sm_89 A8 unit, demotes every stored A8
+    // permission to A16 (the routes that dequantize the stored codes before the matmul).
+    std::size_t fp8_a8_kept = 0, fp8_a8_demoted = 0, nvfp4_a4_kept = 0, nvfp4_a4_demoted = 0;
+#if defined(NINFER_SM8X_COMPAT)
+#if defined(NINFER_SM89_FP8)
+    constexpr bool kFp8A8Sm89Built = true;
+#else
+    constexpr bool kFp8A8Sm89Built = false;
+#endif
+    // --ada-fp8 promises the sm_89 A8 routes. A build without their unit cannot honor it at all and
+    // refuses to load; a rank that cannot run them (a card that is neither sm_89 nor Blackwell)
+    // instead falls back to the A16 route below, so the flag degrades gracefully on older cards
+    // rather than refusing to start. The per-weight demotion and its diagnostic report the
+    // fallback.
+    if (options.ada_fp8 && !kFp8A8Sm89Built) {
+        throw std::invalid_argument(
+            "--ada-fp8 requires a build that includes CUDA architecture 89");
+    }
+    for (qwen3_5::loading::PendingWeight& weight : b.weights) {
+        if (weight.rank >= options.ranks) {
+            throw std::logic_error("rank policies: no device for pipeline rank " +
+                                   std::to_string(weight.rank));
+        }
+        const int cc        = ops::device_compute_capability(device.rank(weight.rank).device);
+        const bool blackwell =
+            ops::device_tier(device.rank(weight.rank).device) == ops::DeviceTier::Blackwell;
+        // A Blackwell rank keeps every permission the build and the artifact gave it. Elsewhere the
+        // FP8 A8 permission runs only with --ada-fp8 on an sm_89 rank, and the NVFP4 A4 permission
+        // nowhere, as a 120a route.
+        const bool sm89_a8 =
+            options.ada_fp8 && cc == ops::kSm89ComputeCapability;
+        for (qwen3_5::WeightUse& use : weight.uses) {
+            if (use.policy == ops::LinearPolicy::AllowA4) {
+                ++nvfp4_a4_demoted;
+                use.policy = ops::LinearPolicy::A16Only;
+            } else if (use.policy == ops::LinearPolicy::AllowA8) {
+                if (blackwell || sm89_a8) {
+                    ++fp8_a8_kept;
+                } else {
+                    ++fp8_a8_demoted;
+                    use.policy = ops::LinearPolicy::A16Only;
+                }
+            }
+        }
+    }
+#endif
+    if (diagnostics && (fp8_a8_kept || fp8_a8_demoted || nvfp4_a4_kept || nvfp4_a4_demoted)) {
+        // One line per load: the activation policy the stored weights actually run with on this
+        // build. "demoted 0" on an 89 build with --ada-fp8 is the FP8 A8 route live; a build
+        // without the unit, or a load without the flag, demotes every stored A8 permission.
+        ninfer::runtime::publish_diagnostic(
+            *diagnostics, ninfer::DiagnosticLevel::Info,
+            "activation policy: FP8-E4M3 A8 kept %zu use(s), demoted to A16 %zu; "
+            "NVFP4 A4 kept %zu, demoted %zu",
+            fp8_a8_kept, fp8_a8_demoted, nvfp4_a4_kept, nvfp4_a4_demoted);
+    }
     auto pending         = std::move(b.weights);
     auto materialization = std::move(binder).finish();
-    auto backing = artifact::materialize(
-        reader, std::move(materialization), device, observer, nullptr,
-        {.files_after_bytes    = options.expert_host_bytes,
-         .device_shortage_hint =
-             qwen3_5::loading::device_experts_hint(options.experts, !config.dense())});
+    const auto blocks    = moe_blocks(weights, mtp_weights);
+    const auto pieces    = host_expert_pieces(blocks, reader, pending);
+    order_pinned_experts(materialization, device, reader,
+                         config.latent_moe ? kLatentProfileFamily : kExpertProfileFamily, pieces,
+                         options.expert_pinning);
+    auto backing =
+        artifact::materialize(reader, std::move(materialization), device, observer, nullptr,
+                              {.files_after_bytes    = options.expert_host_bytes,
+                               .later_pins_bytes     = options.expert_pinning.later_pins_bytes,
+                               .required_pins_bytes  = options.expert_pinning.required_pins_bytes,
+                               .locked_after_bytes   = options.expert_locked_bytes,
+                               .device_shortage_hint = qwen3_5::loading::device_experts_hint(
+                                   options.experts, !config.dense())});
     auto bound   = qwen3_5::loading::resolve_weights(std::move(pending), backing);
     std::optional<qwen3_5::VisionOverlayLayout> vision_overlay;
     if (vision_weights && options.vision_overlay) {
@@ -1720,12 +2156,23 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                                                                  backing.pinned_block());
     }
     LoadOptions settled = options;
-    settle_host_experts(weights, mtp_weights, bound, settled, backing);
+    settle_host_experts(blocks, pieces, settled, backing);
     auto model           = std::unique_ptr<Model>(
         new Model(std::move(config), std::move(settled), std::move(weights), std::move(stages),
                   std::move(bound), std::move(resources), std::move(info), std::move(backing)));
     model->files_          = std::move(files);
     model->replicas_       = qwen3_5::AuxiliaryReplicas(model->bound_, device);
+    // The Uses of a block's first STQ expert name the bases of all its experts.
+    const auto expert_tables = [&](const MoeWeights& moe, std::size_t rank) {
+        if (!moe.input_basis) { return; }
+        for (const auto& basis : {*moe.input_basis, *moe.middle_basis}) {
+            model->replicas_.add(model->bound_, basis, rank, device);
+        }
+    };
+    for (std::size_t i = 0; i < model->weights_.layers.size(); ++i) {
+        expert_tables(model->weights_.layers[i].moe, model->stages_.placement(i).stage);
+    }
+    if (mtp_weights) { expert_tables(mtp_weights->layer.moe, model->head_rank()); }
     model->vision_config_  = std::move(vision_config);
     model->vision_weights_ = std::move(vision_weights);
     model->vision_overlay_ = std::move(vision_overlay);
@@ -1733,8 +2180,12 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     model->mtp_weights_    = std::move(mtp_weights);
     model->dflash2_config_  = std::move(dflash2_config);
     model->dflash2_weights_ = std::move(dflash2_weights);
+    if (!options.dmtp.empty()) {
+        model->dmtp_ =
+            std::make_unique<DmtpModel>(options.dmtp, device, observer, reader.weights());
+    }
     if (!options.dspine.empty()) {
-        model->dspine_ = dspine::load_model(options.dspine, device, observer);
+        model->dspine_ = dspine::load_model(options.dspine, device, observer, {}, reader.weights());
     }
     model->shares_         = std::move(shares);
     return model;

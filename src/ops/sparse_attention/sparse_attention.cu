@@ -5,8 +5,9 @@
 // in shared memory, each lane scoring one key and accumulating eight output dims online. Up to
 // eight queries split their positions over CTAs of 64 positions each (a grid fixed for any
 // position, so a graph replays it), and a second launch merges the partial softmaxes; wider calls
-// run the whole list in one CTA per (query, KV head), on tensor cores from Ampere on
-// (sparse_attention_tc_kernel, below).
+// run the whole list in one CTA per (query, KV head), on tensor cores where the card's generation
+// runs the storage faster there (sparse_attention_tc_kernel, below; byte_attention.cu for int8
+// keys and values).
 //
 // A quantized cache is decoded while a tile is staged, sixteen dimensions per thread, to FP16 in
 // shared memory: keys in the rotated basis the append stored them in, against a query rotated by
@@ -22,15 +23,19 @@
 #include "core/pdl_arch.cuh"
 #include "ops/common/device_route_lookup.h"
 #include "ops/common/device_tier.h"
+#include "ops/common/grid_constant.cuh"
 #include "ops/common/math.h"
 #include "ops/common/math.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
+#include "ops/common/ptxas_schedule.h"
 #include "ops/kv_cache/bf16p_codec.cuh"
 #include "ops/kv_cache/fp8_e4m3_row_codec.cuh"
 #include "ops/kv_cache/hadamard_d256.cuh"
 #include "ops/kv_cache/int8_g64_codec.cuh"
 #include "ops/kv_cache/nvfp4_group16_codec.cuh"
+#include "ops/sparse_attention/byte_attention.h"
+#include "ops/sparse_attention/sealed.h"
 #include "ops/sparse_attention/split.h"
 
 #include <cuda_bf16.h>
@@ -277,10 +282,14 @@ __device__ __forceinline__ float2 to_float2(const __half2& pair) { return __half
 
 // Split: this CTA takes positions [64 z, 64 z + 64) of the list and leaves its partial softmax in
 // `partial`; otherwise the whole list, normalised into `out`.
-template <int Group, bool Split, KvCacheStorage Storage, int Shift, bool PackedDecode = false>
+template <int Group, bool Split, KvCacheStorage Storage, int Shift, bool PackedDecode = false,
+          bool Separate = false>
 __global__ void __launch_bounds__(Group * 32)
     sparse_attention_kernel(const __nv_bfloat16* q, const int* first, const int* selected,
-                            const int* counts, KvPlanes planes,
+                            const int* counts,
+                            const NINFER_GRID_CONSTANT std::conditional_t<Separate,
+                                                                          SparseDecodeRows,
+                                                                          KvPlanes> cache,
                             const std::int32_t* __restrict__ block_table, float scale,
                             __nv_bfloat16* __restrict__ out, float* __restrict__ partial,
                             int q_heads) {
@@ -297,6 +306,18 @@ __global__ void __launch_bounds__(Group * 32)
     __shared__ float query[Group][kHeadDim];
     __shared__ Element keys[kTile * kRowStride];
     __shared__ Element values[kTile * kRowStride];
+    KvPlanes planes;
+    if constexpr (Separate) {
+        const auto& row = cache.rows[blockIdx.x];
+        if (row.table) { block_table = row.table; }
+        planes = {.k       = row.k,
+                  .v       = row.v,
+                  .k_scale = row.k_scale,
+                  .v_scale = row.v_scale,
+                  .heads   = 2};
+    } else {
+        planes = cache;
+    }
     if constexpr (Split) {
         // A call of a few queries follows its appends and its selection in the captured chain.
         pdl::arch_enter();
@@ -315,7 +336,7 @@ __global__ void __launch_bounds__(Group * 32)
     const int warp     = threadIdx.x >> 5;
     const int lane     = threadIdx.x & 31;
     const int q_head   = kv_head * Group + warp;
-    const int position   = *first + t;
+    const int position   = Separate ? first[t] : *first + t;
     const int count    = counts[t];
     const int tail_begin = (position + 1) / 4 * 4;
     const int total      = 4 * count + (position + 1 - tail_begin);
@@ -471,8 +492,8 @@ __global__ void __launch_bounds__(Group * 32)
             tile_max = fmaxf(tile_max, __shfl_xor_sync(0xffffffffu, tile_max, offset));
         }
         const float new_max    = fmaxf(running_max, tile_max);
-        const float correction = __expf(running_max - new_max);
-        const float weight     = base + lane < end ? __expf(score - new_max) : 0.0f;
+        const float correction = exp_approx(running_max - new_max);
+        const float weight     = base + lane < end ? exp_approx(score - new_max) : 0.0f;
         float weight_sum       = weight;
 #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1) {
@@ -600,8 +621,13 @@ __device__ __forceinline__ void tc_mma(float (&c)[4], unsigned a0, unsigned a1, 
 // BF16 tiles name the two blocks a multiprocessor that their shared memory allows: without that
 // bound ptxas held the sm_86 kernel to 96 registers and spilled in the tile loop. FP16 tiles of
 // groups up to 8 name the one block theirs allows, for the same reason on sm_80, sm_86 and sm_89.
-// 0 leaves the other kernels as without a bound.
-template <int Group, KvCacheStorage Storage, int Shift>
+// 0 leaves the other kernels as without a bound. Tiles that copy the cache's rows take ptxas' other
+// schedule: 0.3-5.8% less time in every group on an RTX 3090, 4090 and 5090. The rows that a tile
+// decodes take up to 5% more.
+template <int Group, KvCacheStorage Storage, int Shift,
+          class Schedule = std::conditional_t<Storage == KvCacheStorage::BFloat16 ||
+                                                  Storage == KvCacheStorage::Float16,
+                                              cutlass_schedule, void>>
 __global__ void __launch_bounds__(kTcThreads,
                                   Storage == KvCacheStorage::BFloat16                ? 2
                                   : Storage == KvCacheStorage::Float16 && Group <= 8 ? 1
@@ -802,13 +828,13 @@ __global__ void __launch_bounds__(kTcThreads,
                 tile_max = fmaxf(tile_max, maxima[w * kTcRows + g + 8 * r]);
             }
             const float new_max = fmaxf(running_max[r], tile_max);
-            correction[r]       = __expf(running_max[r] - new_max);
+            correction[r]       = exp_approx(running_max[r] - new_max);
             running_max[r]      = new_max;
         }
         float p[4], weight_sum[2] = {0.0f, 0.0f};
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            p[i] = key0 + (i & 1) < total ? __expf(score[i] - running_max[i >> 1]) : 0.0f;
+            p[i] = key0 + (i & 1) < total ? exp_approx(score[i] - running_max[i >> 1]) : 0.0f;
             weight_sum[i >> 1] += p[i];
         }
 #pragma unroll
@@ -982,7 +1008,7 @@ __global__ void __launch_bounds__(kHeadDim)
 #pragma unroll
     for (int s = 0; s < kSplits; ++s) {
         if (sums[s] > 0.0f) {
-            const float weight = __expf(maxima[s] - maximum);
+            const float weight = exp_approx(maxima[s] - maximum);
             sum += sums[s] * weight;
             value += values[s] * weight;
         }
@@ -1121,6 +1147,28 @@ void launch_group(const __nv_bfloat16* q, const int* first, const int* selected,
                       planes.heads, Group, split ? "split" : "simt");
         route = device_route_schedule(key, tokens);
     }
+    if constexpr (Storage == KvCacheStorage::Int8Group64) {
+        if (!split && route != "scalar" && route != "packed" &&
+            detail::byte_attention_faster(current_device_tier())) {
+            detail::launch_byte_attention({.q           = q,
+                                           .first       = first,
+                                           .selected    = selected,
+                                           .counts      = counts,
+                                           .k_pages     = planes.k,
+                                           .v_pages     = planes.v,
+                                           .k_scales    = planes.k_scale,
+                                           .v_scales    = planes.v_scale,
+                                           .block_table = table,
+                                           .out         = out,
+                                           .scale       = scale,
+                                           .tokens      = tokens,
+                                           .kv_heads    = planes.heads,
+                                           .group       = Group,
+                                           .streamed    = Shift == 2},
+                                          stream);
+            return;
+        }
+    }
     if (!split && route != "scalar" && route != "packed" &&
         launch_tensor_cores<Group, Storage, Shift>(q, first, selected, counts, planes, table,
                                                    scale, tokens, out, stream)) {
@@ -1176,10 +1224,107 @@ void launch(int group, const __nv_bfloat16* q, const int* first, const int* sele
                                                       scale, tokens, partial, gate, out, stream);
 }
 
+// What the query whose position is `first` reads of a sealed `cache`.
+sealed::SparseCache sealed_cache(const PagedKVLayerView& cache, const int* first) {
+    const SealedKVEdges& edges = cache.edges;
+    require(edges.keys != nullptr && edges.values != nullptr && edges.slots == nullptr,
+            "a sealed cache needs its sequence's edge store");
+    require(cache.head_dim == kHeadDim && cache.block_table.data != nullptr &&
+                cache.k_pages.ne[1] == kPagedKVPageSize && cache.page_stride == 1,
+            "a sealed cache holds whole pages");
+    return {.first       = first,
+            .key_pages   = static_cast<const std::uint8_t*>(cache.k_pages.data),
+            .value_pages = static_cast<const std::uint8_t*>(cache.v_pages.data),
+            .table       = static_cast<const std::int32_t*>(cache.block_table.data),
+            .key_store   = edges.keys + edges.slot_bytes * edges.slot,
+            .value_store = edges.values + edges.slot_bytes * edges.slot};
+}
+
 } // namespace
 
-std::size_t sparse_softmax_attention_workspace_bytes(std::int32_t tokens) {
+void sparse_decode_rows(const Tensor& q, const Tensor& positions, const Tensor& selected,
+                        const Tensor& counts, const SparseDecodeRows& pages,
+                        const Tensor& table, float scale, WorkspaceArena& workspace,
+                        Tensor& out, cudaStream_t stream) {
+    const int n = q.ne[2];
+    const auto plane = [](const Tensor& x, DType type, int width, int height, int depth) {
+        return x.data != nullptr && x.dtype == type && x.is_contiguous() && x.ne[0] == width &&
+               x.ne[1] == height && x.ne[2] == depth && x.ne[3] == 1;
+    };
+    require(n >= 2 && n <= kSplitTokens && plane(q, DType::BF16, kHeadDim, 16, n) &&
+                plane(out, DType::BF16, kHeadDim, 16, n) && plane(positions, DType::I32, n, 1, 1) &&
+                plane(counts, DType::I32, n, 1, 1) && plane(selected, DType::I32, kTopBlocks, n, 1) &&
+                table.ne[0] > 0 && plane(table, DType::I32, table.ne[0], 1, 1) &&
+                std::isfinite(scale) && scale > 0.0F, "invalid decode group");
+    for (int j = 0; j < n; ++j) {
+        const auto& row = pages.rows[j];
+        require(row.k && row.v && row.k_scale && row.v_scale, "a decode row needs four KV planes");
+    }
+    auto scope = workspace.scope();
+    auto scratch = workspace.alloc(DType::FP32, {kPartialFloats, 16, kSplits, n});
+    auto* partial = static_cast<float*>(scratch.data);
+    auto* dst = static_cast<__nv_bfloat16*>(out.data);
+    pdl::launch_arch(dim3(n, 2, kSplits), 256, 0, stream,
+                     sparse_attention_kernel<8, true, KvCacheStorage::Int8Group64, 6, false, true>,
+                     static_cast<const __nv_bfloat16*>(q.data),
+                     static_cast<const int*>(positions.data),
+                     static_cast<const int*>(selected.data),
+                     static_cast<const int*>(counts.data), pages,
+                     static_cast<const int*>(table.data), scale, dst, partial, 16);
+    CUDA_CHECK(cudaGetLastError());
+    pdl::launch_arch(dim3(n, 16), kHeadDim, 0, stream, sparse_attention_merge_kernel<16>,
+                     static_cast<const float*>(partial),
+                     static_cast<const __nv_bfloat16*>(nullptr), dst);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void sparse_decode_rows(const Tensor& q, const Tensor& positions, const Tensor& selected,
+                        const Tensor& counts, std::span<const PagedKVLayerView> caches, float scale,
+                        WorkspaceArena& workspace, Tensor& out, cudaStream_t stream) {
+    const int n = static_cast<int>(caches.size());
+    require(n >= 2 && n <= sealed::kSparseSplitTokens, "a decode group is two to eight sequences");
+    const KvCacheStorage storage = caches.front().storage;
+    const int heads              = caches.front().num_kv_heads;
+    const int q_heads            = q.ne[1];
+    const int group              = heads > 0 && q_heads % heads == 0 ? q_heads / heads : 0;
+    const auto plane = [](const Tensor& x, DType type, int width, int height, int depth) {
+        return x.data != nullptr && x.dtype == type && x.is_contiguous() && x.ne[0] == width &&
+               x.ne[1] == height && x.ne[2] == depth && x.ne[3] == 1;
+    };
+    require(kv_storage_sealed(storage) &&
+                (group == kWideGroup || group == kMiddleGroup || group == kNarrowGroup ||
+                 group == kSmallGroup) &&
+                q_heads <= kQueryHeads && plane(q, DType::BF16, kHeadDim, q_heads, n) &&
+                plane(out, DType::BF16, kHeadDim, q_heads, n) &&
+                plane(positions, DType::I32, n, 1, 1) && plane(counts, DType::I32, n, 1, 1) &&
+                plane(selected, DType::I32, kTopBlocks, n, 1) && std::isfinite(scale) &&
+                scale > 0.0F,
+            "invalid decode group over sealed caches");
+    std::array<sealed::SparseCache, sealed::kSparseSplitTokens> rows;
+    for (int j = 0; j < n; ++j) {
+        const PagedKVLayerView& cache = caches[static_cast<std::size_t>(j)];
+        require(cache.storage == storage && cache.num_kv_heads == heads,
+                "the caches of a decode group are of one kind");
+        rows[static_cast<std::size_t>(j)] =
+            sealed_cache(cache, static_cast<const int*>(positions.data) + j);
+    }
+    sealed::sparse_attention({.q        = static_cast<const __nv_bfloat16*>(q.data),
+                              .selected = static_cast<const int*>(selected.data),
+                              .counts   = static_cast<const int*>(counts.data),
+                              .scale    = scale,
+                              .tokens   = n,
+                              .kv_heads = heads,
+                              .group    = group,
+                              .format   = sealed::format_of(storage, sealed::ValueOrder::Runs)},
+                             std::span(rows.data(), caches.size()), workspace,
+                             static_cast<__nv_bfloat16*>(out.data), {}, stream);
+}
+
+std::size_t sparse_softmax_attention_workspace_bytes(std::int32_t tokens, KvCacheStorage storage) {
     require(tokens > 0, "tokens must be positive");
+    if (kv_storage_sealed(storage)) {
+        return sealed::sparse_attention_workspace_bytes(kQueryHeads, tokens);
+    }
     WorkspaceLayoutBuilder layout;
     (void)layout.alloc(DType::FP32,
                        {kPartialFloats, kQueryHeads, kSplits, std::min(tokens, kSplitTokens)});
@@ -1217,6 +1362,29 @@ void sparse_softmax_attention(const Tensor& q, const Tensor& first_position, con
     require(out.dtype == DType::BF16 && out.is_contiguous() && out.data != nullptr &&
                 out.ne[0] == kHeadDim && out.ne[1] == q_heads && out.ne[2] == tokens,
             "out must be contiguous BF16 [256, q heads, tokens]");
+    require(std::isfinite(scale) && scale > 0.0f, "scale must be positive and finite");
+    if (kv_storage_sealed(cache.storage)) {
+        const SealedKVEdges& edges = cache.edges;
+        const bool windowed        = tokens > kSealedKVStoreColumns;
+        require(!windowed || (edges.key_window != nullptr && edges.value_window != nullptr),
+                "a prompt call over a sealed cache needs the window of its append");
+        const sealed::SparseCache own =
+            sealed_cache(cache, static_cast<const int*>(first_position.data));
+        sealed::sparse_attention(
+            {.q            = static_cast<const __nv_bfloat16*>(q.data),
+             .selected     = static_cast<const int*>(selected.data),
+             .counts       = static_cast<const int*>(counts.data),
+             .key_window   = windowed ? edges.key_window : nullptr,
+             .value_window = windowed ? edges.value_window : nullptr,
+             .window_pages = sealed_kv_window_pages(tokens),
+             .scale        = scale,
+             .tokens       = tokens,
+             .kv_heads     = heads,
+             .group        = group,
+             .format       = sealed::format_of(cache.storage, sealed::ValueOrder::Runs)},
+            std::span(&own, 1), workspace, static_cast<__nv_bfloat16*>(out.data), gate, stream);
+        return;
+    }
     const PagedKVStorageLayout layout = paged_kv_storage_layout(cache.storage, kHeadDim);
     const std::int32_t page_tokens   = cache.k_pages.ne[1];
     require(page_tokens == kPagedKVPageSize || page_tokens == kKvStreamPageTokens,
@@ -1234,8 +1402,7 @@ void sparse_softmax_attention(const Tensor& q, const Tensor& first_position, con
                       layout.value.scale_leading_extent, page_tokens, heads,
                       "the value scale plane does not match the cache storage");
     }
-    const bool streamed = page_tokens == kKvStreamPageTokens;
-    require(std::isfinite(scale) && scale > 0.0f, "scale must be positive and finite");
+    const bool streamed  = page_tokens == kKvStreamPageTokens;
     const auto* q_p      = static_cast<const __nv_bfloat16*>(q.data);
     const auto* first_p  = static_cast<const int*>(first_position.data);
     const auto* select_p = static_cast<const int*>(selected.data);
@@ -1263,7 +1430,7 @@ void sparse_softmax_attention(const Tensor& q, const Tensor& first_position, con
             workspace.alloc(DType::FP32, {kPartialFloats, q_heads, kSplits, tokens});
         partial_p = static_cast<float*>(partial.data);
     }
-    if (partial_p != nullptr && cache.storage == KvCacheStorage::BFloat16 && !streamed &&
+    if (partial_p != nullptr && cache.storage == KvCacheStorage::BFloat16 &&
         detail::split_attention_supported(group, q_heads)) {
         detail::launch_split_attention({.q           = q_p,
                                         .first       = first_p,
@@ -1278,6 +1445,7 @@ void sparse_softmax_attention(const Tensor& q, const Tensor& first_position, con
                                         .tokens      = tokens,
                                         .kv_heads    = heads,
                                         .group       = group,
+                                        .streamed    = streamed,
                                         .gate        = gate},
                                        stream);
         return;
@@ -1303,6 +1471,9 @@ void sparse_softmax_attention(const Tensor& q, const Tensor& first_position, con
         NINFER_SPARSE_ATTENTION_CASE(Bf16Packed)
 #undef NINFER_SPARSE_ATTENTION_CASE
     case KvCacheStorage::Mxfp8: // Inkling 2's own cache
+    case KvCacheStorage::SealedK4V4:
+    case KvCacheStorage::SealedK4V2:
+    case KvCacheStorage::SealedK2V2:
         break;
     }
     require(false, "unsupported cache storage");

@@ -97,6 +97,8 @@ struct MemorySummary {
     // Main pool's pages (and of the MTP pool's) lie there; zero without a tier.
     std::size_t kv_host_tier_bytes   = 0;
     std::uint32_t kv_host_tier_pages = 0;
+    // --kv-recall: the device memory of the page index, one record a page and attention layer.
+    std::size_t kv_recall_index_bytes = 0;
     std::uint32_t host_state_capacity_slots       = 0;
     std::uint32_t host_state_occupied_slots       = 0;
     std::size_t host_kv_capacity_bytes            = 0;
@@ -174,6 +176,15 @@ struct ExpertResidencyStats {
     std::uint64_t admitted          = 0;
     std::uint64_t transferred_bytes = 0;
     std::uint32_t slots             = 0;
+    // Flash-Next GGUF. Buffered reads in miss service and in the cache/prompt
+    // ring are disjoint. Service time includes those misses' reads.
+    std::uint64_t miss_requests        = 0;
+    std::uint64_t miss_service_ns      = 0;
+    std::uint64_t miss_read_bytes      = 0;
+    std::uint64_t miss_read_ns         = 0;
+    std::uint64_t cache_read_bytes     = 0;
+    std::uint64_t cache_grown_bytes    = 0;
+    std::uint64_t cache_released_bytes = 0;
 };
 
 } // namespace ninfer

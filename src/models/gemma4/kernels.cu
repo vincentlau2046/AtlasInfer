@@ -1,9 +1,12 @@
+#include "ninfer/expert_limits.h"
 #include "models/gemma4/kernels.h"
 
 #include "core/device_launch.h"
 #include "core/pdl_arch.cuh"
 #include "models/gemma4/kv_codec.cuh"
 #include "ops/common/device_tier.h"
+#include "ops/common/gelu.cuh"
+#include "ops/common/rope_angle.cuh"
 #include "ops/common/route_order.cuh"
 #include "ops/linear/gguf/matrix_activation.cuh"
 
@@ -68,11 +71,6 @@ __device__ float2 block_sum2(float a, float b) {
     }
     __syncthreads();
     return total2;
-}
-
-__device__ __forceinline__ float gelu_tanh(float x) {
-    const float inner = 0.7978845608028654f * (x + 0.044715f * x * x * x);
-    return 0.5f * x * (1.0f + tanhf(inner));
 }
 
 // Row kernels hold N float4s of a [hidden] row per thread, quads i, i + blockDim.x, ... of thread i
@@ -194,9 +192,8 @@ __global__ void qkv_post_kernel(QkvArgs a) {
     const int rows   = (a.query_heads + a.kv_heads * (a.has_v ? 2 : 1)) * d;
     const __nv_bfloat16* row = a.qkv + std::int64_t(t) * rows;
     const int position = a.positions[t];
-    const float angle  = float(position) * a.inv_freq[i];
     float c = 1.0f, s = 0.0f;
-    if (a.inv_freq[i] != 0.0f) { sincosf(angle, &s, &c); }
+    if (a.inv_freq[i] != 0.0f) { ninfer::ops::rope_sincos(float(position), a.inv_freq[i], &s, &c); }
     if (head < a.query_heads) {
         const __nv_bfloat16* x = row + head * d;
         const float x0 = __bfloat162float(x[i]), x1 = __bfloat162float(x[i + half]);
@@ -280,9 +277,8 @@ __global__ void rope_table_kernel(const float* __restrict__ freq, int pairs, int
     const std::int64_t j = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (j >= std::int64_t(positions) * pairs) { return; }
     const int p = int(j / pairs), i = int(j % pairs);
-    const float angle = float(p) * freq[i];
     float c = 1.0f, s = 0.0f;
-    if (freq[i] != 0.0f) { sincosf(angle, &s, &c); }
+    if (freq[i] != 0.0f) { ninfer::ops::rope_sincos(float(p), freq[i], &s, &c); }
     rope[j] = make_float2(c, s);
 }
 
@@ -1172,8 +1168,8 @@ __global__ void route_topk_kernel(const float* __restrict__ logits, int experts,
                                   ExpertRouteBias held) {
     ninfer::pdl::arch_enter_glue();
     __shared__ float v[kTopkMaxExperts];
-    __shared__ float chosen[8];
-    __shared__ int chosen_id[8];
+    __shared__ float chosen[kMaxExpertsPerToken];
+    __shared__ int chosen_id[kMaxExpertsPerToken];
     const int t = blockIdx.x, e = threadIdx.x;
     const float logit = e < experts ? ops::route_order(logits[std::int64_t(t) * experts + e]) : 0.0f;
     if (e < experts) { v[e] = logit; }
@@ -1237,8 +1233,8 @@ __global__ void route_select_kernel(const float* __restrict__ logits, int tokens
     ninfer::pdl::arch_enter_glue();
     for (int i = threadIdx.x; i < clear_count; i += blockDim.x) { clear[i] = 0; }
     __shared__ __align__(16) float v[kRouteTokens][kTopkMaxExperts];
-    __shared__ float chosen[kRouteTokens * 8];
-    __shared__ int chosen_id[kRouteTokens * 8];
+    __shared__ float chosen[kRouteTokens * kMaxExpertsPerToken];
+    __shared__ int chosen_id[kRouteTokens * kMaxExpertsPerToken];
     __shared__ int cursor[kTopkMaxExperts];
     __shared__ int warp_total[kTopkMaxExperts / 32][2];
     const int e = threadIdx.x, lane = e & 31, warp = e >> 5;
@@ -1315,7 +1311,7 @@ __global__ void geglu_rows_kernel(const float* __restrict__ x, int pairs, int wi
     if (i >= std::int64_t(pairs) * width) { return; }
     const std::int64_t p = i / width, r = i % width;
     const float* row     = x + p * 2 * width;
-    out[i]               = __float2bfloat16(gelu_tanh(row[r]) * row[width + r]);
+    out[i]               = __float2bfloat16(ops::device_gelu_tanh(row[r]) * row[width + r]);
 }
 
 // geglu_rows_kernel's middles of pair p, values i0 .. i0 + 3, for quantize_moe_glu_activation.
@@ -1328,7 +1324,7 @@ struct GegluMiddle {
         const float4 g   = *reinterpret_cast<const float4*>(row + i0);
         const float4 u   = *reinterpret_cast<const float4*>(row + width + i0);
         const auto one   = [](float a, float b) {
-            return __bfloat162float(__float2bfloat16(gelu_tanh(a) * b));
+            return __bfloat162float(__float2bfloat16(ops::device_gelu_tanh(a) * b));
         };
         return make_float4(one(g.x, u.x), one(g.y, u.y), one(g.z, u.z), one(g.w, u.w));
     }
@@ -1696,8 +1692,8 @@ void route_logits(const float* x, int hidden, int tokens, const float* router, i
 void route(const float* x, int hidden, int tokens, const float* router, const float* expert_scale,
            int experts, int top_k, float* logits, std::int32_t* ids, float* weights,
            cudaStream_t stream, const ExpertRouteBias& held, bool decode) {
-    if (top_k > 8 || top_k > experts || experts > kTopkMaxExperts || hidden % 4 != 0) {
-        throw std::invalid_argument("gemma4 route: at most 8 of 256 experts over whole float4s");
+    if (top_k > kMaxExpertsPerToken || top_k > experts || experts > kTopkMaxExperts || hidden % 4 != 0) {
+        throw std::invalid_argument("gemma4 route: at most 16 of 256 experts over whole float4s");
     }
     if (tokens <= kRouteTokens || (decode && tokens <= kRouteDecodeTokens)) {
         const dim3 grid(unsigned(experts), unsigned(blocks_for(tokens, kRouteTokens)), 1);
@@ -1719,9 +1715,9 @@ void route_select(const float* x, int hidden, int tokens, const float* router,
                   std::int32_t* ids, float* weights, std::int32_t* bounds, std::int32_t* sorted,
                   std::int32_t* active, std::int32_t* active_count, cudaStream_t stream,
                   const ExpertRouteBias& held, unsigned long long* clear) {
-    if (tokens > kRouteTokens || top_k > 8 || top_k > experts || experts > kTopkMaxExperts ||
+    if (tokens > kRouteTokens || top_k > kMaxExpertsPerToken || top_k > experts || experts > kTopkMaxExperts ||
         hidden % 4 != 0) {
-        throw std::invalid_argument("gemma4 route_select: at most 8 tokens, 8 of 256 experts");
+        throw std::invalid_argument("gemma4 route_select: at most 8 tokens, 16 of 256 experts");
     }
     ninfer::pdl::launch_arch(experts, kRouteSmallThreads, 0, stream, small_route_kernel(tokens), x,
                              hidden, tokens, router, experts, logits);

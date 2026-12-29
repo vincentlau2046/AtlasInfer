@@ -9,11 +9,13 @@
 #include "models/qwen3_5/frontend/resources.h"
 #include "models/qwen3_5/weights.h"
 #include "ninfer/ops/weight_input.h"
+#include "ninfer/types_fwd.h"
 
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace ninfer::models::qwen3_5 {
 
@@ -24,6 +26,10 @@ struct InstanceInfo {
     std::string metadata_json;
     std::string provenance_json;
     artifact::ArtifactId artifact_id{};
+    // The artifact's own identity, whatever overlays are attached (artifact::Reader): the one a
+    // routing profile names, since an overlay leaves the text layers' routed experts as they are.
+    artifact::ArtifactId base_artifact_id{};
+    std::vector<std::vector<std::uint64_t>> expert_counts;
 };
 
 class LoadPlan;
@@ -53,6 +59,15 @@ public:
     [[nodiscard]] ops::WeightInput input(WeightId id) const;
     [[nodiscard]] ops::WeightInput rotated_input(WeightUseId id) const;
     [[nodiscard]] ops::WeightInput rotated_input(WeightId id) const;
+
+    // The input basis of an STQ matrix's Use in the memory of device `rank`; empty without one.
+    [[nodiscard]] RpbhInput rpbh_input(const WeightUse& use, std::size_t rank) const;
+
+    // The token table, with the basis of its rows where they are STQ.
+    [[nodiscard]] Weight token_table() const {
+        return qwen3_5::token_table(bound_, replicas_, weights_.text.token_embedding,
+                                    weights_.text.token_basis);
+    }
 
     [[nodiscard]] std::span<const BoundWeight> weight_data() const noexcept { return bound_; }
 
@@ -131,6 +146,7 @@ public:
 private:
     friend std::unique_ptr<Model> materialize_model(LoadPlan&&, DeviceContext&,
                                                     const StartupObserver*,
+                                                    const DiagnosticObserver*,
                                                     const artifact::MaterializeOptions&);
     Model(Config config, LoadOptions options, ModelWeights weights, std::vector<BoundWeight> bound,
           AuxiliaryReplicas replicas, FrontendResources resources, InstanceInfo info,

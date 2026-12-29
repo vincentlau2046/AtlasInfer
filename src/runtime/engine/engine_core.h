@@ -2,6 +2,7 @@
 
 // Small fixed-capacity request execution for every backend.
 
+#include "ops/common/device_route_scope.h"
 #include "core/device.h"
 #include "core/device_snapshot.h"
 #include "core/device_wait.h"
@@ -21,6 +22,7 @@
 #include "runtime/engine/scheduler.h"
 #include "runtime/engine/generation_budget.h"
 #include "runtime/engine/effective_thinking_budget.h"
+#include "runtime/engine/numerical_failure.h"
 #include "runtime/engine/worker_fault.h"
 #include "runtime/engine/worker_recovery.h"
 #include "text/structured_output.h"
@@ -119,6 +121,8 @@ public:
           prefill_chunk_(std::max<std::uint32_t>(instance.program->prefill_chunk(), 1)),
           pacing_(options.prefill_stall_budget_ms, options.prefill_stall_round_budget.value_or(false),
                   context_cost),
+          step_pacing_(instance.program->prefill_batch_capacity(), prefill_chunk_,
+                       instance.program->prefill_short_tail()),
           resources_(make_resource_manager(options, std::move(context_cost))),
           suspend_options_(options.suspend) {
         if (max_concurrency_ == 0 || max_concurrency_ > kMaximumConcurrency ||
@@ -183,7 +187,9 @@ public:
         }
         std::promise<void> startup;
         std::future<void> started = startup.get_future();
-        worker_                   = std::thread([this, startup = std::move(startup)]() mutable {
+        worker_ = std::thread([this, startup = std::move(startup),
+                               profiles = ops::DeviceRouteScope::capture()]() mutable {
+            ops::DeviceRouteScope routes(std::move(profiles));
             std::optional<DeviceWaitWatch> watched;
             try {
                 watched.emplace(device_, "Engine worker");
@@ -324,6 +330,10 @@ public:
                 throw std::invalid_argument(
                     "bad_words require an Engine started with structured_output");
             }
+            if (!member.options.execution.banned_scripts.empty() && !structured_output_) {
+                throw std::invalid_argument(
+                    "banned_scripts require an Engine started with structured_output");
+            }
             if (member.pending_deadline == Clock::time_point{}) {
                 member.pending_deadline = submitted + pending_timeout_;
             }
@@ -384,7 +394,8 @@ public:
                     instance_.frontend.thinking_control_token_count());
                 auto output = instance_.frontend.make_output_session(
                     member.prompt, options.stop, options.output, options.execution.thinking,
-                    options.execution.structured_output, options.execution.bad_words);
+                    options.execution.structured_output, options.execution.bad_words,
+                    options.execution.banned_scripts);
                 // Strict tool arguments bring a grammar without a structured final format.
                 if (output.grammar_state() && !structured_output_) {
                     throw std::invalid_argument(
@@ -608,7 +619,7 @@ public:
             (void)instance_.program->release_continuation(std::move(evicted));
         }
         clear_slot_session(slot);
-        auto restored = instance_.program->restore_continuation(snapshot, model_binding);
+        auto restored              = restore_continuation_with_room(snapshot, model_binding);
         const std::uint32_t tokens = instance_.program->continuation_depth(restored);
         std::string digest         = instance_.program->continuation_digest(restored);
         try {
@@ -647,6 +658,44 @@ public:
         (void)instance_.program->release_continuation(std::move(evicted));
         publish_runtime_stats();
         return tokens;
+    }
+
+    // Forgets every earlier prompt: retained sessions, checkpoints, shared prefixes and cached
+    // blocks on the devices, in host memory and in the disk tier. The startup's grafts come back as
+    // startup installed them, and a file that a session was bound to stays as it is (`claim`, as in
+    // erase_slot). Refuses (Overloaded) while a request runs; one that waits starts afterwards.
+    void clear_context_cache(const std::function<void(const std::string&)>& claim) {
+        std::scoped_lock lock(execution_mutex_);
+        const DeviceWaitWatch watched(device_, "Engine caller");
+        device_.bind_to_current_thread();
+        ensure_resident_locked();
+        bool busy = materializing_.has_value() || instance_.program->has_context_transaction();
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            busy = busy || slots_[lane] != nullptr;
+        }
+        if (busy) {
+            throw RequestError(RequestErrorKind::Overloaded,
+                               "the context cache is in use by a running request");
+        }
+        for (std::string& path : slot_session_paths_) {
+            if (!path.empty()) { claim(path); }
+            path.clear();
+        }
+        cleanup_program_locked();
+        try {
+            instance_.program->clear_disk_tier();
+            if constexpr (kLegacyContextCache) {
+                instance_.inject_pinned_grafts();
+                device_.synchronize();
+                catalog_pinned_grafts();
+            }
+        } catch (...) {
+            // An Engine without its grafts does not serve what it was configured with.
+            fail_all_locked(std::current_exception());
+            throw;
+        }
+        request_admission_check();
+        publish_runtime_stats();
     }
 
     // Served from the snapshot the worker publishes at unit boundaries: the execution mutex is
@@ -1026,6 +1075,33 @@ private:
         // cell, still bound. The release observer clears it when the entry really goes.
     }
 
+    // Restores a saved session, idle retained sessions and prefixes giving up their room, least
+    // recently used first, until it fits: an admission would take it from them too.
+    [[nodiscard]] typename ModelContract::ContinuationHandle
+    restore_continuation_with_room(std::span<const std::uint8_t> snapshot,
+                                   std::string_view model_binding) {
+        std::uint32_t released = 0;
+        for (;;) {
+            try {
+                auto restored = instance_.program->restore_continuation(snapshot, model_binding);
+                if (released != 0) {
+                    publish_diagnostic(diagnostics_, DiagnosticLevel::Info,
+                                       "session restore: released %u retained cache owner(s)",
+                                       released);
+                }
+                return restored;
+            } catch (const SessionCapacityShortfall& shortfall) {
+                const std::uint32_t freed =
+                    shortfall.main_pages != 0 || shortfall.backend_pages != 0
+                        ? resources_.reclaim_device_kv_for_lease(
+                              *instance_.program, shortfall.main_pages, shortfall.backend_pages)
+                        : resources_.reclaim_oldest_owner(*instance_.program);
+                if (freed == 0) { throw; }
+                released += freed;
+            }
+        }
+    }
+
     void clear_slot_session(std::uint32_t slot) noexcept {
         if (slot < slot_session_paths_.size()) { slot_session_paths_[slot].clear(); }
     }
@@ -1309,7 +1385,9 @@ private:
         request.tool_penalty_exempt = exempt;
     }
 
-    void publish_prompt_progress(const std::shared_ptr<Request>& request) {
+    // `running` counts the tokens finished in a step that still runs.
+    void publish_prompt_progress(const std::shared_ptr<Request>& request,
+                                 std::uint32_t running = 0) {
         // A request queued again after a banned-word rewind has reported its prompt already.
         if (!request->observation.prompt_progress ||
             (request->requeue && request->requeue->requeues != 0)) {
@@ -1318,15 +1396,16 @@ private:
         if (!request->admitted_begin || !request->admitted_at) {
             throw std::logic_error("prompt progress has no admitted request boundary");
         }
-        const BeginSummary& begin = *request->admitted_begin;
+        const BeginSummary& begin    = *request->admitted_begin;
+        const std::uint32_t computed = request->computed_prompt_tokens + running;
         if (begin.reused_prompt_tokens > begin.prompt_tokens ||
-            request->computed_prompt_tokens > begin.prompt_tokens - begin.reused_prompt_tokens) {
+            computed > begin.prompt_tokens - begin.reused_prompt_tokens) {
             throw std::logic_error("prompt progress exceeds the admitted prompt frontier");
         }
         const PromptProgress progress{
             .total_prompt_tokens     = begin.prompt_tokens,
             .reused_prompt_tokens    = begin.reused_prompt_tokens,
-            .processed_prompt_tokens = begin.reused_prompt_tokens + request->computed_prompt_tokens,
+            .processed_prompt_tokens = begin.reused_prompt_tokens + computed,
             .elapsed_ns              = elapsed_ns(*request->admitted_at, Clock::now()),
         };
         {
@@ -1498,6 +1577,7 @@ private:
         result.prompt                  = request->prompt_summary;
         result.generated_token_ids     = std::move(request->generated);
         result.content_logprobs        = std::move(request->content_logprobs);
+        result.prompt_logprobs         = std::move(request->prompt_logprobs);
         result.branches                = std::move(request->branch_results);
         result.content                 = std::move(request->content);
         result.reasoning               = std::move(request->reasoning);
@@ -2016,12 +2096,17 @@ private:
                         throw runtime::NumericalFault(
                             "the model produced non-finite logits during a context transaction");
                     }
+                    const auto& begin = request->admitted_begin;
+                    const auto context = begin ? numerical_prompt_context(
+                                                     begin->prompt_tokens, begin->reused_prompt_tokens,
+                                                     begin->prefix_reuse_path)
+                                               : std::string("prompt metrics unavailable");
                     publish_diagnostic(diagnostics_, DiagnosticLevel::Error,
                                        "lane %u request %llu: non-finite logits or a token outside "
-                                       "the vocabulary after %zu generated tokens - ending the "
+                                       "the vocabulary after %zu generated tokens, %s - ending the "
                                        "request",
                                        lane, static_cast<unsigned long long>(request->id),
-                                       request->generated.size());
+                                       request->generated.size(), context.c_str());
                     row_errors[row] = std::make_exception_ptr(RequestError(
                         RequestErrorKind::NumericalFailure,
                         "the model produced non-finite logits while generating"));
@@ -2033,6 +2118,20 @@ private:
                         .cancelled       = true,
                     };
                     finish_reasons[row] = FinishReason::Cancelled;
+                    continue;
+                }
+                if (!decode_round && request->options.execution.prompt_logprobs &&
+                    request->options.execution.requested_output_tokens == 0) {
+                    // A scored prompt without output: its records are the answer, and the token
+                    // its Begin round sampled is not part of it.
+                    (void)request->output.preview_terminal(FinishReason::OutputLimit);
+                    cancelled[row] = true;
+                    decisions[row] = CommitDecision{
+                        .accepted_tokens = 0,
+                        .terminal        = true,
+                        .cancelled       = true,
+                    };
+                    finish_reasons[row] = FinishReason::OutputLimit;
                     continue;
                 }
                 // A round carries records for every row once one of its requests asks; only a
@@ -2180,6 +2279,7 @@ private:
             auto committed = instance_.program->commit(
                 std::move(pending), std::span<const CommitDecision>(decisions.data(), row_count),
                 CommitObservation::ReleasedRowsOnly, &program_call.failed_timing());
+            NINFER_CUDA_STAGE("commit");
             program_call.finish(committed.timing);
             // The commit samples and settles the unit's output, so its time belongs to the unit:
             // a decode round, or the prefill unit that emitted the first token.
@@ -2381,8 +2481,8 @@ private:
         (void)progress_context_transaction(false);
     }
 
-    // `paced` marks a step cut under the stall budget, which charges its request's projection by
-    // whole chunks (prefill_step_quanta).
+    // `paced` marks a step cut under the stall budget or to its pieces' time, which charges its
+    // request's projection by whole chunks (prefill_step_quanta).
     void resolve_prefill_progress(
         const std::shared_ptr<Request>& request, typename ModelContract::PrefillProgress&& progress,
         const std::array<bool, kMaximumConcurrency>& cancelled_at_unit_start, bool paced = false) {
@@ -2391,8 +2491,12 @@ private:
         ++request->host_timing.prefill_units;
         cumulative_stats_.computed_prefill_tokens += progress.processed_prompt_tokens;
         if (const std::uint64_t quanta =
-                prefill_step_quanta(paced, progress.processed_prompt_tokens, prefill_chunk_,
-                                    request->paced_prefill_tokens)) {
+                progress.chunks > 1
+                    ? prefill_run_quanta(progress.complete || progress.capture.has_value(),
+                                         progress.processed_prompt_tokens, prefill_chunk_,
+                                         request->paced_prefill_tokens)
+                    : prefill_step_quanta(paced, progress.processed_prompt_tokens, prefill_chunk_,
+                                          request->paced_prefill_tokens)) {
             Scheduling::consume_service_work(*request, quanta);
         }
         if (!request->admitted_begin) {
@@ -2408,6 +2512,13 @@ private:
             throw std::logic_error("prefill unit exceeded the admitted prompt suffix");
         }
         request->computed_prompt_tokens += progress.processed_prompt_tokens;
+        for (const auto& record : progress.prompt_logprobs) {
+            request->prompt_logprobs.push_back(instance_.frontend.token_logprob(record));
+        }
+        if (progress.complete && request->options.execution.prompt_logprobs &&
+            request->prompt_logprobs.size() != begin.prompt_tokens) {
+            throw std::logic_error("a scored prompt completed without one record per token");
+        }
         if (progress.complete && request->computed_prompt_tokens != suffix_tokens) {
             throw std::logic_error("completed prefill did not reach the admitted prompt frontier");
         }
@@ -2536,6 +2647,35 @@ private:
             });
     }
 
+    // A prompt step across pipeline stages overlaps them by running chunk after chunk: K chunks
+    // over S stages take the time of K + S - 1 instead of K * S. The step goes on while its request
+    // is the only work. A request a free lane could take, or a cancellation, ends it at the next
+    // chunk; other prompts and a waiting queue let it run kOverlappedChunksPerStage chunks a stage,
+    // which keeps four fifths of the gain; and alone it returns to the boundary after
+    // kOverlappedStepTime.
+    static constexpr std::uint32_t kOverlappedChunksPerStage = 4;
+    static constexpr auto kOverlappedStepTime                = std::chrono::seconds(4);
+
+    [[nodiscard]] bool overlapped_prefill_goes_on(const Request& request, std::uint32_t lane,
+                                                  std::uint32_t chunks, std::uint32_t overlap,
+                                                  Clock::time_point started) {
+        if (request.cancelled.load(std::memory_order_acquire)) { return false; }
+        bool queued;
+        {
+            std::lock_guard lock(queue_mutex_);
+            if (stopping_) { return false; }
+            queued = !pending_.empty();
+        }
+        if (scheduler_.yield_prefill_for_admission(
+                queued, admission_check_pending_.load(std::memory_order_acquire),
+                materializing_.has_value(), std::span(slots_).first(max_concurrency_))) {
+            return false;
+        }
+        const bool waiting = queued || (scheduler_.prefill_lane_mask() & ~(1ULL << lane)) != 0;
+        return chunks < kOverlappedChunksPerStage * overlap ||
+               (!waiting && Clock::now() - started < kOverlappedStepTime);
+    }
+
     void run_prefill_step(const std::array<bool, kMaximumConcurrency>& cancelled_at_unit_start) {
         nvtx::ScopedRange prefill_range(nvtx::Name::Prefill, nvtx::Category::Prefill);
         EnginePhaseScope setup(*this, EngineHostPhase::CommitOutput);
@@ -2590,25 +2730,43 @@ private:
                               cancelled_at_unit_start, setup);
             return;
         }
-        scheduler_.record_prefill_unit(lane);
         // While another lane generates, a step the cost model predicts to outlast the stall budget
         // is cut to one that fits it (EngineOptions::prefill_stall_budget_ms).
         const std::uint64_t step_prefix = prompt_position(lane);
         const std::uint32_t planned     = std::min(prefill_chunk_, remaining_prompt(lane));
-        const std::uint32_t step_cap    = paced_prefill_cap(lane);
+        const std::uint32_t overlap     = instance_.program->prefill_overlap();
+        const std::uint32_t stall_cap   = step_pacing_.whole_pieces(paced_prefill_cap(lane));
+        const std::uint32_t step_cap =
+            stall_cap == 0 && overlap <= 1 ? step_pacing_.step_cap(planned) : stall_cap;
+        PrefillProceed proceed;
+        // A step that overlaps the stages stays one chunk while another lane generates.
+        if (overlap > 1 && step_cap == 0 && !other_lane_streaming(lane)) {
+            proceed = [this, request, lane, overlap, started = Clock::now(),
+                       chunks = std::uint32_t{1}](std::uint32_t completed) mutable {
+                if (completed != 0) { publish_prompt_progress(request, completed); }
+                return overlapped_prefill_goes_on(*request, lane, chunks++, overlap, started);
+            };
+        }
         setup.finish();
         ProgramCallScope program_call(*this);
         auto progress = instance_.program->advance_prefill(
-            *request->sequence, &program_call.failed_timing(), step_cap);
+            *request->sequence, &program_call.failed_timing(), step_cap, proceed);
+        NINFER_CUDA_STAGE("prefill");
         program_call.finish(progress.timing);
+        // Each chunk counts as a unit that ran ahead of the other lanes' prompts.
+        for (std::uint32_t chunk = 0; chunk < std::max(progress.chunks, 1U); ++chunk) {
+            scheduler_.record_prefill_unit(lane);
+        }
         cumulative_stats_.prefill_seconds_total +=
             static_cast<double>(progress.timing.elapsed_ns()) * 1e-9;
-        if (progress.processed_prompt_tokens != 0) {
+        // The model predicts one chunk alone, which overlapped chunks do not time.
+        if (progress.processed_prompt_tokens != 0 && progress.chunks <= 1) {
             pacing_.step_done(step_prefix, progress.processed_prompt_tokens,
                               progress.timing.elapsed_ns());
+            step_pacing_.step_done(progress.processed_prompt_tokens, progress.timing.elapsed_ns());
         }
         const bool paced = step_cap != 0 && progress.processed_prompt_tokens < planned;
-        if (paced) {
+        if (paced && stall_cap != 0) {
             ++cumulative_stats_.paced_prefill_steps;
             cumulative_stats_.paced_prefill_deferred_tokens +=
                 planned - progress.processed_prompt_tokens;
@@ -2643,6 +2801,7 @@ private:
             const runtime::ExecutionTiming timing = instance_.program->prefill_batch(
                 std::span<const SequenceHandle>(sequences.data(), lanes.size()),
                 &program_call.failed_timing());
+            NINFER_CUDA_STAGE("prefill.batch");
             program_call.finish(timing);
             cumulative_stats_.prefill_seconds_total +=
                 static_cast<double>(timing.elapsed_ns()) * 1e-9;
@@ -2658,6 +2817,7 @@ private:
             ProgramCallScope program_call(*this);
             auto progress =
                 instance_.program->advance_prefill(*request->sequence, &program_call.failed_timing());
+            NINFER_CUDA_STAGE("prefill");
             program_call.finish(progress.timing);
             resolve_prefill_progress(request, std::move(progress), cancelled_at_unit_start);
         }
@@ -3138,6 +3298,8 @@ private:
                 persistent_borrowers[persistent_borrower_count++] = *active_request->sequence;
             }
 
+            PlanningAllowance behind_head = allowance;
+            behind_head.behind_head       = true;
             for (const std::shared_ptr<Request>& candidate : queued.backfill_candidates()) {
                 if (candidate->cancelled.load(std::memory_order_acquire)) {
                     if (erase_pending(candidate)) {
@@ -3168,7 +3330,7 @@ private:
                 // Move-only inspection result, so emplaced in place.
                 std::optional<ResourceInspection> candidate_inspection;
                 try {
-                    candidate_inspection.emplace(inspect_admission(candidate, allowance));
+                    candidate_inspection.emplace(inspect_admission(candidate, behind_head));
                 } catch (...) {
                     (void)remove_pending_error(candidate, std::current_exception());
                     control_progress = true;
@@ -3214,6 +3376,7 @@ private:
         ProgramCallScope program_call(*this);
         auto pending = instance_.program->decode(
             membership.sequence_span(), membership.budget_span(), &program_call.failed_timing());
+        NINFER_CUDA_STAGE("decode");
         program_call.finish(pending.execution_timing());
         cumulative_stats_.decode_seconds_total +=
             static_cast<double>(pending.execution_timing().elapsed_ns()) * 1e-9;
@@ -3693,15 +3856,15 @@ private:
                     const auto error = std::make_exception_ptr(RequestError(
                         RequestErrorKind::Unavailable, "inference engine is shutting down"));
                     std::scoped_lock execution_lock(execution_mutex_);
-                    // The orderly cleanup reads device state to persist the caches. A model that
-                    // resumes on demand comes back for it when there is something to persist; one
-                    // held suspended -- or one whose resume fails -- is cleaned up without touching
-                    // the device, losing only what the device alone held.
+                    // The orderly cleanup persists the caches. Where that reads device state, a
+                    // suspended model that resumes on demand comes back for it; one held suspended
+                    // -- or one whose resume fails -- is cleaned up without touching the device,
+                    // losing only what the device alone held.
                     ProgramCleanup cleanup = ProgramCleanup::Shutdown;
-                    if (suspended_.load(std::memory_order_acquire)) {
+                    if (suspended_.load(std::memory_order_acquire) &&
+                        instance_.program->shutdown_reads_device()) {
                         cleanup = ProgramCleanup::Failure;
-                        if (auto_resume_.load(std::memory_order_acquire) &&
-                            instance_.program->shutdown_persists()) {
+                        if (auto_resume_.load(std::memory_order_acquire)) {
                             try {
                                 resume_locked();
                                 cleanup = ProgramCleanup::Shutdown;
@@ -3951,6 +4114,7 @@ private:
     const std::uint32_t prefill_chunk_;
     // Declared before resources_, which takes the cost model this copies.
     PrefillPacing pacing_;
+    PromptStepPacing step_pacing_;
     ResourceManagement resources_;
     std::unique_ptr<NgramArchive> ngram_archive_;
 

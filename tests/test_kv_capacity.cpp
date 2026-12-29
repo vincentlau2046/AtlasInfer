@@ -2,6 +2,8 @@
 #include "core/paged_kv_storage.h"
 #include "runtime/engine/kv_capacity.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -79,7 +81,7 @@ int main() {
     try {
         (void)ninfer::runtime::resolve_kv_capacity(ninfer::KvCapacityPolicy::automatic(50), curve,
                                                    1049);
-    } catch (const std::invalid_argument&) { insufficient_rejected = true; }
+    } catch (const ninfer::DeviceMemoryExhausted&) { insufficient_rejected = true; }
     failures += check(insufficient_rejected,
                       "automatic KV capacity accepted less than the minimum reservation");
 
@@ -117,7 +119,7 @@ int main() {
     const auto names_device = [&](auto&& call, const char* device) {
         try {
             call();
-        } catch (const std::invalid_argument& error) {
+        } catch (const std::exception& error) {
             return std::string(error.what()).find(device) != std::string::npos;
         }
         return false;
@@ -145,6 +147,28 @@ int main() {
                           },
                           "every device"),
                       "missing free memory for a device was accepted");
+    // A reservation the device's memory does not hold is a DeviceMemoryExhausted, which an Engine
+    // that chose drafts without --spec answers by loading again without them; a malformed plan is
+    // not.
+    const auto short_of_memory = [](auto&& call) {
+        try {
+            call();
+        } catch (const ninfer::DeviceMemoryExhausted&) {
+            return true;
+        } catch (const std::invalid_argument&) {}
+        return false;
+    };
+    failures += check(short_of_memory([&] {
+                          (void)ninfer::runtime::resolve_kv_capacity(
+                              ninfer::KvCapacityPolicy::explicit_capacity(64 * 19), split, 100000,
+                              split_available);
+                      }),
+                      "an explicit capacity too large for a device was not short of memory");
+    failures += check(!short_of_memory([&] {
+                          (void)ninfer::runtime::resolve_kv_capacity(
+                              ninfer::KvCapacityPolicy::automatic(50), split, 2000);
+                      }),
+                      "free memory missing for a device was taken for a shortage of memory");
 
     // What each device keeps beyond the reservation for the KV asked for. Automatic capacity at 4
     // pages: device 0 needs 1000 + 2 * 100 + 50 of 2000, device 1 needs 500 + 2 * 300 + 50 of 1000.
@@ -207,7 +231,7 @@ int main() {
     const auto failure_text = [](auto&& call) {
         try {
             call();
-        } catch (const std::invalid_argument& error) { return std::string(error.what()); }
+        } catch (const std::exception& error) { return std::string(error.what()); }
         return std::string();
     };
     const auto contains = [](const std::string& text, const char* part) {
@@ -288,6 +312,55 @@ int main() {
                                                                      100000 * M);
                       }).empty(),
                       "a curve whose state slots exceed its reservation was accepted");
+
+    // Drafts chosen without --spec for eight requests of 8,192 tokens stay where every request keeps
+    // its whole context, or where the pool keeps half of its tokens.
+    constexpr std::uint64_t contexts = 8 * 8192;
+    failures += check(ninfer::runtime::drafts_leave_kv(contexts, 1'000'000, contexts),
+                      "drafts gave way to a pool that no request can use");
+    failures += check(ninfer::runtime::drafts_leave_kv(30'000, 60'000, contexts),
+                      "drafts that leave half of the pool gave way");
+    failures += check(!ninfer::runtime::drafts_leave_kv(10'048, 100'352, contexts),
+                      "drafts stayed that leave the requests a tenth of the pool");
+
+    // A pool with a host tier. Without device bytes a page, the device holds floor(room / page).
+    const auto tiers = [](std::uint64_t device, std::uint64_t kept, std::uint64_t budget,
+                          std::uint64_t target) {
+        return ninfer::runtime::split_kv_pool({.device_bytes      = device,
+                                               .page_bytes        = 100,
+                                               .device_page_bytes = kept,
+                                               .budget_pages      = budget},
+                                              target);
+    };
+    const auto is = [](const ninfer::runtime::KvHostSplit& got, std::uint64_t device,
+                       std::uint64_t host) {
+        return got.device_pages == device && got.host_pages == host;
+    };
+    failures += check(is(tiers(1050, 0, 7, 9), 9, 0), "a pool the device holds took the host tier");
+    failures += check(is(tiers(1050, 0, 7, 40), 10, 7), "the tier's budget did not bound the pool");
+    failures += check(is(tiers(1050, 0, 70, 40), 10, 30), "the pool missed the pages asked for");
+    failures += check(is(tiers(1050, 0, 0, 40), 10, 0), "an empty tier took pages");
+    failures += check(is(tiers(99, 0, 70, 40), 0, 0), "a device without room for a page got one");
+    // Every page keeps some bytes on the device, wherever it lies.
+    for (const std::uint64_t device : {110U, 250U, 1050U, 99'999U}) {
+        for (const std::uint64_t budget : {0U, 1U, 30U, 1'000'000U}) {
+            for (const std::uint64_t target : {1U, 9U, 500U, 10'000'000U}) {
+                const auto got            = tiers(device, 10, budget, target);
+                const std::uint64_t pages = got.device_pages + got.host_pages;
+                const auto fits           = [&](std::uint64_t at_device, std::uint64_t at_host) {
+                    return at_device != 0 && at_host <= budget &&
+                           at_device * 100 + (at_device + at_host) * 10 <= device;
+                };
+                // One page more has its best chance with as many pages in the tier as may lie
+                // there.
+                const std::uint64_t in_tier = std::min(budget, pages);
+                const bool larger           = pages < target && fits(pages + 1 - in_tier, in_tier);
+                failures +=
+                    check(fits(got.device_pages, got.host_pages) && pages <= target && !larger,
+                          "a split does not fit, or is not the largest");
+            }
+        }
+    }
 
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;

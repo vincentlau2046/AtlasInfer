@@ -9,6 +9,8 @@
 
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/mmq.cuh"
+#include "ggml-cuda/ternary.cuh"
+#include "ggml-cuda/tq.cuh"
 #include "ggml-cuda/vecdotq.cuh"
 
 #include <cstddef>
@@ -18,7 +20,10 @@
 
 namespace ninfer::ops::gguf::detail {
 
+inline constexpr int kMaxBridgeDevices = 16;
+
 struct DeviceFacts {
+    int ordinal    = 0;
     int cc         = 0; // ggml's compute capability: 100 * major + 10 * minor
     int sm_count   = 0;
     std::size_t shared_per_block_optin = 0;
@@ -32,8 +37,8 @@ inline void check(cudaError_t status, const char* what) {
     }
 }
 
-// Column tiles instantiated for the matrix kernel. A product is launched with the smallest number
-// of column tiles these allow, which is where ggml's own selection lands for them as well.
+// Column tiles instantiated for the matrix kernel (select_matrix_launch and select_moe_launch
+// choose among them).
 inline constexpr int kMatrixColumnTiles[] = {16, 32, 64, 128};
 
 } // namespace ninfer::ops::gguf::detail

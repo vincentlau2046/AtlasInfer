@@ -1,13 +1,18 @@
+#include "ninfer/expert_limits.h"
 #include "models/deepseek_v41/kernels.h"
 
 #include "core/device_launch.h"
+#include "ops/common/cublas_call.h"
 #include "ops/common/radix_select.cuh"
+#include "ops/common/rope_angle.cuh"
 #include "ops/common/route_order.cuh"
 #include "ops/common/route_rank.cuh"
+#include "ops/common/row_gemv.h"
 #include "ops/common/silu.h"
 #include "ops/linear/gguf/matrix_activation.cuh"
+#include "ops/linear/gguf/q8_1_value.cuh"
 
-#include <cublas_v2.h>
+#include <cuda/atomic>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
@@ -253,8 +258,8 @@ __device__ __forceinline__ float4 rope4(float4 v, int at, int dim, float positio
     const int tail = at - (dim - kRope);
     if (tail < 0) { return v; }
     float s0, c0, s1, c1;
-    sincosf(position * freq[tail / 2], &s0, &c0);
-    sincosf(position * freq[tail / 2 + 1], &s1, &c1);
+    ninfer::ops::rope_sincos(position, freq[tail / 2], &s0, &c0);
+    ninfer::ops::rope_sincos(position, freq[tail / 2 + 1], &s1, &c1);
     if (inverse) {
         s0 = -s0;
         s1 = -s1;
@@ -267,13 +272,13 @@ __device__ __forceinline__ float4 rope4(float4 v, int at, int dim, float positio
 
 constexpr int kGemvThreads = 256;
 constexpr int kGemvRows    = 8;
-constexpr int kGemvAhead   = 4; // float4 steps whose loads a thread issues before their products
+constexpr int kGemvAhead   = 4; // the steps ahead of the hyper-connection kernels
 
 // Block m: output row m of N tokens (at most kGemvRows), its k values split over the block. A
-// thread loads kGemvAhead steps of the row and the tokens before it multiplies them, in its own
-// order: with one step in flight a block read a hyper-connection row of 20,480 values at about
-// 8 GB/s, so the 24 rows of a mix took 10.4 us on an RTX 4090.
-template <int N>
+// thread loads Ahead steps of the row and the tokens before it multiplies them, in its own order
+// (ops/common/row_gemv.h). With one step in flight a block read a hyper-connection row of 20,480
+// values at about 8 GB/s, so the 24 rows of a mix took 10.4 us on an RTX 4090.
+template <int N, int Ahead>
 __global__ void gemv_kernel(const float* __restrict__ w, const float* __restrict__ x, int m, int k,
                             float* __restrict__ out) {
     __shared__ float part[kGemvThreads / 32][N];
@@ -284,10 +289,10 @@ __global__ void gemv_kernel(const float* __restrict__ w, const float* __restrict
         const int quads = k / 4;
         const auto* w4  = reinterpret_cast<const float4*>(wr);
         int i           = threadIdx.x;
-        for (; i + (kGemvAhead - 1) * kGemvThreads < quads; i += kGemvAhead * kGemvThreads) {
-            float4 wv[kGemvAhead], xv[kGemvAhead][N];
+        for (; i + (Ahead - 1) * kGemvThreads < quads; i += Ahead * kGemvThreads) {
+            float4 wv[Ahead], xv[Ahead][N];
 #pragma unroll
-            for (int a = 0; a < kGemvAhead; ++a) {
+            for (int a = 0; a < Ahead; ++a) {
                 wv[a] = w4[i + a * kGemvThreads];
 #pragma unroll
                 for (int t = 0; t < N; ++t) {
@@ -296,7 +301,7 @@ __global__ void gemv_kernel(const float* __restrict__ w, const float* __restrict
                 }
             }
 #pragma unroll
-            for (int a = 0; a < kGemvAhead; ++a) {
+            for (int a = 0; a < Ahead; ++a) {
 #pragma unroll
                 for (int t = 0; t < N; ++t) {
                     dot[t] += wv[a].x * xv[a][t].x + wv[a].y * xv[a][t].y + wv[a].z * xv[a][t].z +
@@ -337,23 +342,6 @@ void check_blas(cublasStatus_t status, const char* what) {
         throw std::runtime_error(std::string("deepseek_v41: cuBLAS ") + what + " failed (" +
                                  std::to_string(static_cast<int>(status)) + ")");
     }
-}
-
-// One handle per device, created on first use and kept: the stream is set per call.
-cublasHandle_t blas_handle() {
-    static constexpr int kMaxDevices = 16;
-    static cublasHandle_t handles[kMaxDevices]{};
-    int device = 0;
-    CUDA_CHECK(cudaGetDevice(&device));
-    if (device < 0 || device >= kMaxDevices) {
-        throw std::runtime_error("deepseek_v41: device index out of range");
-    }
-    if (handles[device] == nullptr) {
-        check_blas(cublasCreate(&handles[device]), "create");
-        // FP32 products: no TF32.
-        check_blas(cublasSetMathMode(handles[device], CUBLAS_PEDANTIC_MATH), "math mode");
-    }
-    return handles[device];
 }
 
 // ---- Hyper-connections ------------------------------------------------------------------------
@@ -441,7 +429,8 @@ __global__ void hc_split_kernel(HcSplitArgs a) {
 // Split-K GEMV for hyper-connection mixes [M][S*H] x [T][S*H] (T = N <= kGemvRows).
 // Grid: (M, splits), block: kGemvThreads (256). Block (0, sp) also accumulates sum(h^2) for its
 // split using the already-loaded `xv` registers so hc_split_reduce_kernel never re-reads `h`.
-template <int N>
+// Ahead: the steps a thread loads before it multiplies them (with_row_gemv_steps).
+template <int N, int Ahead>
 __global__ void __launch_bounds__(kGemvThreads)
     hc_mix_gemv_kernel(const float* __restrict__ w, const float* __restrict__ x, int m, int k,
                        int splits, float* __restrict__ partials, float* __restrict__ ss_partials) {
@@ -456,11 +445,11 @@ __global__ void __launch_bounds__(kGemvThreads)
     float dot[N]{};
     float ss[N]{};
     int i = q_lo + threadIdx.x;
-    for (; i + (kGemvAhead - 1) * kGemvThreads < q_hi; i += kGemvAhead * kGemvThreads) {
-        float4 wv[kGemvAhead];
-        float4 xv[kGemvAhead][N];
+    for (; i + (Ahead - 1) * kGemvThreads < q_hi; i += Ahead * kGemvThreads) {
+        float4 wv[Ahead];
+        float4 xv[Ahead][N];
 #pragma unroll
-        for (int a = 0; a < kGemvAhead; ++a) {
+        for (int a = 0; a < Ahead; ++a) {
             const int idx = i + a * kGemvThreads;
             wv[a]         = w4[idx];
 #pragma unroll
@@ -469,7 +458,7 @@ __global__ void __launch_bounds__(kGemvThreads)
             }
         }
 #pragma unroll
-        for (int a = 0; a < kGemvAhead; ++a) {
+        for (int a = 0; a < Ahead; ++a) {
 #pragma unroll
             for (int t = 0; t < N; ++t) {
                 dot[t] += wv[a].x * xv[a][t].x + wv[a].y * xv[a][t].y + wv[a].z * xv[a][t].z +
@@ -552,23 +541,51 @@ __global__ void __launch_bounds__(32)
         return __shfl_sync(0xFFFFFFFFu, v, row * S + column);
     };
     float c  = entry ? m_comb * r * a.scale[2] + a.base[2 * S + lane] : 0.0f;
-    float mx = -INFINITY;
-    for (int q = 0; q < S; ++q) { mx = fmaxf(mx, at(c, j, q)); }
-    c         = expf(c - mx);
-    float sum = 0.0f;
-    for (int q = 0; q < S; ++q) { sum += at(c, j, q); }
-    c = c / sum + a.hc_eps;
-    const auto columns = [&] {
-        float column = 0.0f;
-        for (int q = 0; q < S; ++q) { column += at(c, q, k); }
-        c = c / (column + a.hc_eps);
-    };
-    columns();
-    for (int it = 1; it < a.iterations; ++it) {
-        float row = 0.0f;
-        for (int q = 0; q < S; ++q) { row += at(c, j, q); }
-        c = c / (row + a.hc_eps);
+    if (S == 4) {
+        const auto at4 = [&](float v, int row, int column) {
+            return __shfl_sync(0xFFFFFFFFu, v, row * 4 + column);
+        };
+        float mx = -INFINITY;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) { mx = fmaxf(mx, at4(c, j, q)); }
+        c         = expf(c - mx);
+        float sum = 0.0f;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) { sum += at4(c, j, q); }
+        c                = c / sum + a.hc_eps;
+        const auto cols4 = [&] {
+            float column = 0.0f;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) { column += at4(c, q, k); }
+            c = c / (column + a.hc_eps);
+        };
+        cols4();
+        for (int it = 1; it < a.iterations; ++it) {
+            float row = 0.0f;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) { row += at4(c, j, q); }
+            c = c / (row + a.hc_eps);
+            cols4();
+        }
+    } else {
+        float mx = -INFINITY;
+        for (int q = 0; q < S; ++q) { mx = fmaxf(mx, at(c, j, q)); }
+        c         = expf(c - mx);
+        float sum = 0.0f;
+        for (int q = 0; q < S; ++q) { sum += at(c, j, q); }
+        c                  = c / sum + a.hc_eps;
+        const auto columns = [&] {
+            float column = 0.0f;
+            for (int q = 0; q < S; ++q) { column += at(c, q, k); }
+            c = c / (column + a.hc_eps);
+        };
         columns();
+        for (int it = 1; it < a.iterations; ++it) {
+            float row = 0.0f;
+            for (int q = 0; q < S; ++q) { row += at(c, j, q); }
+            c = c / (row + a.hc_eps);
+            columns();
+        }
     }
     if (entry) { a.comb[std::int64_t(t) * S * S + lane] = c; }
 }
@@ -995,26 +1012,84 @@ __device__ int block_scan(int v, int& total) {
     return before + inclusive - v;
 }
 
-// The k-th largest selectable key of values[0, n) by a radix select over the block, and how many
-// values equal to it the k largest take (lower index first): `threshold` and `equal`. With at most
-// k selectable values every one of them is taken (threshold 0, below every selectable key).
-__device__ void radix_threshold(const float* values, int n, int k, RadixSelectStorage& storage,
-                                unsigned& threshold, int& equal) {
+// The k largest selectable keys of key_at over [0, n) (lower index first among equal keys; every
+// selectable key when there are at most k), emit(i, slot) for each in increasing index order, slots
+// 0, 1, ...; returns how many. With at most k selectable keys the threshold 0 lies below them all.
+template <typename KeyAt, typename Emit>
+__device__ int select_largest(KeyAt key_at, int n, int k, RadixSelectStorage& storage, Emit emit) {
     __shared__ int s_count;
     if (threadIdx.x == 0) { s_count = 0; }
     __syncthreads();
     int count = 0;
-    for (int i = threadIdx.x; i < n; i += kSelectThreads) { count += selectable(values[i]) ? 1 : 0; }
+    for (int i = threadIdx.x; i < n; i += kSelectThreads) {
+        bool valid = false;
+        (void)key_at(i, valid);
+        count += valid ? 1 : 0;
+    }
     count = warp_count(count);
     if ((threadIdx.x & 31) == 0) { atomicAdd(&s_count, count); }
     __syncthreads();
-    if (s_count <= k) {
-        threshold = 0;
-        equal     = 0;
-        return;
+    unsigned threshold = 0;
+    int equal          = 0;
+    if (s_count > k) {
+        radix_select_threshold<kSelectThreads>(key_at, n, k, storage, threshold, equal);
     }
-    radix_select_threshold<kSelectThreads>(selectable_key(values), n, k, storage, threshold, equal);
+    return radix_select_compact<kSelectThreads>(key_at, n, threshold, equal, storage, emit);
 }
+
+// The fewest parts a split selection takes: two parts of a row select among half its keys again, as
+// long as one CTA takes over all of them (2,048 of 8,192 block maxima: 47.1 against 38.9 us on an
+// RTX 3090).
+constexpr int kSplitMin = 3;
+
+// A split selection: part x of a row's n keys is [x * span, x * span + span) of `parts` such parts
+// (split_parts), CTA (x, row) keeps its part's k largest as indices in `chosen` [rows][gridDim.x][k]
+// at x * k, -1 past its count, and the last of the row's parts to finish (`done`, a counter a row,
+// zero before and after) selects among those. The choices run in index order with their
+// placeholders between, so the k largest of the choices, ties at the lower index, are the row's own:
+// a key among the row's k largest is among its part's k largest.
+__device__ __forceinline__ int split_parts(int n, int k, int most) {
+    const int parts = int(sqrtf(float(n) / float(max(k, 1))));
+    return parts < kSplitMin ? 1 : min(most, parts);
+}
+
+// Whether this CTA is the last of `parts` to finish row t's parts; every thread's choices are
+// visible to the last CTA's threads, which read them with __ldcg.
+__device__ __forceinline__ bool last_part(unsigned* done, int t, int parts) {
+    __shared__ bool last;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        cuda::atomic_ref<unsigned int, cuda::thread_scope_device> finished(done[t]);
+        last = finished.fetch_add(1u, cuda::memory_order_acq_rel) + 1u == unsigned(parts);
+        if (last) { finished.store(0u, cuda::memory_order_relaxed); }
+    }
+    __syncthreads();
+    return last;
+}
+
+// A part's k largest of key_at over [lo, lo + length) as indices into `mine` [k], -1 past them.
+template <typename KeyAt>
+__device__ void select_part(KeyAt key_at, int lo, int length, int k, RadixSelectStorage& storage,
+                            std::int32_t* mine) {
+    const auto shifted = [key_at, lo](int i, bool& valid) { return key_at(lo + i, valid); };
+    const int written =
+        select_largest(shifted, length, k, storage, [mine, lo](int i, int at) { mine[at] = lo + i; });
+    for (int i = written + threadIdx.x; i < k; i += kSelectThreads) { mine[i] = -1; }
+}
+
+// The key of a part's choice c (an index of key_at, or -1: none).
+template <typename KeyAt> struct ChosenKey {
+    KeyAt key_at;
+    const std::int32_t* chosen;
+    __device__ unsigned operator()(int i, bool& valid) const {
+        const int c = __ldcg(chosen + i);
+        if (c < 0) {
+            valid = false;
+            return 0u;
+        }
+        return key_at(c, valid);
+    }
+};
 
 // How many of the listed columns (`blocks` ascending blocks of `block` positions) stand for
 // positions below n: a prefix of them, through the last listed block that starts below n.
@@ -1031,10 +1106,22 @@ __device__ int listed_below(const std::int32_t* list, int blocks, int block, int
     return last < 0 ? 0 : last * block + min(block, n - list[last] * block);
 }
 
+// The order key of values[i] read from L2, for values another CTA of the kernel wrote.
+struct WrittenKey {
+    const float* values;
+    __device__ unsigned operator()(int i, bool& valid) const {
+        const float v = __ldcg(values + i);
+        valid         = selectable(v);
+        return order_key(v);
+    }
+};
+
+// CTA (x, t): row t whole when x is 0 and the row does not split, else part x of it (split_parts).
 __global__ void __launch_bounds__(kSelectThreads)
     select_topk_kernel(const float* __restrict__ scores, int width, const std::int32_t* positions,
-                       int ratio, int k, ListedRows listed, std::int32_t* __restrict__ out) {
-    const int t      = blockIdx.x;
+                       int ratio, int k, ListedRows listed, std::int32_t* chosen, unsigned* done,
+                       std::int32_t* __restrict__ out) {
+    const int part   = blockIdx.x, t = blockIdx.y;
     const int n      = (positions[t] + 1) / ratio;
     const float* row = scores + std::int64_t(t) * width;
     // Listed rows: the columns that stand for visible positions, and the positions they stand for.
@@ -1043,45 +1130,75 @@ __global__ void __launch_bounds__(kSelectThreads)
                                : nullptr;
     const int columns =
         list != nullptr ? listed_below(list, listed.counts[t / listed.group], listed.block, n) : n;
+    const int block   = listed.block;
+    const auto position = [list, block](int i) {
+        return list != nullptr ? list[i / block] * block + i % block : i;
+    };
     __shared__ RadixSelectStorage storage;
-    unsigned threshold = 0;
-    int equal          = 0;
-    radix_threshold(row, columns, k, storage, threshold, equal);
-    std::int32_t* own = out + std::int64_t(t) * k;
-    const int written = radix_select_compact<kSelectThreads>(
-        selectable_key(row), columns, threshold, equal, storage, [&](int i, int at) {
-            own[at] = list != nullptr ? list[i / listed.block] * listed.block + i % listed.block : i;
-        });
-    for (int i = written + threadIdx.x; i < k; i += kSelectThreads) {
-        out[std::int64_t(t) * k + i] = -1;
+    std::int32_t* own   = out + std::int64_t(t) * k;
+    const auto key_at   = selectable_key(row);
+    const int parts     = split_parts(columns, k, int(gridDim.x));
+    int written         = 0;
+    if (parts <= 1) {
+        if (part != 0) { return; }
+        written = select_largest(key_at, columns, k, storage,
+                                 [own, position](int i, int at) { own[at] = position(i); });
+    } else {
+        if (part >= parts) { return; }
+        const int span            = (columns + parts - 1) / parts;
+        std::int32_t* row_chosen  = chosen + std::int64_t(t) * gridDim.x * k;
+        select_part(key_at, part * span, min(span, columns - part * span), k, storage,
+                    row_chosen + std::int64_t(part) * k);
+        if (!last_part(done, t, parts)) { return; }
+        written = select_largest(ChosenKey<SelectableKey>{key_at, row_chosen}, parts * k, k, storage,
+                                 [own, position, row_chosen](int i, int at) {
+                                     own[at] = position(__ldcg(row_chosen + i));
+                                 });
     }
+    for (int i = written + threadIdx.x; i < k; i += kSelectThreads) { own[i] = -1; }
 }
 
+// CTA (x, t): row t whole when x is 0 and the row does not split, else part x of its blocks, whose
+// maxima it writes before it selects among them.
 __global__ void __launch_bounds__(kSelectThreads)
     select_candidates_kernel(const float* __restrict__ scores, int width,
                              const std::int32_t* positions, int ratio, int block, int keep,
                              std::uint32_t* __restrict__ mask, int words,
-                             float* __restrict__ scratch, int stride) {
-    const int t      = blockIdx.x;
-    const int n      = (positions[t] + 1) / ratio;
-    const int blocks = (n + block - 1) / block;
-    const float* row = scores + std::int64_t(t) * width;
-    float* maxima    = scratch + std::int64_t(t) * stride;
+                             float* __restrict__ scratch, int stride, std::int32_t* chosen,
+                             unsigned* done) {
+    const int part      = blockIdx.x, t = blockIdx.y;
+    const int n         = (positions[t] + 1) / ratio;
+    const int blocks    = (n + block - 1) / block;
+    const float* row    = scores + std::int64_t(t) * width;
+    float* maxima       = scratch + std::int64_t(t) * stride;
     std::uint32_t* bits = mask + std::int64_t(t) * words;
-    for (int w = threadIdx.x; w < words; w += kSelectThreads) { bits[w] = 0; }
-    for (int b = threadIdx.x; b < blocks; b += kSelectThreads) {
+    const int parts     = split_parts(blocks, keep, int(gridDim.x));
+    if (part >= parts) { return; }
+    const int span = (blocks + parts - 1) / parts;
+    const int lo = part * span, hi = min(blocks, lo + span);
+    for (int b = lo + threadIdx.x; b < hi; b += kSelectThreads) {
         float m = -INFINITY;
         for (int i = b * block; i < min(n, (b + 1) * block); ++i) { m = fmaxf(m, row[i]); }
         maxima[b] = b == blocks - 1 ? INFINITY : m;
     }
-    __syncthreads();
     __shared__ RadixSelectStorage storage;
-    unsigned threshold = 0;
-    int equal          = 0;
-    radix_threshold(maxima, blocks, keep, storage, threshold, equal);
-    radix_select_compact<kSelectThreads>(
-        selectable_key(maxima), blocks, threshold, equal, storage,
-        [bits](int b, int) { atomicOr(bits + b / 32, 1U << (b % 32)); });
+    const auto set = [bits](int b) { atomicOr(bits + b / 32, 1U << (b % 32)); };
+    if (parts <= 1) {
+        for (int w = threadIdx.x; w < words; w += kSelectThreads) { bits[w] = 0; }
+        __syncthreads();
+        select_largest(selectable_key(maxima), blocks, keep, storage,
+                       [set](int b, int) { set(b); });
+        return;
+    }
+    __syncthreads();
+    std::int32_t* row_chosen = chosen + std::int64_t(t) * gridDim.x * keep;
+    select_part(selectable_key(maxima), lo, hi - lo, keep, storage,
+                row_chosen + std::int64_t(part) * keep);
+    if (!last_part(done, t, parts)) { return; }
+    for (int w = threadIdx.x; w < words; w += kSelectThreads) { bits[w] = 0; }
+    __syncthreads();
+    select_largest(ChosenKey<WrittenKey>{WrittenKey{maxima}, row_chosen}, parts * keep, keep, storage,
+                   [set, row_chosen](int i, int) { set(__ldcg(row_chosen + i)); });
 }
 
 // Group blockIdx.x's listed blocks: the set bits of its rows' masks, in ascending order.
@@ -1416,18 +1533,24 @@ __global__ void attention_output_kernel(const __nv_bfloat16* __restrict__ o, int
 // ---- Routing and experts ------------------------------------------------------------------------
 
 constexpr int kMaxExperts = 512;
-constexpr int kMaxTopK    = 8;
+constexpr int kMaxTopK    = kMaxExpertsPerToken;
 
 __global__ void route_kernel(const float* __restrict__ logits, const float* __restrict__ bias,
                              int experts, int top_k, float scale, std::int32_t* __restrict__ ids,
                              float* __restrict__ weights, const float* __restrict__ image_bias,
-                             const std::uint8_t* __restrict__ image, ExpertRouteBias held) {
+                             const std::uint8_t* __restrict__ image, ExpertRouteBias held,
+                             RouteGuard guard) {
     __shared__ float cand[kMaxExperts / 32 * kMaxTopK];
     __shared__ int cand_id[kMaxExperts / 32 * kMaxTopK];
     __shared__ float chosen_s[kMaxTopK];
     __shared__ int chosen_id[kMaxTopK];
     const int t = blockIdx.x, e = threadIdx.x;
-    if (image != nullptr && image[t]) { bias = image_bias; }
+    const bool pictured = image != nullptr && image[t];
+    if (guard.bias != nullptr && guard.tokens[t] != guard.first_token) {
+        bias = pictured ? guard.image_bias : guard.bias;
+    } else if (pictured) {
+        bias = image_bias;
+    }
     float s = 0.0f, mine = -INFINITY;
     if (e < experts) {
         const float x  = logits[std::int64_t(t) * experts + e];
@@ -1459,15 +1582,16 @@ __global__ void route_kernel(const float* __restrict__ logits, const float* __re
     }
 }
 
-__global__ void clamped_swiglu_kernel(const float* __restrict__ x, std::int64_t x_stride, int width,
+__global__ void clamped_swiglu_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                      std::int64_t x_stride, int width,
                                       float limit, const float* __restrict__ scale, int per_token,
                                       __nv_bfloat16* __restrict__ out, std::int64_t out_stride) {
     const std::int64_t r = blockIdx.y;
     const int i          = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= width) { return; }
     const float sc = scale != nullptr ? scale[r / per_token] : 1.0f;
-    const float g  = bf16r(x[r * x_stride + i] * sc);
-    const float u  = bf16r(x[r * x_stride + width + i] * sc);
+    const float g  = bf16r(gate[r * x_stride + i] * sc);
+    const float u  = bf16r(up[r * x_stride + i] * sc);
     out[r * out_stride + i] =
         __float2bfloat16(ops::portable_silu(fminf(g, limit)) * fminf(fmaxf(u, -limit), limit));
 }
@@ -1475,17 +1599,17 @@ __global__ void clamped_swiglu_kernel(const float* __restrict__ x, std::int64_t 
 // clamped_swiglu_kernel's middles of pair p, values i0 .. i0 + 3, for
 // quantize_moe_glu_activation.
 struct ClampedSwigluMiddle {
-    const float* __restrict__ x;
-    int width;
+    const float* __restrict__ gate;
+    const float* __restrict__ up;
+    std::int64_t stride;
     float limit;
     const float* __restrict__ scale;
     int per_token;
 
     __device__ __forceinline__ float4 operator()(int p, int i0) const {
         const float sc  = scale != nullptr ? scale[p / per_token] : 1.0f;
-        const float* row = x + std::int64_t(p) * 2 * width;
-        const float4 g4  = *reinterpret_cast<const float4*>(row + i0);
-        const float4 u4  = *reinterpret_cast<const float4*>(row + width + i0);
+        const float4 g4  = *reinterpret_cast<const float4*>(gate + p * stride + i0);
+        const float4 u4  = *reinterpret_cast<const float4*>(up + p * stride + i0);
         const auto one   = [this, sc](float a, float b) {
             const float g = bf16r(a * sc);
             const float u = bf16r(b * sc);
@@ -1518,26 +1642,6 @@ __global__ void add_fixed_kernel(unsigned long long* sums, const unsigned long l
     const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n || *flag == 0) { return; }
     sums[i] += products[i];
-}
-
-// ---- Engram -------------------------------------------------------------------------------------
-
-__constant__ signed char kIq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
-                                       1,    13,   25,  38,  53,  69,  89,  113};
-
-// Thread per value: block b of 32 values is 18 bytes (F16 d, then 16 bytes of nibbles: value j
-// the low nibble of byte j, value j + 16 its high nibble).
-__global__ void engram_rows_kernel(const std::uint8_t* __restrict__ rows, std::int64_t values,
-                                   __nv_bfloat16* __restrict__ out) {
-    const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= values) { return; }
-    const std::int64_t block = i / 32;
-    const int j              = int(i % 32);
-    const std::uint8_t* b    = rows + block * 18;
-    const float d            = __half2float(__ushort_as_half(std::uint16_t(b[0] | (b[1] << 8))));
-    const std::uint8_t q     = b[2 + (j % 16)];
-    const int code           = j < 16 ? (q & 15) : (q >> 4);
-    out[i]                   = __float2bfloat16(d * float(kIq4nl[code]));
 }
 
 // Block (t, s).
@@ -1585,6 +1689,21 @@ __global__ void guard_columns_kernel(__nv_bfloat16* __restrict__ x, int rows, fl
     }
 }
 
+__global__ void __launch_bounds__(256)
+    clamped_swiglu_vector_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                 std::int64_t x_stride, int width,
+                                 float limit, const float* __restrict__ scale, int per_token,
+                                 std::int8_t* __restrict__ qs, half2* __restrict__ ds) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= width) { return; }
+    const int row  = blockIdx.y;
+    const float sc = scale != nullptr ? scale[row / per_token] : 1.0f;
+    const float g  = bf16r(gate[std::int64_t(row) * x_stride + i] * sc);
+    const float u  = bf16r(up[std::int64_t(row) * x_stride + i] * sc);
+    const float y  = bf16r(ops::portable_silu(fminf(g, limit)) * fminf(fmaxf(u, -limit), limit));
+    ops::gguf::quantize_q8_1_value<true>(y, i, row, qs, ds, width, false);
+}
+
 __device__ __forceinline__ void scale_value(float& v, float s) { v *= s; }
 __device__ __forceinline__ void scale_value(__nv_bfloat16& v, float s) {
     v = __float2bfloat16(__bfloat162float(v) * s);
@@ -1605,6 +1724,26 @@ __global__ void ring_copy_kernel(const std::uint8_t* __restrict__ src, int src_r
     const int p = begin + blockIdx.x;
     reinterpret_cast<uint4*>(dst + std::int64_t(p % dst_ring) * kWindowRowBytes)[threadIdx.x] =
         reinterpret_cast<const uint4*>(src + std::int64_t(p % src_ring) * kWindowRowBytes)[threadIdx.x];
+}
+
+constexpr int kRingPairs = 96;
+
+struct RingPairs {
+    RingPair at[kRingPairs];
+};
+
+// Block per pair and row, one 16-byte word of the packed row per thread.
+__global__ void ring_mirror_kernel(RingPairs pairs, int ring, std::int64_t stride,
+                                   const std::int32_t* __restrict__ sequences,
+                                   const std::int32_t* __restrict__ positions,
+                                   const std::int32_t* __restrict__ flags) {
+    const int r = blockIdx.y;
+    if (flags != nullptr && flags[r] == 0) { return; }
+    const std::int64_t at = std::int64_t(sequences[r]) * stride +
+                            std::int64_t(positions[r] % ring) * kWindowRowBytes;
+    const RingPair pair   = pairs.at[blockIdx.x];
+    reinterpret_cast<uint4*>(pair.to + at)[threadIdx.x] =
+        reinterpret_cast<const uint4*>(pair.from + at)[threadIdx.x];
 }
 
 __global__ void f32_to_bf16_kernel(const float* in, __nv_bfloat16* out, std::int64_t n) {
@@ -1754,7 +1893,11 @@ void gemm_f32(int m, int n, int k, const float* w, const float* x, float* out, c
     if (m <= 0 || n <= 0) { return; }
     if (n <= kGemvRows) {
         const auto gemv = [&](auto tokens) {
-            gemv_kernel<decltype(tokens)::value><<<m, kGemvThreads, 0, stream>>>(w, x, m, k, out);
+            constexpr int N = decltype(tokens)::value;
+            ops::detail::with_row_gemv_steps<N>(m, [&](auto steps) {
+                gemv_kernel<N, decltype(steps)::value>
+                    <<<m, kGemvThreads, 0, stream>>>(w, x, m, k, out);
+            });
         };
         switch (n) {
         case 1: gemv(std::integral_constant<int, 1>{}); break;
@@ -1769,10 +1912,11 @@ void gemm_f32(int m, int n, int k, const float* w, const float* x, float* out, c
         check_launch("gemv");
         return;
     }
-    const cublasHandle_t handle = blas_handle();
-    check_blas(cublasSetStream(handle, stream), "set stream");
+    // FP32 products: no TF32.
+    const ops::detail::CublasCall blas(stream, {.math = CUBLAS_PEDANTIC_MATH});
     const float one = 1.0f, zero = 0.0f;
-    check_blas(cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &one, w, k, x, k, &zero, out, m),
+    check_blas(cublasSgemm(blas.handle(), CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &one, w, k, x, k, &zero,
+                           out, m),
                "SGEMM");
 }
 
@@ -1812,8 +1956,11 @@ void hc_mix_split(const HcMixSplitArgs& args, cudaStream_t stream) {
         float* ss_partials = args.scratch + std::int64_t(splits) * args.tokens * m;
         const dim3 grid(m, splits);
         const auto launch = [&](auto tokens) {
-            hc_mix_gemv_kernel<decltype(tokens)::value><<<grid, kGemvThreads, 0, stream>>>(
-                args.fn, args.h, m, k, splits, partials, ss_partials);
+            constexpr int N = decltype(tokens)::value;
+            ops::detail::with_row_gemv_steps<N>(m * splits, [&](auto steps) {
+                hc_mix_gemv_kernel<N, decltype(steps)::value><<<grid, kGemvThreads, 0, stream>>>(
+                    args.fn, args.h, m, k, splits, partials, ss_partials);
+            });
         };
         switch (args.tokens) {
         case 1: launch(std::integral_constant<int, 1>{}); break;
@@ -1956,16 +2103,32 @@ void index_scores(const ScoreArgs& args, cudaStream_t stream) {
     check_launch("index_scores");
 }
 
+void require_split(const SelectSplit& split, const char* op) {
+    if (split.parts < 1 || split.parts > 65535 ||
+        (split.parts > 1 && (split.chosen == nullptr || split.done == nullptr))) {
+        throw std::invalid_argument(std::string("deepseek_v41 ") + op +
+                                    ": a split selection needs its choices and counters");
+    }
+}
+
+int select_parts(int n, int k, int count, int multiprocessors) {
+    if (k <= 0 || 2 * std::int64_t(count) > multiprocessors) { return 1; }
+    const int parts = int(std::sqrt(double(n) / double(k)));
+    return parts < kSplitMin ? 1 : parts;
+}
+
 void select_candidates(const float* scores, int width, int tokens, const std::int32_t* positions,
                        int ratio, int block, int keep, std::uint32_t* mask, int words,
-                       float* scratch, int stride, cudaStream_t stream) {
+                       float* scratch, int stride, cudaStream_t stream, const SelectSplit& split) {
     if (tokens <= 0) { return; }
     if (block <= 0 || stride < (width + block - 1) / block) {
         throw std::invalid_argument(
             "deepseek_v41 select_candidates: the scratch stride must hold a row's blocks");
     }
-    select_candidates_kernel<<<tokens, kSelectThreads, 0, stream>>>(
-        scores, width, positions, ratio, block, keep, mask, words, scratch, stride);
+    require_split(split, "select_candidates");
+    select_candidates_kernel<<<dim3(split.parts, tokens), kSelectThreads, 0, stream>>>(
+        scores, width, positions, ratio, block, keep, mask, words, scratch, stride, split.chosen,
+        split.done);
     check_launch("select_candidates");
 }
 
@@ -1987,14 +2150,15 @@ void select_topk(const float* scores, int width, int tokens, const std::int32_t*
 
 void select_topk(const float* scores, int width, int tokens, const std::int32_t* positions,
                  int ratio, int k, const ListedRows& listed, std::int32_t* out,
-                 cudaStream_t stream) {
+                 cudaStream_t stream, const SelectSplit& split) {
     if (tokens <= 0) { return; }
     if (listed.list != nullptr && (listed.counts == nullptr || listed.group <= 0 ||
                                    listed.block <= 0 || listed.capacity <= 0)) {
         throw std::invalid_argument("deepseek_v41 select_topk: listed rows need their counts");
     }
-    select_topk_kernel<<<tokens, kSelectThreads, 0, stream>>>(scores, width, positions, ratio, k,
-                                                              listed, out);
+    require_split(split, "select_topk");
+    select_topk_kernel<<<dim3(split.parts, tokens), kSelectThreads, 0, stream>>>(
+        scores, width, positions, ratio, k, listed, split.chosen, split.done, out);
     check_launch("select_topk");
 }
 
@@ -2033,39 +2197,63 @@ void attention_output(const __nv_bfloat16* o, int tokens, int heads, int groups,
 
 void route(const float* logits, const float* bias, int tokens, int experts, int top_k, float scale,
            std::int32_t* ids, float* weights, cudaStream_t stream, const float* image_bias,
-           const std::uint8_t* image, const ExpertRouteBias& held) {
+           const std::uint8_t* image, const ExpertRouteBias& held, const RouteGuard& guard) {
     if (experts > kMaxExperts || top_k > kMaxTopK || top_k > experts) {
-        throw std::invalid_argument("deepseek_v41 route: at most 8 of 512 experts");
+        throw std::invalid_argument("deepseek_v41 route: at most 16 of 512 experts");
     }
     if (image != nullptr && image_bias == nullptr) {
         throw std::invalid_argument("deepseek_v41 route: image tokens need the image bias");
     }
+    if (guard.bias != nullptr &&
+        (guard.tokens == nullptr || (image != nullptr && guard.image_bias == nullptr))) {
+        throw std::invalid_argument(
+            "deepseek_v41 route: a guard needs the rows' tokens, and beside "
+            "image tokens its image bias");
+    }
     if (tokens <= 0) { return; }
-    route_kernel<<<tokens, (experts + 31) / 32 * 32, 0, stream>>>(logits, bias, experts, top_k, scale,
-                                                                  ids, weights, image_bias, image,
-                                                                  held);
+    route_kernel<<<tokens, (experts + 31) / 32 * 32, 0, stream>>>(
+        logits, bias, experts, top_k, scale, ids, weights, image_bias, image, held, guard);
     check_launch("route");
 }
 
 void clamped_swiglu(const float* x, std::int64_t x_stride, int rows, int width, float limit,
                     const float* scale, int per_token, __nv_bfloat16* out, std::int64_t out_stride,
-                    cudaStream_t stream) {
+                    cudaStream_t stream, bool split) {
     if (rows <= 0 || width <= 0) { return; }
     clamped_swiglu_kernel<<<dim3(blocks_for(width, 256), rows), 256, 0, stream>>>(
-        x, x_stride, width, limit, scale, std::max(per_token, 1), out, out_stride);
+        x, x + (split ? std::int64_t(rows) * x_stride : std::int64_t(width)), x_stride, width, limit, scale, std::max(per_token, 1), out, out_stride);
     check_launch("clamped_swiglu");
 }
 
 void clamped_swiglu_matrix(const float* x, int pairs, int width, float limit, const float* scale,
                            int per_token, const ops::gguf::MoeMatrixActivation& plan,
-                           const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream) {
+                           const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream,
+                           bool split) {
     if (width % 32 != 0 || plan.k != width) {
         throw std::invalid_argument("deepseek_v41 clamped_swiglu_matrix: whole 32-value groups");
     }
     if (pairs <= 0) { return; }
     ops::gguf::quantize_moe_glu_activation(
         plan, routing, pairs,
-        ClampedSwigluMiddle{x, width, limit, scale, std::max(per_token, 1)}, out, stream);
+        ClampedSwigluMiddle{x, x + (split ? std::int64_t(pairs) * width : std::int64_t(width)),
+                            std::int64_t(split ? 1 : 2) * width, limit, scale,
+                            std::max(per_token, 1)},
+        out, stream);
+}
+
+void clamped_swiglu_vector(const float* x, std::int64_t x_stride, int rows, int width, float limit,
+                           const float* scale, int per_token, void* out_q8, cudaStream_t stream,
+                           bool split) {
+    if (width % 32 != 0) {
+        throw std::invalid_argument("deepseek_v41 clamped_swiglu_vector: width % 32 != 0");
+    }
+    if (rows <= 0 || width <= 0) { return; }
+    auto* qs = static_cast<std::int8_t*>(out_q8);
+    auto* ds = reinterpret_cast<half2*>(static_cast<std::uint8_t*>(out_q8) +
+                                        ops::gguf::vector_activation_scales_offset(width, rows));
+    clamped_swiglu_vector_kernel<<<dim3(blocks_for(width, 256), rows), 256, 0, stream>>>(
+        x, x + (split ? std::int64_t(rows) * x_stride : std::int64_t(width)), x_stride, width, limit, scale, std::max(per_token, 1), qs, ds);
+    check_launch("clamped_swiglu_vector");
 }
 
 void add_fixed(unsigned long long* sums, const void* products, const std::int32_t* flag,
@@ -2080,13 +2268,6 @@ void moe_combine(const MoeCombineArgs& args, cudaStream_t stream) {
     if (args.tokens <= 0) { return; }
     moe_combine_kernel<<<dim3(blocks_for(args.hidden, 256), args.tokens), 256, 0, stream>>>(args);
     check_launch("moe_combine");
-}
-
-void engram_rows(const std::uint8_t* rows, int count, __nv_bfloat16* out, cudaStream_t stream) {
-    if (count <= 0) { return; }
-    const std::int64_t values = std::int64_t(count) * 256;
-    engram_rows_kernel<<<blocks_for(values, 256), 256, 0, stream>>>(rows, values, out);
-    check_launch("engram_rows");
 }
 
 void engram_gate(float* h, const float* kv, const float* w, int tokens, int streams, int hidden,
@@ -2129,6 +2310,21 @@ void ring_copy(const std::uint8_t* src, int src_ring, std::uint8_t* dst, int dst
     static_assert(kWindowRowBytes % 16 == 0, "whole 16-byte words per window row");
     ring_copy_kernel<<<end - begin, kWindowRowBytes / 16, 0, stream>>>(src, src_ring, dst, dst_ring, begin);
     check_launch("ring_copy");
+}
+
+void ring_mirror(std::span<const RingPair> pairs, int ring, std::int64_t stride,
+                 const std::int32_t* sequences, const std::int32_t* positions,
+                 const std::int32_t* flags, int rows, cudaStream_t stream) {
+    if (rows <= 0) { return; }
+    while (!pairs.empty()) {
+        const auto count = std::min<std::size_t>(pairs.size(), kRingPairs);
+        RingPairs part{};
+        std::copy_n(pairs.begin(), count, part.at);
+        ring_mirror_kernel<<<dim3(static_cast<unsigned>(count), rows), kWindowRowBytes / 16, 0,
+                             stream>>>(part, ring, stride, sequences, positions, flags);
+        check_launch("ring_mirror");
+        pairs = pairs.subspan(count);
+    }
 }
 
 void f32_to_bf16(const float* in, __nv_bfloat16* out, std::int64_t n, cudaStream_t stream) {

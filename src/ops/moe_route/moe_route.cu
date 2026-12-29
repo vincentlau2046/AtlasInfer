@@ -10,15 +10,18 @@
 // low-rank logit update joins each expert logit as the GEMV stores it, or in a
 // launch of its own after the GEMMs.
 #include "ninfer/ops/moe_route.h"
+#include "ninfer/expert_limits.h"
 
 #include "core/device_launch.h"
 #include "core/layout.h"
 #include "core/pdl_arch.cuh"
+#include "ops/common/bf16_lt.h"
+#include "ops/common/cublas_call.h"
 #include "ops/common/device_route_lookup.h"
 #include "ops/common/device_tier.h"
 #include "ops/common/route_order.cuh"
+#include "ops/linear/sm70/sm70_gemm.h"
 
-#include <cublas_v2.h>
 #include <cuda/atomic>
 #include <cuda_bf16.h>
 
@@ -145,12 +148,12 @@ __device__ __forceinline__ void exchange_pairs(unsigned int (&key)[PerLane], int
 // last CTA, other CTAs wrote the row.
 // With `held` (the route bias), the selection ranks p = softmax(logits) plus held.bias for each
 // held expert, and `chosen` takes the chosen experts' logits back for their weights.
-template <class G, int PerLane>
+template <int Top, int PerLane>
 __device__ __forceinline__ void select_token(const float* __restrict__ row, int experts, int t,
                                              int lane, int* __restrict__ ids,
                                              float* __restrict__ weights,
                                              float* __restrict__ shared,
-                                             const ExpertRouteBias& held) {
+                                             const ExpertRouteBias& held, int top_k, int norm_k) {
     // Lane l holds experts l, l + 32, ...: ascending within a lane.
     float values[PerLane];
 #pragma unroll
@@ -202,11 +205,11 @@ __device__ __forceinline__ void select_token(const float* __restrict__ row, int 
     // launch took 7.8 us with them, 9.2 with both unrolled and 11.9 with unrolled rounds of an
     // arg-max over sixteen logits a lane, while the loops and the unrolled sort ran equally fast
     // in launches measured alone.
-    constexpr int kHeads = PerLane < G::kTopK ? PerLane : G::kTopK;
+    constexpr int kHeads = Top == 0 || PerLane < Top ? PerLane : Top;
     unsigned int mine = 0u;
     int mine_index    = 0;
 #pragma unroll 1
-    for (int k = 0; k < G::kTopK; ++k) {
+    for (int k = 0; k < max(top_k, norm_k); ++k) {
         unsigned int top;
         int win;
         warp_best(key[0], index[0], top, win);
@@ -225,13 +228,14 @@ __device__ __forceinline__ void select_token(const float* __restrict__ row, int 
         }
     }
     if (lane == 0) { shared[t] = 1.0f / (1.0f + __expf(-__ldcg(row + experts))); }
-    // Renormalised softmax over the chosen experts: the full softmax's denominator cancels. Under a
+    // For token-alpha, divide by the trained top-k sum even when returning fewer or more
+    // routes. The full softmax denominator cancels, including for the extra routes. Under a
     // route bias, the chosen logits come back, relative to the largest of them. The sum adds the
     // choices in order.
     float chosen = key_value(mine);
     float top    = __shfl_sync(0xffffffffu, chosen, 0);
     if (held.enabled()) {
-        chosen = lane < G::kTopK ? route_order(__ldcg(row + mine_index)) : -INFINITY;
+        chosen = lane < top_k ? route_order(__ldcg(row + mine_index)) : -INFINITY;
         top    = chosen;
 #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1) {
@@ -241,23 +245,25 @@ __device__ __forceinline__ void select_token(const float* __restrict__ row, int 
     const float e = __expf(chosen - top);
     float sum     = 0.0f;
 #pragma unroll
-    for (int k = 0; k < G::kTopK; ++k) { sum += __shfl_sync(0xffffffffu, e, k); }
-    if (lane < G::kTopK) {
-        ids[t * G::kTopK + lane]     = mine_index;
-        weights[t * G::kTopK + lane] = e / sum;
+    for (int k = 0; k < norm_k; ++k) { sum += __shfl_sync(0xffffffffu, e, k); }
+    if (lane < top_k) {
+        ids[t * top_k + lane]     = mine_index;
+        weights[t * top_k + lane] = e / sum;
     }
 }
 
 // select_token with eight logits a lane up to 256 experts, else sixteen.
-template <class G>
+template <int Top>
 __device__ __forceinline__ void select_any(const float* __restrict__ row, int experts, int t,
                                            int lane, int* __restrict__ ids,
                                            float* __restrict__ weights, float* __restrict__ shared,
-                                           const ExpertRouteBias& held) {
+                                           const ExpertRouteBias& held, int top_k, int norm_k) {
     if (experts <= 256) {
-        select_token<G, 8>(row, experts, t, lane, ids, weights, shared, held);
+        select_token<Top, 8>(row, experts, t, lane, ids, weights, shared, held, Top ? Top : top_k,
+                             Top ? Top : norm_k);
     } else {
-        select_token<G, kMaxExperts / 32>(row, experts, t, lane, ids, weights, shared, held);
+        select_token<Top, kMaxExperts / 32>(row, experts, t, lane, ids, weights, shared, held,
+                                            Top ? Top : top_k, Top ? Top : norm_k);
     }
 }
 
@@ -295,16 +301,16 @@ __global__ void moe_route_update_kernel(float* __restrict__ logits, int experts,
     logits[static_cast<std::int64_t>(t) * (experts + 1) + e] += logit_update(update, e, t);
 }
 
-template <class G>
+template <int Top>
 __global__ void __launch_bounds__(kSelectWarps * 32)
     moe_route_select_kernel(const float* __restrict__ logits, int experts, int tokens,
                             int* __restrict__ ids, float* __restrict__ weights,
-                            float* __restrict__ shared, ExpertRouteBias held) {
+                            float* __restrict__ shared, ExpertRouteBias held, int top_k, int norm_k) {
     const int t    = blockIdx.x * kSelectWarps + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     if (t >= tokens) { return; }
-    select_any<G>(logits + static_cast<std::int64_t>(t) * (experts + 1), experts, t, lane, ids,
-                  weights, shared, held);
+    select_any<Top>(logits + static_cast<std::int64_t>(t) * (experts + 1), experts, t, lane, ids,
+                  weights, shared, held, top_k, norm_k);
 }
 
 // logits[t, row] for rows 0..E (row E the shared gate), FP32 [E + 1, tokens]. With Select (one
@@ -402,8 +408,8 @@ __global__ void __launch_bounds__(Warps * 32)
         __syncthreads();
         if (!last) { return; }
         for (int t = threadIdx.x >> 5; t < (Split ? tokens : count); t += Warps) {
-            select_any<G>(logits + static_cast<std::int64_t>(t) * (experts + 1), experts, t,
-                          lane, ids, weights, shared, held);
+            select_any<G::kTopK>(logits + static_cast<std::int64_t>(t) * (experts + 1), experts, t,
+                          lane, ids, weights, shared, held, G::kTopK, G::kTopK);
         }
         if (threadIdx.x == 0) { *done = 0; }
     }
@@ -411,32 +417,18 @@ __global__ void __launch_bounds__(Warps * 32)
 
 bool aligned16(const void* pointer) { return reinterpret_cast<std::uintptr_t>(pointer) % 16 == 0; }
 
-// One handle per device, created on first use and kept: the stream is set per call.
-cublasHandle_t blas_handle() {
-    static constexpr int kMaxDevices = 16;
-    static cublasHandle_t handles[kMaxDevices]{};
-    int device = 0;
-    CUDA_CHECK(cudaGetDevice(&device));
-    if (device < 0 || device >= kMaxDevices) {
-        throw std::runtime_error("moe_route: device index out of range");
-    }
-    if (handles[device] == nullptr && cublasCreate(&handles[device]) != CUBLAS_STATUS_SUCCESS) {
-        throw std::runtime_error("moe_route: cublasCreate failed");
-    }
-    return handles[device];
-}
-
 // logits rows [first, first + rows) of every token (column-major, ldc = experts + 1) = W . m for
 // W BF16 [rows][hidden] and m BF16 [tokens][hidden].
 void logits_gemm(cudaStream_t stream, const __nv_bfloat16* w, int rows, const __nv_bfloat16* m,
                  int tokens, int hidden, float* logits, int ldc) {
-    const cublasHandle_t handle = blas_handle();
-    if (cublasSetStream(handle, stream) != CUBLAS_STATUS_SUCCESS) {
-        throw std::runtime_error("moe_route: cublasSetStream failed");
+    if (detail::bf16_lt::try_projection(m, w, logits, tokens, rows, hidden, ldc, CUDA_R_32F,
+                                        stream)) {
+        return;
     }
+    const detail::CublasCall blas(stream);
     const float one = 1.0f, zero = 0.0f;
-    if (cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, rows, tokens, hidden, &one, w, CUDA_R_16BF,
-                     hidden, m, CUDA_R_16BF, hidden, &zero, logits, CUDA_R_32F, ldc,
+    if (cublasGemmEx(blas.handle(), CUBLAS_OP_T, CUBLAS_OP_N, rows, tokens, hidden, &one, w,
+                     CUDA_R_16BF, hidden, m, CUDA_R_16BF, hidden, &zero, logits, CUDA_R_32F, ldc,
                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
         throw std::runtime_error("moe_route: logits GEMM failed");
     }
@@ -449,35 +441,45 @@ void require(bool condition, const char* message) {
 // The geometry of a call: the input's width selects it, and the routes must hold its top-k.
 template <class F>
 void with_geometry(std::int64_t hidden, std::int64_t top, F&& f) {
-    if (hidden == FlashNext::kHidden && top == FlashNext::kTopK) { return f(FlashNext{}); }
-    if (hidden == MoeA3B::kHidden && top == MoeA3B::kTopK) { return f(MoeA3B{}); }
-    throw std::invalid_argument("moe_route: hidden 2560 with ten experts a token, or hidden 2048 "
-                                "with eight, are the implemented geometries");
+    require(top >= 1 && top <= kMaxExpertsPerToken, "expected 1..16 routes per token");
+    if (hidden == FlashNext::kHidden) { return f(FlashNext{}); }
+    if (hidden == MoeA3B::kHidden) { return f(MoeA3B{}); }
+    throw std::invalid_argument("moe_route: hidden must be 2560 or 2048");
 }
 
 } // namespace
 
-std::size_t moe_route_workspace_bytes(std::int32_t tokens, std::int32_t experts) {
-    require(tokens > 0 && experts >= MoeA3B::kTopK && experts <= kMaxExperts,
-            "tokens must be positive and experts in [8, 512]");
+std::size_t moe_route_workspace_bytes(std::int32_t tokens, std::int32_t experts,
+                                      std::int32_t hidden) {
+    require(tokens > 0 && hidden > 0 && experts >= MoeA3B::kTopK && experts <= kMaxExperts,
+            "tokens and hidden must be positive and experts in [8, 512]");
     WorkspaceLayoutBuilder layout;
     (void)layout.alloc(DType::FP32, {experts + 1, tokens});
+    if (tokens > kColumnChunk && detail::sm70::takes_bf16_product()) {
+        (void)layout.alloc_bytes(detail::sm70::bf16_product_bytes(experts, hidden, tokens));
+    }
     return layout.peak_bytes(1);
 }
 
 void moe_route(const Tensor& m, const Tensor& router, const Tensor& shared_gate,
                WorkspaceArena& workspace, Tensor& ids, Tensor& weights, Tensor& shared,
                cudaStream_t stream, std::uint32_t* done, const ExpertRouteBias& held,
-               const RouteLogitUpdate* update, bool early) {
+               const RouteLogitUpdate* update, bool early, std::int32_t normalization_top) {
     with_geometry(m.ne[0], ids.ne[0], [&]<class G>(G) {
-        constexpr int kHidden = G::kHidden, kTopK = G::kTopK;
+        constexpr int kHidden = G::kHidden;
+        const int top_k = ids.ne[0];
+        const int norm_k = normalization_top ? normalization_top : top_k;
+        require(norm_k >= 1 && norm_k <= kMaxExpertsPerToken && norm_k <= router.ne[1] &&
+                    (norm_k == top_k || !held.enabled()),
+                "invalid normalization count or biased token-alpha routing");
+        const bool trained = top_k == G::kTopK && norm_k == top_k;
         require((m.dtype == DType::BF16 || m.dtype == DType::FP32) && m.is_contiguous() &&
                     m.data != nullptr && aligned16(m.data) && m.ne[1] > 0 && m.ne[2] == 1,
                 "m must be contiguous 16-byte aligned BF16 or FP32 [hidden, tokens]");
         const std::int32_t tokens  = m.ne[1];
         const std::int32_t experts = router.ne[1];
         require(router.dtype == DType::BF16 && router.is_contiguous() && router.data != nullptr &&
-                    aligned16(router.data) && router.ne[0] == kHidden && experts >= kTopK &&
+                    aligned16(router.data) && router.ne[0] == kHidden && experts >= top_k &&
                     experts <= kMaxExperts && router.ne[2] == 1,
                 "router must be 16-byte aligned BF16 [hidden, experts] with top-k to 512 experts");
         require(shared_gate.dtype == DType::BF16 && shared_gate.is_contiguous() &&
@@ -488,7 +490,7 @@ void moe_route(const Tensor& m, const Tensor& router, const Tensor& shared_gate,
                     ids.ne[1] == tokens,
                 "ids must be I32 [top-k, tokens]");
         require(weights.dtype == DType::FP32 && weights.is_contiguous() &&
-                    weights.data != nullptr && weights.ne[0] == kTopK && weights.ne[1] == tokens,
+                    weights.data != nullptr && weights.ne[0] == top_k && weights.ne[1] == tokens,
                 "weights must be FP32 [top-k, tokens]");
         require(shared.dtype == DType::FP32 && shared.is_contiguous() && shared.data != nullptr &&
                     shared.ne[0] == tokens,
@@ -529,7 +531,9 @@ void moe_route(const Tensor& m, const Tensor& router, const Tensor& shared_gate,
         auto* weights_p = static_cast<float*>(weights.data);
         auto* shared_p  = static_cast<float*>(shared.data);
         // One column chunk with a counter: the GEMV's last CTA selects.
-        const bool fused = done != nullptr && tokens <= kColumnChunk;
+        // Keep the trained widths on their fused specializations. Other widths reuse the
+        // logits pass and select from the complete row in a separate warp.
+        const bool fused = done != nullptr && tokens <= kColumnChunk && trained;
         const bool stages =
             tokens <= kColumnChunk && current_device_tier() == DeviceTier::Blackwell;
         const auto gemv = [&]<typename Input, bool Select>(const Input* x) {
@@ -569,7 +573,14 @@ void moe_route(const Tensor& m, const Tensor& router, const Tensor& shared_gate,
                   : gemv.template operator()<float, false>(x);
         } else if (tokens > kColumnChunk) {
             const auto* x = static_cast<const __nv_bfloat16*>(m.data);
-            logits_gemm(stream, r, experts, x, tokens, kHidden, logits_p, experts + 1);
+            if (detail::sm70::takes_bf16_product()) {
+                const DeviceSpan scratch = workspace.alloc_bytes(
+                    detail::sm70::bf16_product_bytes(experts, kHidden, tokens));
+                detail::sm70::bf16_product(r, experts, kHidden, x, tokens, logits_p, experts + 1,
+                                           scratch.data, stream);
+            } else {
+                logits_gemm(stream, r, experts, x, tokens, kHidden, logits_p, experts + 1);
+            }
             logits_gemm(stream, g, 1, x, tokens, kHidden, logits_p + experts, experts + 1);
             if (lowrank.up != nullptr) {
                 const std::int64_t count = std::int64_t(experts) * tokens;
@@ -583,9 +594,10 @@ void moe_route(const Tensor& m, const Tensor& router, const Tensor& shared_gate,
         }
         CUDA_CHECK(cudaGetLastError());
         if (fused) { return; }
-        moe_route_select_kernel<G>
-            <<<static_cast<unsigned>((tokens + kSelectWarps - 1) / kSelectWarps), kSelectWarps * 32,
-               0, stream>>>(logits_p, experts, tokens, ids_p, weights_p, shared_p, held);
+        const auto select =
+            trained ? moe_route_select_kernel<G::kTopK> : moe_route_select_kernel<0>;
+        select<<<static_cast<unsigned>((tokens + kSelectWarps - 1) / kSelectWarps), kSelectWarps * 32,
+               0, stream>>>(logits_p, experts, tokens, ids_p, weights_p, shared_p, held, top_k, norm_k);
         CUDA_CHECK(cudaGetLastError());
     });
 }

@@ -7,6 +7,7 @@
 #include "core/paged_kv_view.h"
 #include "ops/common/device_multiprocessors.h"
 #include "ops/common/device_route.h"
+#include "ops/softmax_attention/dense/causal_cache/pv_route.h"
 #include "ops/common/device_tier.h"
 #include "ops/kv_cache/append/launch.h"
 #include "ops/kv_cache/d256_profile.h"
@@ -29,14 +30,14 @@ namespace ninfer::ops::detail {
 namespace {
 
 // Sums each key tile's PV products in FP16 on the packed-value INT8 prompt kernels where the
-// device profile's "attn_pv_f16" says "on"; NINFER_PROMPT_PV_F16=0|1 overrides the profile.
-[[maybe_unused]] bool prompt_pv_f16() {
+// device profile's "attn_pv_f16/prompt" says "on"; NINFER_PROMPT_PV_F16=0|1 overrides the profile.
+[[maybe_unused]] bool prompt_pv_f16(KvCacheStorage storage, int q, int kv) {
     static const int forced = [] {
         const char* value = std::getenv("NINFER_PROMPT_PV_F16");
         return value == nullptr ? -1 : (value[0] == '1' ? 1 : 0);
     }();
     if (forced >= 0) { return forced == 1; }
-    return device_route_schedule("attn_pv_f16", 1) == "on";
+    return pv_schedule(true, storage, q, kv);
 }
 
 // Packs one KV head's query heads into each INT8 prompt tile (causal_attention_prompt_i8_kernel's
@@ -62,6 +63,7 @@ PromptLaunch prompt_launch(const Tensor& q, const Tensor& positions, float scale
     launch.out           = out.data;
     launch.tokens        = static_cast<std::int32_t>(q.ne[2]);
     launch.q_heads       = static_cast<std::int32_t>(q.ne[1]);
+    launch.kv_heads      = cache.num_kv_heads;
     launch.cache_k       = cache.k_pages.data;
     launch.cache_v       = cache.v_pages.data;
     launch.cache_k_scale = cache.k_scale_pages.data;
@@ -123,7 +125,8 @@ void causal_attention_prompt_attention_launch_for(const CacheView& cache, Prompt
             const bool pv_coding = launch.coding == CausalI8Coding::Lloyd4 ||
                                    launch.coding == CausalI8Coding::Int4E8 ||
                                    launch.coding == CausalI8Coding::PackedValues;
-            launch.pv_f16 = pv_coding && !current_device_pre_turing() && prompt_pv_f16();
+            launch.pv_f16 = pv_coding && !current_device_pre_turing() &&
+                            prompt_pv_f16(cache.storage, launch.q_heads, launch.kv_heads);
             if (launch.coding == CausalI8Coding::Int8) {
                 launch_prompt_i8<Geometry, Form, false>(launch);
             } else {
@@ -175,6 +178,18 @@ bool causal_attention_prompt_fast_kernel(KvCacheStorage storage, bool requested)
     return device_route_schedule("attn_prompt_fast", 1) == "on";
 }
 
+bool causal_prompt_takes_wide_rows(std::int32_t tokens, std::int32_t heads, std::int32_t narrow,
+                                   std::int32_t wide, std::int64_t percent) {
+    const auto forced = device_route_schedule("attn_prompt_rows", tokens);
+    if (!forced.empty()) { return forced == "wide"; }
+    const std::int64_t multiprocessors = current_device_multiprocessors(80);
+    const auto waves                   = [&](std::int32_t rows) {
+        const std::int64_t blocks = std::int64_t{(tokens + rows - 1) / rows} * heads;
+        return (blocks + multiprocessors - 1) / multiprocessors;
+    };
+    return waves(wide) * percent < waves(narrow) * 100;
+}
+
 CausalPromptI8FastSplitPolicy causal_attention_prompt_fast_split_policy() {
     static const int forced = [] {
         const char* value = std::getenv("NINFER_PROMPT_SPLITS");
@@ -206,7 +221,7 @@ void causal_attention_prompt_attention_launch(const Tensor& q, const Tensor& pos
     }
     PromptLaunch launch = prompt_launch(q, positions, scale, cache, out, stream);
     launch.tables       = static_cast<const std::int32_t*>(cache.block_table.data);
-    with_causal_query_geometry(q.ne[1], [&]<typename Geometry>() {
+    with_causal_geometry(q.ne[1], cache.num_kv_heads, [&]<typename Geometry>() {
         causal_attention_prompt_attention_launch_for<Geometry, PromptMetadataForm::Direct>(
             cache, launch, max_visible_keys, workspace, fast);
     });
@@ -239,7 +254,7 @@ void causal_attention_prompt_launch(const Tensor& q, const Tensor& k, const Tens
     launch.table_rows   = static_cast<const std::int32_t*>(table_rows.data);
     launch.table_stride = cache.block_tables.ne[0];
     const auto attend   = [&]<PromptMetadataForm Form>() {
-        with_causal_query_geometry(q.ne[1], [&]<typename Geometry>() {
+        with_causal_geometry(q.ne[1], cache.num_kv_heads, [&]<typename Geometry>() {
             causal_attention_prompt_attention_launch_for<Geometry, Form>(cache, launch,
                                                                          max_visible_keys,
                                                                          workspace, fast);

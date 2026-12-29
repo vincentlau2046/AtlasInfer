@@ -4,6 +4,7 @@
 #include "ninfer/engine_options.h"
 #include "ninfer/host_memory_policy.h"
 #include "ninfer/kv_cache_storage.h"
+#include "ninfer/kv_transforms.h"
 #include "ninfer/model_enums.h"
 #include "ninfer/request.h"
 #include "product/logging/logging.h"
@@ -31,6 +32,7 @@ struct Options {
     std::uint32_t max_context    = 2048;
     KvCapacityPolicy kv_capacity = KvCapacityPolicy::explicit_capacity(2048);
     KvHostTier kv_host_tier;     // --kv-host-mib
+    KvRecallOptions kv_recall;   // --kv-recall
     std::uint32_t prefill_chunk  = 0; // 0: the Engine's automatic chunk
     int device                   = 0;
     // Several ids split the model's layers into one pipeline stage per device, the first also
@@ -56,6 +58,7 @@ struct Options {
     ninfer::NgramTableOptions ngram_table;
     std::optional<std::uint32_t> kv_resident_positions; // Flash-Next: --kv-resident
 
+    KvTransforms kv_transforms;
     KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
     bool kv_cache_automatic = false; // no --kv-dtype (EngineOptions::kv_cache_automatic)
     KvPolicy kv_policy      = KvPolicy::Vanilla;
@@ -67,15 +70,18 @@ struct Options {
     LoopDepthOptions loop_depth; // --loop-adapter, --loop-passes, --loop-cd-omega, --loop-cd-ref
     SpeculativeOptions speculative;
     bool enable_vision  = false;
-    VisionResidency vision_residency       = VisionResidency::Resident;
+    VisionResidency vision_residency               = VisionResidency::Auto;
     std::uint32_t vision_max_merged_tokens = 16384;
+    std::uint32_t vision_min_merged_tokens = 0;
+    bool vision_adaptive_video                     = false;
     CudaGraphMode cuda_graph_mode = CudaGraphMode::Auto;
     std::uint32_t gpu_clock_floor_mhz = 0;
     bool lm_head_q4     = false;
     bool lm_head_q6     = false;
     bool embedding_q4   = false;
     bool embedding_q6   = false;
-    ninfer::EmbeddingResidency embedding_residency = ninfer::EmbeddingResidency::Device;
+    ninfer::EmbeddingResidency embedding_residency = ninfer::EmbeddingResidency::Auto;
+    ninfer::ModelIo model_io                       = ninfer::ModelIo::Automatic;
     bool mtp_experts_q4 = false;
     bool gdn_state_fp16 = false;
     bool rope_yarn      = false;
@@ -86,8 +92,14 @@ struct Options {
     bool mlp_a8_decode  = false;
     bool prefill_a8     = true;
     bool nvfp4_w4a8_int = false;
+    bool int4_w4a8 = false;
     bool nvfp4_w4a16    = false;
+    bool fp8_fuse_rmsnorm = false;
+    bool fp8_fuse_gated_norm = false;
+    bool ada_fp8        = false;
     bool prefill_cublas = false;
+    bool fast_prefill   = false;
+    bool gguf_shared_scales = false;
     bool prefill_cublas_projections = true;
 
     bool raw_output      = false;
@@ -95,6 +107,7 @@ struct Options {
     std::optional<bool> log_colours; // --log-colours on|off: colour the statistics (unset = off)
     std::optional<bool> enable_thinking;
     std::optional<std::uint32_t> thinking_budget;
+    std::uint32_t thinking_answer_reserve = ninfer::ThinkingControlOptions::kDefaultAnswerReserve;
     ninfer::ReasoningLoopAction reasoning_loop = ninfer::ReasoningLoopAction::Off;
     std::optional<ReasoningEffort> reasoning_effort;
     // LoRA adapters (at their scales) and control vectors the run steers with.
@@ -106,6 +119,9 @@ struct Options {
     std::vector<StopString> stop_strings;
     // --bad-word: text the reply never contains (ExecutionOptions::bad_words).
     std::vector<std::string> bad_words;
+    // --banned-script: scripts whose letters the reply never contains
+    // (ExecutionOptions::banned_scripts), normalized.
+    std::vector<std::string> banned_scripts;
 
     // Omitted fields are resolved from the loaded model and rendered prompt mode by Engine.
     SamplingOverrides sampling;

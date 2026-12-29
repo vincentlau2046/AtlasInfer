@@ -116,6 +116,58 @@ enum class ThinkStitchPolicy : std::uint8_t {
     return stripped_tail + "<think></think>" + clean_answer + "<|im_end|>\n";
 }
 
+// Reconstructs the post-rewrite clean turn continuation for Muse Glimmer 1.5's ATEM message
+// format starting right after the prompt's trailing `<|start|>assistant`.
+// A Muse assistant turn emits one or more messages separated by `<|start|>assistant`:
+//   ` to=self<|message|>...reasoning...<|eom|>` (stripped by Coding Agents on the next turn)
+//   ` to=<tool|user|commentary><|message|>...<|eom| or <|eot|>` (retained on the next turn)
+// Returns empty string when no `to=self` reasoning message was stripped or no visible/tool
+// message remains.
+[[nodiscard]] inline std::string
+build_muse_specstitch_clean_turn_text(std::string_view generated_text) {
+    constexpr std::string_view kStartAssistant = "<|start|>assistant";
+    constexpr std::string_view kMessage        = "<|message|>";
+
+    const auto is_self_message = [&](std::string_view msg) -> bool {
+        const std::size_t hdr_end = msg.find(kMessage);
+        if (hdr_end == std::string_view::npos) { return false; }
+        std::string_view hdr = msg.substr(0, hdr_end);
+        while (!hdr.empty() && (hdr.front() == ' ' || hdr.front() == '\t' || hdr.front() == '\n' ||
+                                hdr.front() == '\r')) {
+            hdr.remove_prefix(1);
+        }
+        while (!hdr.empty() && (hdr.back() == ' ' || hdr.back() == '\t' || hdr.back() == '\n' ||
+                                hdr.back() == '\r')) {
+            hdr.remove_suffix(1);
+        }
+        return hdr == "to=self";
+    };
+
+    bool stripped_any = false;
+    std::string out;
+    out.reserve(generated_text.size());
+
+    std::size_t pos = 0;
+    while (pos <= generated_text.size()) {
+        const std::size_t next = generated_text.find(kStartAssistant, pos);
+        const std::string_view seg =
+            next == std::string_view::npos ? generated_text.substr(pos)
+                                           : generated_text.substr(pos, next - pos);
+        if (!seg.empty()) {
+            if (is_self_message(seg)) {
+                stripped_any = true;
+            } else {
+                if (!out.empty()) { out.append(kStartAssistant); }
+                out.append(seg);
+            }
+        }
+        if (next == std::string_view::npos) { break; }
+        pos = next + kStartAssistant.size();
+    }
+    if (!stripped_any || out.empty()) { return {}; }
+    return out;
+}
+
 // Concurrency-aware auto-gating for SpecStitch (symmetric with C=1 MTP gating):
 // Background tool-gap stitching targets low-concurrency interactive turns (C=1..2). Under
 // saturated multi-request concurrency (>=2 other active requests or queued ingress waiting),

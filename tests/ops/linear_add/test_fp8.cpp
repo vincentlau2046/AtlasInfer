@@ -1,8 +1,11 @@
+#include "ops/common/device_route.h"
+#include "ops/common/device_tier.h"
 #include "core/qtype.h"
 #include "core/weight.h"
 #include "ninfer/ops/linear_add.h"
 #include "core/device_launch.h"
 
+#include "ops/linear/sm70/sm70_project.h"
 #include "ops/op_tester.h"
 #include "ops/quantized_weight.h"
 
@@ -18,8 +21,9 @@
 #include <vector>
 
 // The A8 workspace contracts describe the parts that run FP8 A8 (its TMA split-K partials are
-// sized there); an sm_8x build never admits A8 and does not carry those schedules.
-#if defined(NINFER_SM8X_COMPAT) && !defined(NINFER_SM120_FP8)
+// sized there); a build without the 120a block-scaled and the sm_89 plain-E4M3 code never admits
+// A8 and does not carry those schedules.
+#if defined(NINFER_SM8X_COMPAT) && !defined(NINFER_SM120_FP8) && !defined(NINFER_SM89_FP8)
 constexpr bool kA8Executable = false;
 #else
 constexpr bool kA8Executable = true;
@@ -319,8 +323,12 @@ int run_shape(std::int32_t n, std::int32_t k, std::int32_t first_a8, std::uint32
         QType::FP8_E4M3FN_ROW_BF16, n, k, ops::LinearPolicy::AllowA8, 1, 1024);
     const std::size_t exact_1024 = ops::linear_add_workspace_capacity_bytes(
         QType::FP8_E4M3FN_ROW_BF16, n, k, ops::LinearPolicy::AllowA8, 1024, 1024);
-    if (kA8Executable && (a16_interval != 0 || pre_boundary != 0 || hot_interval != exact_48 ||
-                          through_1024 != exact_1024 || exact_1024 <= exact_48)) {
+    // A card whose FP16 routes take FP8 holds their workspace too (ops/linear/sm70).
+    if (kA8Executable &&
+        ops::detail::sm70::band(QType::FP8_E4M3FN_ROW_BF16, ops::detail::sm70::Product::Add)
+                .first <= 0 &&
+        (a16_interval != 0 || pre_boundary != 0 || hot_interval != exact_48 ||
+         through_1024 != exact_1024 || exact_1024 <= exact_48)) {
         std::cerr << "FP8 linear_add [" << n << ',' << k
                   << "]: workspace interval contract mismatch\n";
         ++failures;
@@ -344,6 +352,11 @@ int main(int argc, char** argv) {
     failures += run_shape(5120, 6144, 17, 861U, wide_only);
     failures += run_shape(5120, 17408, 20, 863U, wide_only);
     if (!wide_only) {
+        if (ninfer::ops::current_device_fp8_mma()) {
+            ninfer::ops::DeviceRouteForce force("fp8_a8/add/5120x6144",
+                ninfer::ops::current_device_blackwell() ? "tiled" : "default");
+            failures += run_shape(5120, 6144, 17, 883U, false);
+        }
         failures += run_shape(5120, 6144, 17, 877U, false, true);
         failures += run_shape(5120, 17408, 20, 881U, false, true);
     }

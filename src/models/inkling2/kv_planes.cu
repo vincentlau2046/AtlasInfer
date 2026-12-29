@@ -1,3 +1,4 @@
+#include "ops/kv_cache/row128_rotate.h"
 // Inkling 2's quantized KV planes: kv_store (kernels.h, kv_planes.h). One warp encodes one row of
 // one head; the codings are the engine's D128 variants of its KV codecs (kv_codec.cuh).
 
@@ -23,8 +24,10 @@ void check_launch(const char* what) {
     }
 }
 
+// `scratch`: the warp's 128 floats of shared memory, which Nvfp4G16's encoder uses.
 template <KvCoding C>
-__device__ __forceinline__ void kv_store_row(const KvStoreArgs& a, int unit, int warp, int lane) {
+__device__ __forceinline__ void kv_store_row(const KvStoreArgs& a, int unit, int lane,
+                                             float* scratch) {
     const int head = unit % a.heads;
     const int r    = unit / a.heads;
     const int slot = physical(a.rows, r);
@@ -33,19 +36,25 @@ __device__ __forceinline__ void kv_store_row(const KvStoreArgs& a, int unit, int
     float x[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) { x[i] = __half2float(src[lane + 32 * i]); }
-    std::uint8_t* codes  = a.dst.codes + sequence * a.dst.code_seq + head * a.dst.code_head +
-                          std::int64_t(slot) * a.dst.code_row;
-    std::uint8_t* scales = a.dst.scales + sequence * a.dst.scale_seq + head * a.dst.scale_head +
-                           std::int64_t(slot) * a.dst.scale_row;
-    kv::encode_row<C>(x, codes, scales, lane);
+    // Paged planes address through the block table; dense planes take the same
+    // kv_plane_offset with the block-table strides, which falls back to the dense
+    // addressing when the view is not paged.
+    std::uint8_t* codes  = a.dst.codes + kv_plane_offset(a.dst, sequence, head, slot,
+                                                         a.dst.code_seq, a.dst.code_head,
+                                                         a.dst.code_row, a.dst.code_page);
+    std::uint8_t* scales = a.dst.scales + kv_plane_offset(a.dst, sequence, head, slot,
+                                                          a.dst.scale_seq, a.dst.scale_head,
+                                                          a.dst.scale_row, a.dst.scale_page);
+    kv::encode_row<C>(x, codes, scales, lane, scratch);
 }
 
 template <KvCoding C>
 __launch_bounds__(kWarps * 32) __global__ void kv_store_kernel(KvStoreArgs a) {
+    __shared__ float scratch[C == KvCoding::Nvfp4G16 ? kWarps : 1][kKvRowDims];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int unit = blockIdx.x * kWarps + warp;
     if (unit >= a.rows_count * a.heads) { return; }
-    kv_store_row<C>(a, unit, warp, lane);
+    kv_store_row<C>(a, unit, lane, scratch[C == KvCoding::Nvfp4G16 ? warp : 0]);
 }
 
 // The key and value stores of one visit in one launch: plane 0 encodes with CK, plane 1 with CV
@@ -59,15 +68,22 @@ __launch_bounds__(kWarps * 32) __global__ void kv_store_pair_kernel(KvStoreArgs 
     const int unit = blockIdx.x * kWarps + warp;
     if (unit >= a.rows_count * a.heads) { return; }
     if (value) {
-        kv_store_row<CV>(a, unit, warp, lane);
+        kv_store_row<CV>(a, unit, lane, nullptr);
     } else {
-        kv_store_row<CK>(a, unit, warp, lane);
+        kv_store_row<CK>(a, unit, lane, nullptr);
     }
 }
 
 } // namespace
 
 void kv_store(const KvStoreArgs& args, cudaStream_t stream) {
+    if (args.dst.hadamard || args.dst.center) {
+        ops::kv128::store_transformed(args.dst,
+            {args.src, args.src_head_stride, args.rows_count, args.heads,
+             args.rows.chunk ? nullptr : args.rows.positions, args.rows.first,
+             args.rows.sequences, args.rows.sequence}, stream);
+        return;
+    }
     const int units = args.rows_count * args.heads;
     if (units <= 0) { return; }
     const dim3 grid((units + kWarps - 1) / kWarps), block(kWarps * 32);
@@ -76,6 +92,12 @@ void kv_store(const KvStoreArgs& args, cudaStream_t stream) {
     case KvCoding::Int4G32: kv_store_kernel<KvCoding::Int4G32><<<grid, block, 0, stream>>>(args); break;
     case KvCoding::Lloyd4: kv_store_kernel<KvCoding::Lloyd4><<<grid, block, 0, stream>>>(args); break;
     case KvCoding::Mxfp8: kv_store_kernel<KvCoding::Mxfp8><<<grid, block, 0, stream>>>(args); break;
+    case KvCoding::Fp8Row: kv_store_kernel<KvCoding::Fp8Row><<<grid, block, 0, stream>>>(args); break;
+    case KvCoding::Nvfp4G16:
+        kv_store_kernel<KvCoding::Nvfp4G16><<<grid, block, 0, stream>>>(args);
+        break;
+    case KvCoding::Int4E8: kv_store_kernel<KvCoding::Int4E8><<<grid, block, 0, stream>>>(args); break;
+    case KvCoding::RootE8: kv_store_kernel<KvCoding::RootE8><<<grid, block, 0, stream>>>(args); break;
     default: throw std::invalid_argument("inkling2 kv_store: not an Inkling 2 plane coding");
     }
     check_launch("kv_store");
@@ -90,7 +112,7 @@ void kv_store_pair(const KvStoreArgs& key, const KvStoreArgs& value, cudaStream_
     const auto fuses = [](KvCoding c) {
         return c == KvCoding::Int8G64 || c == KvCoding::Int4G32;
     };
-    if (units_k != units_v || units_k <= 0 || key.dst.coding == KvCoding::F16 ||
+    if (key.dst.hadamard || units_k != units_v || units_k <= 0 || key.dst.coding == KvCoding::F16 ||
         value.dst.coding == KvCoding::F16 || !fuses(key.dst.coding) || !fuses(value.dst.coding)) {
         kv_store(key, stream);
         kv_store(value, stream);

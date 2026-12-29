@@ -108,6 +108,13 @@ int test_cli_contract() {
     failures += expect(parsed.prefill_chunk == 128, "prefill chunk");
     failures += expect(parsed.kv_cache == ninfer::KvCacheStorage::Int8Group64, "INT8 KV");
     failures += expect(parsed.speculative.draft_tokens == 5, "MTP window");
+    const auto dmtp = parse_for_test({"ninfer_bench", "--weights", "model.ninfer", "--spec",
+                                      "dmtp", "--draft-model", "d.ninfer"});
+    failures += expect(dmtp.speculative.backend == ninfer::SpeculativeBackend::DMtp &&
+                           dmtp.speculative.draft_model == "d.ninfer" &&
+                           dmtp.speculative.draft_tokens == 7 &&
+                           dmtp.speculative.ngram_draft_tokens == 0,
+                       "DMTP drafts one MTP token and six continuations without copy proposals");
     failures += expect(parsed.speculative.proposal_head == ninfer::ProposalHead::Optimized,
                        "optimized proposal head");
     failures += expect(parsed.device == 1 && parsed.cuda_graph_mode == ninfer::CudaGraphMode::Off,
@@ -227,6 +234,10 @@ int test_cli_contract() {
                 {"ninfer_bench", "--weights", "model.ninfer", "--prefill-chunk", "129"});
         },
         "misaligned prefill chunk");
+    const auto centered = parse_for_test({"ninfer_bench", "--weights", "model.ninfer",
+                                          "--kv-dtype", "fp8", "--kv-center", "kv"});
+    failures += expect(centered.kv_transforms.keys() && centered.kv_transforms.values(),
+                       "FP8 centering");
     const qb::BenchOptions fp8 =
         parse_for_test({"ninfer_bench", "--weights", "model.ninfer", "--kv-dtype", "fp8"});
     failures += expect(fp8.kv_cache == ninfer::KvCacheStorage::Fp8E4M3Row256, "FP8 KV");

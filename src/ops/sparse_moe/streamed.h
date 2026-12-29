@@ -11,11 +11,12 @@ namespace ninfer::ops::detail {
 // down ...][256] per layer. One delivery call per slice: below the prefill frontier the Small-T
 // arithmetic runs the cached pairs while the rest arrive, then the missing ones; at and above it
 // the grouped prefill waits for the whole slice's experts (one call per bounded native slice).
-inline constexpr std::int32_t kSparseMoeStreamPairs = 8 * kSparseMoePrefillSliceMax;
+// The delivery needs top * kSparseMoePrefillSliceMax pairs.
 
 // Whether a streamed call of `tokens` columns runs the grouped prefill: from the codec's prefill
 // frontier on, except a call of up to kSparseMoeStreamSmallTMax columns with `small_t_wide` (a
-// decode or verification call of Q4, Q5, Q6 or Q8 experts the delivery can miss), which runs the
+// decode or verification call, or a short prompt the CPU shares, of Q4, Q5, Q6 or Q8 experts the
+// delivery can miss), which runs the
 // Small-T arithmetic so its cached pairs need not wait for its misses and the CPU can take a
 // share. Such a call rounds as Small-T does, not as the resident experts' prefill route at the
 // same width.
@@ -24,7 +25,7 @@ inline constexpr std::int32_t kSparseMoeStreamPairs = 8 * kSparseMoePrefillSlice
 // Workspace of one streamed call of `tokens` columns.
 [[nodiscard]] std::size_t sparse_moe_stream_workspace_bytes(std::int32_t tokens, QType routed_gate_up,
                                                             QType routed_down,
-                                                            bool small_t_wide = false);
+                                                            bool small_t_wide = false, int top = 8);
 // `route_bias` above 0: the routers' bias toward the experts the delivery holds
 // (ExpertDelivery::route_bias, core/expert_route_bias.h). `small_t_wide`:
 // sparse_moe_stream_uses_prefill.
@@ -39,7 +40,10 @@ void sparse_moe_stream_prefill(const Tensor& x, const SparseMoeWeights& weights,
 
 void sparse_moe_stream_route(const Tensor& x, const Weight& router,
                               const SparseMoeSmallTWorkspace& workspace, cudaStream_t stream,
-                              const ExpertRouteBias& held = {});
+                              const ExpertRouteBias& held = {}, int top = 8,
+                              bool normalize_trained = false);
+// Loads the Small-T router kernels of calls of 1 to `columns` tokens, one a width.
+void sparse_moe_load_route_modules(std::int32_t columns);
 void sparse_moe_stream_decode_route(const Tensor& x, const Weight& router,
                                      const SparseMoeSmallTWorkspace& workspace,
                                      cudaStream_t stream, const ExpertRouteBias& held = {});
@@ -52,8 +56,8 @@ void sparse_moe_stream_experts(const Tensor& x, const SparseMoeWeights& weights,
 // when *cpu is nonzero) into their pairs' slots of `products`.
 void sparse_moe_stream_place(const std::int32_t* ids, const std::int32_t* cached,
                              const std::int32_t* missing, const std::int32_t* cpu,
-                             const void* rows, std::int32_t pairs, float* products,
+                             const void* rows, std::int32_t pairs, int top, float* products,
                              cudaStream_t stream);
-void sparse_moe_stream_merge(const float* products, Tensor& destination, cudaStream_t stream);
+void sparse_moe_stream_merge(const float* products, int top, Tensor& destination, cudaStream_t stream);
 
 } // namespace ninfer::ops::detail

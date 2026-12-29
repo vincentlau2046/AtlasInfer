@@ -1,0 +1,83 @@
+# Meta Muse Glimmer 1.5 30B NVFP4 容器验证记录
+
+2026-12-29，Ubuntu 26.04.1 x86_64，单卡 NVIDIA GeForce RTX 5090 D 32 GB，驱动 615.71.09，Docker 29.1.3，NVIDIA Container Toolkit 1.20.1。离线构建 `sm_120a` 统一镜像（`./scripts/build-image.sh --offline`），容器内存硬限 `--memory=24g --memory-swap=24g`，所有缓存目录均位于真实 NVMe SSD 文件系统（非 tmpfs）。模型权重：`Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer`（19,305,465,860 字节，SHA-256 `8233f24ad7c3e6c3572f78cb4946a2f8f8c2b12426ab5721e39ef08fc0de86da`）。仅复核此单卡 Linux 平台，未测 Windows、多 GPU、其他 GPU 架构或长时间烤机。
+
+## 1. 交付物与离线加载演练（v0.2.17）
+
+| 交付物 | 值 |
+|---|---|
+| 统一镜像标签 | `atlasinfer:0.2.17-sm120a` |
+| 本地 OCI 镜像摘要（ID） | `sha256:1ab9de471a20e953be86b46fb4f7de1270a8876af73a89fb12012cb8c0659075` |
+| `docker save` 离线归档大小 | `560 MiB`（展开镜像 `1.48 GB`） |
+| `docker save` 归档 SHA-256 | `ff26f769080087c5a48ed470d5a3d2c682217d6988ffcc282560ee47a9bf3c72` |
+
+已在本机完成离线交付闭环：`docker save` → `sha256sum` → `docker rmi` → `docker load` → 核对镜像 ID 字节一致 → 直接基于重载镜像验证 `scripts/muse-glimmer-1.5.sh` 与 `scripts/qwen4-35b.sh`。
+
+## 2. 单元测试与接口验收
+
+- **C++ / GPU 单元测试（RTX 5090 D 实跑 10/10 全部通过，0 跳过）**：`atlas_host_weight_evictor_test`、`atlas_quartet_tier_planner_test`、`atlas_qwen4_vram_prefix_tree_test`、`atlas_tool_loop_guard_test`、`atlas_specstitch_clean_turn_test`（含 3 项新增 Muse ATEM `to=self` 清洗单测）、`atlas_storage_io_telemetry_test`、`ninfer_context_image_store_test`、`ninfer_serve_options_test`、`ninfer_muse_frontend_test`、`ninfer_muse_kernels_test`（覆盖 SWA-2048 滑窗环、Global-NoPE、Paired INT8、K8V4、NVFP4、FP8、MXFP8、SwiGLU、softcap、fractional Q4）。
+- **Python 契约测试（9/9 通过）**：`tests/atlas/test_release_profile.py` 与 `tests/atlas/test_gateway_bootstrap.py`（覆盖 `qwen4-35b.sh` 4 档位、`muse-glimmer-1.5.sh` 4 档位 + `ATLASINFER_VISION=1`、`atlasfabric.py` 双模型自动检测与不变量检查）。
+- **协议与工具调用冒烟**：`scripts/atlasfabric.py direct` 在 `balanced`、`desktop`、`exact` 档位下均通过全部 5 项检查（OpenAI `/v1/chat/completions` 与 Anthropic `/v1/messages` 流式/非流式 + `/v1/status` 不变量）。ATEM 原生工具调用实测返回合法 `read_file` JSON 参数与独立 `reasoning_content`（`reasoning_tokens=25`，TTFT `120.44 ms`）。
+
+## 3. 本地精度 × 吞吐平衡矩阵（`atlasinfer-perplexity`）
+
+测试语料：45,603 字节真实 C++ 头文件与技术文档拼接语料（13,227 scored tokens，context 4096 / stride 2048，6 windows），单卡 RTX 5090 D（24 GiB 容器）：
+
+| 配置档位 | 权重 / KV 路径 | Mean NLL | Perplexity | ΔPPL vs `exact` | 打分吞吐（tok/s） |
+|---|---|---:|---:|---:|---:|
+| `exact`（基线） | `--nvfp4-w4a16` + `bf16` (FP16) | 1.531868 | **4.626810** | 0.00% | 1,801.6 |
+| `w4a4-bf16` | 原生 NVFP4 W4A4 + `bf16` (FP16) | 1.534272 | 4.637950 | +0.24% | 4,437.4 (2.46×) |
+| `w4a4-k8v4`（`longctx` 默认） | 原生 NVFP4 W4A4 + `k8v4` | 1.535754 | **4.644825** | **+0.39%** | 4,440.6 (2.46×) |
+| `w4a4-int8`（`balanced`/`desktop` 默认） | 原生 NVFP4 W4A4 + `int8` | 1.539428 | 4.661923 | +0.76% | 4,440.5 (2.46×) |
+| `w4a4-nvfp4` | 原生 NVFP4 W4A4 + `nvfp4` | 1.541966 | 4.673768 | +1.01% | 4,440.4 (2.46×) |
+
+结论：原生 Blackwell NVFP4 W4A4 相比 W4A16 提供 **2.46×** 预填打分提速且 PPL 仅增 **+0.24%**；`int8` 与 `k8v4` KV 在减半以上 KV 显存的同时将 ΔPPL 控制在 **+0.39%～+0.76%**。
+
+## 4. AtlasInfer 创新迁移消融与各档位实测
+
+### 4.1 零影子页缓存加载（`--host-weight-policy keep` vs `evict`）
+
+| 策略 | 权重加载后 `host_weight_shadow_mib` | `cgroup_file_mib` | `swap_delta_mib` | 显存占用（MiB） | 显存 KV 池（tokens） |
+|---|---:|---:|---:|---:|---:|
+| `--host-weight-policy keep` | 115.80 | 198.04 | 0.0 | 25,927 | 524,288 (8×64K) |
+| `--host-weight-policy evict`（默认） | **0.00** | 157.20 | **0.0** | 25,967 | 524,288 (8×64K) |
+
+### 4.2 Muse ATEM `to=self` Tool-Gap SpecStitch 消融（`balanced` 关 vs `desktop` 开）
+
+5 轮真实 C++ 代码审查多轮工具调用会话（首轮 ~7,000 tokens 系统前缀，每轮开启思考并声明 `run_grep` 工具，工具执行间隙 1.5 s，客户端按真实 Coding Agent 规范在下轮剔除上轮内部思考）：
+
+| 轮次 | `balanced`（关）cached / prompt | `balanced` TTFT (ms) | `desktop`（开）cached / prompt | `desktop` TTFT (ms) | TTFT 降幅 |
+|---:|---:|---:|---:|---:|---:|
+| Turn 1（冷启动） | 0 / 6,998 | 786.76 | 0 / 6,998 | 792.20 | — |
+| Turn 2 | 6,995 / 7,122 | 58.22 | **7,070** / 7,122 | **36.79** | **-36.8%** |
+| Turn 3（上轮无 `to=self` 工具链） | 7,122 / 7,224 | 62.95 | 7,122 / 7,224 | 62.26 | -1.1% |
+| Turn 4 | 7,221 / 7,357 | 77.29 | **7,312** / 7,364 | **55.70** | **-27.9%** |
+| Turn 5 | 7,357 / 7,486 | 69.84 | **7,452** / 7,500 | **57.66** | **-17.4%** |
+
+`desktop` 档位 Prometheus 遥测实测：`atlas_specstitch_queued_total = 3`、`atlas_specstitch_completed_total = 3`、`atlas_specstitch_hits_total = 3`（**100% 命中，0 失配，0 抢占**）。
+
+### 4.3 吞吐、推测解码与全档位实测
+
+| 场景 / 档位 | 并发 | 请求数 | 耗时（s） | 吞吐（tok/s） | 首内容 P50 (ms) | 首内容 P95 (ms) | 最大间隔 (ms) | ≥1s 卡顿 | 显存（MiB） | 停机（s） |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `balanced`（DFlash2-7 + 8-gram）共享前缀 | C=1 | 3 | 2.63 | **182.69** | **71.92** | 140.59 | **14.90** | **0** | 25,968 | — |
+| `--spec none`（无推测解码）共享前缀 | C=1 | 3 | 5.03 | 95.49 | 83.23 | 145.98 | 11.11 | 0 | — | — |
+| `exact`（W4A16 + BF16 + gemv-order）共享前缀 | C=1 | 3 | 4.08 | 117.77 | 134.91 | 296.99 | 25.07 | **0** | 20,642 | 0.70 |
+| `balanced` 3 波共享前缀 | C=8 | 24 | 12.60 | **304.67** | 2,688.75 | 2,734.10 | 2,072.02 | 1 | 25,968 | — |
+| `balanced` 74 轮编码轨迹（修复前 per-4MiB `fdatasync`） | C=8 | 74 | 52.82 | 85.04 | 3,033.88 | 8,520.70 | 5,335.69 | 19 | 26,021 | 6.94 |
+| `balanced` 74 轮编码轨迹（最终 `sync_file_range`） | C=8 | 74 | 35.21 | **124.62** | **2,150.32** | **5,531.71** | **2,294.22** | 8 | 26,031 | 5.09 |
+| `--spec none` 74 轮编码轨迹（修复前基线） | C=8 | 74 | 54.87 | 80.03 | 3,534.14 | 7,717.88 | 5,737.43 | 3 | — | 11.92 |
+
+- **DFlash2-7 + 8-gram 增益**：单流共享前缀提升 **1.91×**（`182.69 vs 95.49 tok/s`）。
+- **`longctx`（128K `k8v4`，C=4）**：显存 `24,492 MiB / 32,607 MiB`，KV 池 `524,288` tokens（4×128K），15,431-token 大海捞针实测精确召回 `ATLAS-MUSE-94721-BLACKWELL`（TTFT `1,699.02 ms`，停机 `1.98 s`）。
+- **多模态视觉（`ATLASINFER_VISION=1`，`--vision-residency overlay`）**：显存 `26,236 MiB / 32,607 MiB`（仅比纯文本 `balanced` 多 268 MiB），实测 64×64 纯红 PNG Data URL 准确输出 `Red`（TTFT `2,194.64 ms`，停机 `0.73 s`）。
+- **运行期稳定性**：全量实测未出现非有限 logits 或不变式异常崩溃；`restore_write_overlaps = 0`（读让路机制有效工作），`swap_delta_mib = 0.0`。
+
+## 5. 排查修复记录与诚实已知局限
+
+1. **已定位并修复的问题**：
+   - `exact` 档位初版将 `--draft-gemv-order` 与 `--max-concurrency 4` 混配导致启动拒绝，已修正为 `--max-concurrency 1` 并通过实测。
+   - 初版合入上游 `write_ahead()` 后，后台写盘每 4 MiB 块执行一次 `::fdatasync()` 引发 NVMe 硬件 FLUSH 栅栏拥塞，导致 Qwen4-35B 8 路 74 轮由 187.81 跌至 126.72 tok/s、Muse 1.5 跌至 85.04 tok/s；改为 `sync_file_range(SYNC_FILE_RANGE_WRITE)` + 文件结束前单次 `WAIT_AFTER` 与 `POSIX_FADV_DONTNEED` 后，Qwen4 恢复并升至 **193.06 tok/s**，Muse 1.5 提升 **+46.5%** 至 **124.62 tok/s**，Cgroup 文件页缓存降至 `75.69 MiB`。
+2. **已知短板（已排入 v0.2.18 压测诊断与 v0.2.19 闭环优化）**：
+   - 在 `C=8` 74 轮高换出编码轨迹下，Muse 1.5 单份快照含 39 层 F16 SWA 环与 13 层全局 KV，在 2 GiB 主机缓存上限下仍产生 `139` 次异步溢写与 `127` 次同步等待（`spill_sync_wait_ms_max = 1,247 ms`，`8` 次 `≥1 s` 卡顿，`storage_io_status = degraded_spill_wait`）。
+   - `v0.2.17` 尚未测试跨 `C1/C2/C4/C6/C8` 的 512K 聚合长上下文高并发稳定性与退化曲线；该矩阵已排入 `v0.2.18`（专项压测与短板诊断）及 `v0.2.19`（定向优化闭环）。

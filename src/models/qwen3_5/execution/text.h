@@ -14,6 +14,7 @@
 #include "ninfer/ops/softmax_attention_envelope.h"
 #include "ninfer/ops/sparse_moe.h"
 #include "models/qwen3_5/state/decoder_state.h"
+#include "models/qwen3_5/state/kv_prompt_pages.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/program/round_buffers.h"
 #include "models/qwen3_5/execution/rotation.h"
@@ -65,8 +66,15 @@ struct PrefillChunkResult {
     bool finalized                 = false;
     // The chunk wrote the states of the in-pass taps (TextContext::set_gdn_taps).
     bool tapped = false;
+    // The chunks the call ran, and the last one's tokens, whose hidden states prefill_hidden holds.
+    std::uint32_t chunks            = 0;
+    std::uint32_t last_chunk_tokens = 0;
     runtime::ExecutionTiming timing;
 };
+
+// Asked before each further chunk of a prompt call that overlaps pipeline stages, with the tokens
+// of the call's chunks every stage has finished: whether the call takes another chunk.
+using PromptProceed = std::function<bool(std::uint32_t completed_tokens)>;
 
 struct DFlashFeatureSink {
     static constexpr bool enabled = true;
@@ -81,6 +89,10 @@ struct DFlashFeatureSink {
     std::int32_t batch_size           = 0;
     std::span<const std::uint32_t> layers;
     PrefillConsumer consume_prefill;
+    // One pair of prefill buffers for each chunk that may be in flight across pipeline stages;
+    // `features` and `positions` are the current chunk's.
+    std::span<Tensor> feature_buffers;
+    std::span<Tensor> position_buffers;
     std::uint32_t captured_mask = 0;
     std::int32_t active_tokens  = 0;
 
@@ -88,6 +100,7 @@ struct DFlashFeatureSink {
     void capture_layer(int layer, const Tensor& value, cudaStream_t stream);
     void capture_positions(const Tensor& source, cudaStream_t stream);
     void consume_prefill_chunk(std::int32_t tokens, bool rewrite_checkpoint);
+    void use_prefill_buffers(std::size_t chunk);
 };
 
 class VisionPrefillSession;
@@ -117,6 +130,8 @@ struct PrefillSegment {
     // Negative for a branch block: its GDN state goes to a transient buffer per layer and is not
     // kept, and its K/V rows past the prompt frontier are scratch the next block overwrites.
     std::int32_t state_destination_slot = 0;
+    // The lane's write slot, which holds a sealed cache's edge rows (PagedKVBatchLayerView::edges).
+    std::int32_t state_edge_slot        = 0;
     SegmentOutput output                = SegmentOutput::Sample;
     // The device sampling record; Read takes its logprob adjustments from it, None ignores it.
     const ops::SamplingConfig* sampling = nullptr;
@@ -200,6 +215,13 @@ public:
         mtp_attention_window_ = window;
     }
 
+    // The part of the cache a sequence batch's text attention reads; null reads it whole.
+    void set_kv_recall(const KvRecallView* recall) noexcept { recall_ = recall; }
+
+    // The host pages of a prompt pass that its full-attention layers read through device memory;
+    // null reads every page where it lies.
+    void set_prompt_pages(const KvPromptPages* pages) noexcept { prompt_pages_ = pages; }
+
     // Present when the model is split over several devices; see StageRuntime.
     void set_stage_runtime(StageRuntime* runtime) noexcept { stage_runtime_ = runtime; }
 
@@ -225,6 +247,15 @@ public:
     // byte stays as the whole layer writes it. A caller that reads prefill_hidden after such a
     // chunk (causal scoring, forced tokens) leaves it off.
     void set_last_layer_kv_only(bool allowed) noexcept { last_layer_kv_only_allowed_ = allowed; }
+
+    // The position that the pieces of a wide prompt chunk (NativeExpertRuntime::prompt_piece) are
+    // counted from, at or before the call's first: a step cut at a split keeps the piece ends of a
+    // whole one, so the layers make the same calls. The call's own first position by default.
+    void set_piece_origin(std::uint32_t position) noexcept { piece_origin_ = position; }
+
+    // Lets the next prefill call run chunk after chunk across pipeline stages, overlapping them,
+    // while `proceed` allows it. Without stages, or for an empty function, a call runs one chunk.
+    void set_prompt_proceed(PromptProceed proceed) { prompt_proceed_ = std::move(proceed); }
 
     // Exact prefix-cache taps inside the next chunk, in frontier order, without splitting the
     // pass: each Gated DeltaNet layer runs its convolution and recurrence up to each frontier into
@@ -255,14 +286,16 @@ public:
 
     [[nodiscard]] int proposal_head_n() const noexcept { return proposal_head_n_; }
 
+    // `rope_delta`: a token's rotary position less its index, zero but behind images and videos.
     [[nodiscard]] PrefillChunkResult prefill_chunk(std::span<const int> full_ids,
                                                    std::uint32_t begin,
                                                    std::uint32_t nominal_length,
-                                                   bool finalize_at_end);
+                                                   std::int32_t rope_delta, bool finalize_at_end);
     [[nodiscard]] PrefillChunkResult prefill_chunk(std::span<const int> full_ids,
                                                    std::uint32_t begin,
                                                    std::uint32_t nominal_length,
-                                                   bool finalize_at_end, DFlashFeatureSink& sink);
+                                                   std::int32_t rope_delta, bool finalize_at_end,
+                                                   DFlashFeatureSink& sink);
     [[nodiscard]] PrefillChunkResult
     prefill_chunk(const qwen3_5::PreparedPromptData& input, std::uint32_t begin,
                   std::uint32_t nominal_length, VisionPrefillSession& vision, bool finalize_at_end);
@@ -292,11 +325,13 @@ public:
     void target_verify_batch(const Tensor& ids, const Tensor& cache_positions,
                              const Tensor& rope_positions, const Tensor& valid_columns,
                              const Tensor& kv_table_rows, const Tensor& linear_state_source_slots,
+                             const Tensor& linear_state_destination_slots,
                              ops::CausalAttentionExecutionEnvelope envelope, Tensor& hidden,
                              Tensor& logits, Tensor& target_tokens);
     void target_verify_batch(const Tensor& ids, const Tensor& cache_positions,
                              const Tensor& rope_positions, const Tensor& valid_columns,
                              const Tensor& kv_table_rows, const Tensor& linear_state_source_slots,
+                             const Tensor& linear_state_destination_slots,
                              ops::CausalAttentionExecutionEnvelope envelope, Tensor& hidden,
                              Tensor& logits, Tensor& target_tokens, DFlashFeatureSink& sink);
     // `draft_hidden`: `hidden` is the MTP head's own output of the step before (a draft chain),
@@ -401,6 +436,12 @@ private:
     // sees all of its layers on rank 0; a later stage's tapped outputs cross after the residual.
     template <class Tap>
     void run_staged(Tensor& x, Phase phase, Tap& tap);
+    // Its two halves: every stage's work, up to the last stage's send, and what rank 0 receives.
+    // `returns` is false when nobody reads the residual. The links' slot joins them.
+    template <class Tap>
+    [[nodiscard]] std::uint32_t issue_stages(Tensor& x, Phase phase, Tap& tap, bool returns);
+    template <class Tap>
+    void collect_stages(Tensor& x, Tap& tap, std::uint32_t slot, bool returns);
     // The whole layer stack with every rank running its share of each layer; the residual ends on
     // rank 0 as on one device.
     template <class Tap>
@@ -437,6 +478,7 @@ private:
                                   const Tensor& rope_positions, const Tensor& valid_columns,
                                   const Tensor& kv_table_rows,
                                   const Tensor& linear_state_source_slots,
+                                  const Tensor& linear_state_destination_slots,
                                   ops::CausalAttentionExecutionEnvelope envelope, Tensor& hidden,
                                   Tensor& logits, Tensor& target_tokens, Tap& tap);
 
@@ -491,7 +533,8 @@ private:
 
     struct TextPrefill {
         std::span<const int> token_ids;
-        std::uint32_t begin = 0;
+        std::uint32_t begin     = 0;
+        std::int32_t rope_delta = 0;
     };
 
     template <class Tap>
@@ -509,6 +552,7 @@ private:
         ops::CausalAttentionExecutionEnvelope envelope;
         std::int32_t state_source_slot      = 0;
         std::int32_t state_destination_slot = 0;
+        std::int32_t state_edge_slot        = 0;
     };
 
     DeviceContext& ctx_;
@@ -526,6 +570,9 @@ private:
     qwen3_5::RoundState& io_;
     Tensor& prefill_hidden_;
     std::uint32_t prefill_chunk_;
+    // The running prompt chunk's first position, and where its pieces are counted from.
+    std::uint32_t chunk_begin_  = 0;
+    std::uint32_t piece_origin_ = 0;
     bool fast_prefill_kernel_ = false;
     std::uint32_t text_kv_base_;
     const Tensor* active_cache_positions_                                          = nullptr;
@@ -544,8 +591,38 @@ private:
     // from.
     const Tensor* active_column_rows_                                              = nullptr;
     // A later pipeline stage's or tensor-parallel rank's copy of RoundState::loop_lane_omega.
-    const Tensor* active_loop_lane_omega_                                          = nullptr;
-    std::int32_t rope_delta_                                                       = 0;
+    const Tensor* active_loop_lane_omega_ = nullptr;
+
+    // Columns of a prompt chunk that a layer takes in one call (prompt_pieces): their positions,
+    // the keys they see, the state they continue and the in-pass taps among them.
+    struct PromptPiece {
+        std::int32_t column  = 0;
+        std::int32_t columns = 0;
+        Tensor positions;
+        Tensor rope_positions;
+        ops::CausalAttentionExecutionEnvelope envelope{};
+        std::int32_t state_source_slot      = 0;
+        std::int32_t state_destination_slot = 0;
+        std::array<GdnTap, kMaximumGdnTaps> taps{};
+        std::array<std::int32_t, kMaximumGdnTaps> tap_columns{};
+        std::size_t tap_count = 0;
+        // Those before the piece's end. The state at one that ends the piece is the piece's own,
+        // written to the tap's slot, from which the next piece continues.
+        std::size_t inner_taps = 0;
+        // Nothing reads the piece's final hidden states: the last layer appends its K/V rows only.
+        bool kv_only = false;
+    };
+
+    // The piece ends of a wide prompt chunk; of width 0 where the layers take a chunk whole.
+    [[nodiscard]] runtime::prefix_cache::PieceGrid piece_grid() const noexcept;
+    // The columns a layer takes of a prompt chunk in one call from its column `column` on.
+    [[nodiscard]] std::int32_t piece_columns(std::int32_t column, std::int32_t columns) const;
+    // The pieces of a chunk of `columns` columns, none where the layers take it whole; media
+    // positions are copied into the workspace's current scope.
+    [[nodiscard]] std::vector<PromptPiece>
+    prompt_pieces(std::int32_t columns, const Tensor& positions, const Tensor& rope_positions,
+                  ops::CausalAttentionExecutionEnvelope envelope);
+
     std::int32_t linear_state_source_slot_                                         = 0;
     std::int32_t linear_state_destination_slot_                                    = 0;
     GdnStateAction gdn_state_action_          = GdnStateAction::UpdateInPlace;
@@ -555,6 +632,10 @@ private:
     bool last_layer_kv_only_allowed_          = false;
     // The running prefill pass runs the model's last layer as K/V only.
     bool kv_only_pass_ = false;
+    // The pieces of a wide chunk decide alone (PromptPiece::kv_only): whether they may at all, and
+    // whether something reads the pass's last column.
+    bool kv_only_pieces_ = false;
+    bool pass_end_read_  = true;
     std::array<GdnTap, kMaximumGdnTaps> gdn_taps_{};
     std::size_t gdn_tap_count_ = 0;
     // The running chunk's tap columns; gdn_live_taps_ == 0 runs none.
@@ -576,8 +657,11 @@ private:
     std::int32_t proposal_key_offset_           = 0;
     std::int32_t readout_count_                 = 0;
     std::function<void()> first_token_hook_;
+    PromptProceed prompt_proceed_;
     ops::RopeYarn rope_yarn_;
     MtpAttentionWindow mtp_attention_window_;
+    const KvRecallView* recall_                 = nullptr;
+    const KvPromptPages* prompt_pages_          = nullptr;
     const MtpParameters* mtp_                   = nullptr;
     StageRuntime* stage_runtime_                = nullptr;
     const SteeringView* steering_               = nullptr;

@@ -1,3 +1,4 @@
+#include "models/expert_routing.h"
 #include "models/inkling2/model.h"
 
 #include "artifact/binder.h"
@@ -48,94 +49,32 @@ FrontendResources bind_resources(artifact::Binder& binder, const TextConfig& con
     return out;
 }
 
+// The rotation of the input of `k` values that `name` names.
+BasisWeights basis(Bindings& b, const std::string& name, std::uint64_t k) {
+    const std::uint64_t blocks = k == 3072 ? 3 : 9;
+    return {b.direct(name + "_rotation/signs", {k}, QType::FP32),
+            b.direct(name + "_rotation/mix", {blocks, blocks}, QType::FP32)};
+}
+
+// The low-rank term of the matrix `name` [n][k], when the artifact has one.
+std::optional<LowRankWeights> low_rank(Bindings& b, const artifact::Reader& reader,
+                                       const std::string& name, std::uint64_t n, std::uint64_t k) {
+    if (!b.binder.contains(name + "_left")) { return std::nullopt; }
+    const std::uint64_t rank = reader.directory().bindings.at(name + "_left").elements / n;
+    if (rank == 0 || rank > 64 || rank % 8 != 0) {
+        throw artifact::ArtifactError(name + ": a low-rank term of whole eights up to rank 64");
+    }
+    return LowRankWeights{b.direct(name + "_left", {n, rank}, QType::FP32),
+                          b.direct(name + "_right", {rank, k}, QType::FP32),
+                          static_cast<std::uint32_t>(rank)};
+}
+
 void tail(Bindings& b, WeightId id) {
     for (const auto& part : b.at(id).reference.binding.parts) {
         if (is_gguf(b.binder.geometry(part.object).format)) {
             b.binder.device_tail(part.object, kRowTail);
         }
     }
-}
-
-// A bank's stored rows, one blob an expert: MXFP8 has a code blob and a scale blob.
-struct BankBlobs {
-    std::vector<ExpertBlob> rows;   // per expert: GGUF block rows, BF16 rows or MXFP8 codes
-    std::vector<ExpertBlob> scales; // per expert: MXFP8 scale rows; empty for other formats
-};
-
-// Resolve stored bank rows directly. Disk mode validates without materializing the bank.
-// Host mode borrows the materializer's pinned parent. Neither path repacks model weights.
-// MXFP8 rows are split (codes, then scales), so each expert gets a code blob and a scale blob.
-BankBlobs expert_blobs(const artifact::Reader& reader,
-                       const artifact::ParameterReference& reference,
-                       const artifact::MaterializedArtifact& backing, std::uint64_t experts,
-                       std::uint64_t rows, std::uint64_t k, QType& format,
-                       std::uint64_t& row_bytes) {
-    BankBlobs result;
-    const auto& parts = reference.binding.parts;
-    if (parts.size() != 1) {
-        throw artifact::ArtifactError(reference.name + ": expert bank must be one stored region");
-    }
-    const auto& part = parts.front();
-    const auto& geometry = reader.geometry(part.object);
-    const bool bf16  = geometry.format == QType::BF16;
-    const bool mxfp8 = geometry.format == QType::MXFP8;
-    if ((!is_gguf(geometry.format) && !bf16 && !mxfp8) || geometry.shape.size() != 2 ||
-        geometry.shape[1] != k || part.begin % k || part.end - part.begin != experts * rows * k) {
-        throw artifact::ArtifactError(reference.name +
-                                      ": experts must be stored GGUF block, BF16 or MXFP8 rows");
-    }
-    format = geometry.format;
-    std::uint64_t scale_row_bytes = 0;
-    if (bf16) {
-        row_bytes = k * 2;
-    } else if (mxfp8) {
-        // The expert products step through K unpadded: a row of codes is K bytes, of scales K/32.
-        if (geometry.layout != QuantLayout::RowSplit || geometry.padded_columns != k ||
-            geometry.code_bytes_per_row != k || geometry.scale_bytes_per_row != k / 32) {
-            throw artifact::ArtifactError(
-                reference.name + ": MXFP8 experts need row-split rows of K a multiple of 128");
-        }
-        row_bytes       = k;
-        scale_row_bytes = k / 32;
-    } else {
-        const auto block = gguf_block_shape(format);
-        if (k % block.elements) {
-            throw artifact::ArtifactError(reference.name + ": partial stored quantization block");
-        }
-        row_bytes = k / block.elements * block.bytes;
-    }
-    reader.validate_object(part.object);
-    // A host expert the pinned block could not hold is read from the files, as on disk.
-    const bool pinned = reference.residency == artifact::Residency::PinnedOrFiles &&
-                        backing.pinned(part.object);
-    const auto* parent = pinned ? backing.pinned_parent(part.object).data : nullptr;
-    const auto blob_at = [&](std::uint64_t offset, std::uint64_t bytes, std::uint64_t tail) {
-        ExpertBlob blob;
-        blob.bytes     = bytes;
-        blob.zero_tail = tail;
-        if (pinned) {
-            blob.pinned        = parent + offset;
-            blob.pinned_device = backing.pinned_device_alias(blob.pinned, std::size_t(bytes));
-            blob.pinned_region = reinterpret_cast<std::uintptr_t>(parent);
-        } else {
-            const auto logical = reader.directory().tensor(part.object).offset + offset;
-            for (const auto& segment : reader.segments(logical, bytes)) {
-                blob.extents.push_back({segment.file_index, segment.file_offset, segment.bytes});
-            }
-        }
-        return blob;
-    };
-    const auto first_row = part.begin / k;
-    for (std::uint64_t e = 0; e < experts; ++e) {
-        const auto row = first_row + e * rows;
-        // The MXFP8 products read no byte past a row; GGUF products may read whole K steps past it.
-        result.rows.push_back(blob_at(row * row_bytes, rows * row_bytes, mxfp8 ? 0 : kRowTail));
-        if (mxfp8) {
-            result.scales.push_back(blob_at(geometry.scale_offset + row * scale_row_bytes,
-                                            rows * scale_row_bytes, 0));
-        }
-    }
-    return result;
 }
 
 bool component_is(const artifact::Reader& reader, std::string_view component,
@@ -160,30 +99,31 @@ Model::Model(TextConfig config, TextWeights weights, std::vector<BoundWeight> bo
 Model::~Model() = default;
 
 ops::WeightInput Model::input(WeightId id) const {
-    const auto& parameter = weight(id);
-    if (parameter.uses.size() != 1) {
-        throw std::invalid_argument(parameter.name + ": a weight input needs exactly one use");
-    }
-    const auto& use = parameter.uses.front();
-    return ops::WeightInput{parameter.view, use.policy, use.activation_input_divisor};
+    return qwen3_5::matrix_input(bound_, replicas_, id);
 }
 
-std::vector<double> default_expert_split(const artifact::Reader& reader,
+std::vector<double> default_expert_split(const artifact::Reader& reader, const LoadOptions& options,
                                          std::span<const std::uint64_t> free_bytes,
                                          std::span<const double> speed,
-                                         const std::filesystem::path& dspine) {
+                                         std::optional<std::uint64_t> reserve) {
     std::vector<std::uint64_t> rank_free(free_bytes.begin(), free_bytes.end());
-    if (!dspine.empty() && !rank_free.empty()) {
-        const std::uint64_t drafter = dspine::weight_bytes(dspine) +
-                                      dspine::head_write_bytes(dspine::read_config(dspine));
+    if (!options.dspine.empty() && !rank_free.empty()) {
+        const std::uint64_t drafter = dspine::weight_bytes(options.dspine) +
+                                      dspine::head_write_bytes(dspine::read_config(options.dspine));
         rank_free.front() -= std::min(rank_free.front(), drafter);
     }
     return models::default_expert_split(
-        reader, [](std::string_view name) { return name.starts_with("text/"); },
+        reader,
+        [&](std::string_view name) {
+            return name.starts_with("text/") || (options.dspark && name.starts_with("dspark/")) ||
+                   (options.dflash2 && name.starts_with("dflash2/")) ||
+                   (options.eagle3 && name.starts_with("eagle3/")) ||
+                   (options.vision == VisionPlacement::Device && name.starts_with("vision/"));
+        },
         [](std::string_view name) {
             return name.ends_with("/moe/gate_up") || name.ends_with("/moe/down");
         },
-        rank_free, speed);
+        rank_free, speed, reserve);
 }
 
 bool is_inkling2(const artifact::Reader& reader) {
@@ -202,15 +142,23 @@ bool has_dflash2(const artifact::Reader& reader) {
     return is_inkling2(reader) && component_is(reader, "dflash2", "Inkling2DFlash2");
 }
 
+bool has_eagle3(const artifact::Reader& reader) {
+    return is_inkling2(reader) && component_is(reader, "eagle3", "Inkling2Eagle3");
+}
+
 std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOptions& options,
                                   DeviceContext& device, const StartupObserver* observer) {
     if (!is_inkling2(reader)) {
         throw artifact::ArtifactError("the artifact's text component is not Inkling2ForCausalLM");
     }
     TextConfig config = parse_text_config(reader.directory().component("text").config);
-    if (int(options.dspark) + int(options.dflash2) + int(!options.dspine.empty()) > 1) {
-        throw std::invalid_argument("Inkling 2 drafts with one drafter: its DSpark or DFlash2 "
-                                    "drafter or a DSpine drafter");
+    override_experts_per_token(config.top_k_experts, config.num_experts,
+                               options.experts_per_token);
+    if (int(options.dspark) + int(options.dflash2) + int(options.eagle3) +
+            int(!options.dspine.empty()) >
+        1) {
+        throw std::invalid_argument("Inkling 2 drafts with one drafter: its DSpark, DFlash2 or "
+                                    "EAGLE-3 drafter or a DSpine drafter");
     }
     if (!options.dspine.empty()) {
         dspine::check_target(dspine::read_config(options.dspine), config.hidden_size,
@@ -229,6 +177,10 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         throw artifact::ArtifactError("the artifact carries no Inkling 2 DFlash2 drafter (convert "
                                       "with --components text,dflash2)");
     }
+    if (options.eagle3 && !has_eagle3(reader)) {
+        throw artifact::ArtifactError("the artifact carries no Inkling 2 EAGLE-3 drafter (convert "
+                                      "with --components text,eagle3)");
+    }
     artifact::Binder binder(reader);
     FrontendResources resources = bind_resources(binder, config, vision);
     Bindings b(binder);
@@ -243,18 +195,25 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         if (options.expert_split.size() != device.size() || device.size() < 2) {
             throw std::invalid_argument("expert parallelism needs one share per device rank");
         }
-        owners = place_experts(config.num_experts, config.num_hidden_layers,
-                               split_shares(config.num_experts,
-                                            unit_positions(config.num_experts, 1),
-                                            options.expert_split),
-                               options.expert_counts);
+        // A rotated model's experts differ in width, so a device's share is of each layer's bytes.
+        std::vector<std::vector<std::uint64_t>> bytes;
+        for (std::uint32_t i = 0; config.rotated() && i < config.num_hidden_layers; ++i) {
+            const std::string m = "text/layers/" + std::to_string(i) + "/moe/";
+            bytes.push_back(expert_bytes(
+                reader, std::vector<std::string>{m + "gate_up", m + "down"}, config.num_experts));
+        }
+        owners =
+            place_experts(config.num_experts, config.num_hidden_layers,
+                          split_shares(config.num_experts, unit_positions(config.num_experts, 1),
+                                       options.expert_split),
+                          options.expert_counts, bytes);
     } else if (!options.expert_counts.empty()) {
         throw std::invalid_argument("Inkling 2: an expert placement needs expert parallelism");
     } else if (device.size() != 1) {
         throw std::invalid_argument("Inkling 2 runs on one device, or divides its experts over "
                                     "several with --tensor-parallel");
     }
-    std::vector<std::array<artifact::ParameterReference, 2>> expert_references;
+    std::vector<ExpertBankReferences> expert_references;
     const std::uint64_t h    = config.hidden_size;
     const std::uint64_t d    = config.head_dim;
     const std::uint64_t kv   = config.num_key_value_heads;
@@ -266,13 +225,32 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         return b.direct(name, std::move(shape), QType::FP32);
     };
     TextWeights weights;
-    weights.token_embedding = b.parameter("text/token_embedding", {config.vocab_size, h});
-    weights.embedding_norm  = vector("text/embedding_norm", {h});
-    weights.output_head     = b.parameter("text/output_head", {config.vocab_size, h},
-                                          {"text/final_hidden"});
-    weights.final_norm      = vector("text/final_norm", {h});
-    weights.output_mix      = vector("text/output_mix", {h});
-    tail(b, weights.output_head);
+    if (config.rotated()) {
+        RotatedTextWeights& r       = weights.rotated.emplace();
+        const std::string embedding = "text/token_embedding", head = "text/output_head";
+        for (const RowPart& part : config.token_embedding_rows) {
+            r.token_embedding.push_back(b.parameter(embedding + "/" + part.name, {part.rows, h}));
+        }
+        for (const RowPart& part : config.output_head_rows) {
+            r.output_head.push_back(
+                b.parameter(head + "/" + part.name, {part.rows, h}, {"text/final_hidden"}));
+        }
+        r.token_embedding_basis = basis(b, embedding, h);
+        r.output_head_basis     = basis(b, head, h);
+        r.token_embedding_rows  = b.direct(embedding + "/rows", {config.vocab_size}, QType::INT32);
+        r.output_head_tokens    = b.direct(head + "/tokens", {config.vocab_size}, QType::INT32);
+        r.vocabulary_codes      = b.direct("text/vocabulary_codes", {1024, 4}, QType::INT8);
+        r.expert_codes          = b.direct("text/expert_codes", {1024, 4}, QType::INT8);
+    } else {
+        weights.token_embedding = b.parameter("text/token_embedding", {config.vocab_size, h});
+        weights.token_basis     = b.table_basis("text/token_embedding", h);
+        weights.output_head =
+            b.parameter("text/output_head", {config.vocab_size, h}, {"text/final_hidden"});
+        tail(b, weights.output_head);
+    }
+    weights.embedding_norm = vector("text/embedding_norm", {h});
+    weights.final_norm     = vector("text/final_norm", {h});
+    weights.output_mix     = vector("text/output_mix", {h});
     for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
         const std::string p = "text/layers/" + std::to_string(i) + "/";
         const std::string a = p + "attention/", m = p + "moe/";
@@ -287,6 +265,19 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         at.value    = b.parameter(a + "value", {kv * d, h}, {a + "value_input"});
         at.output   = b.parameter(a + "output", {h, q}, {a + "gated_output"});
         tail(b, at.output);
+        if (config.rotated()) {
+            RotatedLayerWeights& r = layer.rotated.emplace();
+            r.input                = basis(b, a + "input", h);
+            r.output               = basis(b, a + "output", q);
+            r.gate_up              = basis(b, m + "gate_up", h);
+            r.down                 = basis(b, m + "down", w);
+            r.low_rank = {low_rank(b, reader, a + "query", q, h),
+                          low_rank(b, reader, a + "gate", q, h),
+                          low_rank(b, reader, a + "relative", config.num_attention_heads * rel, h),
+                          low_rank(b, reader, a + "key", kv * d, h),
+                          low_rank(b, reader, a + "value", kv * d, h),
+                          low_rank(b, reader, a + "output", h, q)};
+        }
         at.sinks         = vector(a + "sinks", {config.num_attention_heads, h});
         at.query_clip    = vector(a + "query_clip", {config.num_attention_heads, d});
         at.relative_clip = vector(a + "relative_clip", {config.num_attention_heads, rel});
@@ -319,18 +310,8 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             const auto residency = options.experts == ExpertResidency::Host
                                        ? artifact::Residency::PinnedOrFiles
                                            : artifact::Residency::Values;
-            expert_references.push_back({
-                binder.parameter(m + "gate_up", {e * 2 * w, h}, residency),
-                binder.parameter(m + "down", {e * h, w}, residency)});
-            // Uses still belong to the family contract, even without a resident operand.
-            for (const auto& use : {std::pair{m + "gate_up", m + "input"},
-                                    std::pair{m + "down", m + "product"}}) {
-                const auto& contract = binder.use(use.first, use.second);
-                if (!contract.activation_policy || !contract.auxiliaries.empty()) {
-                    throw artifact::ArtifactError(use.first +
-                        ": streamed GGUF experts require an activation policy and no auxiliaries");
-                }
-            }
+            expert_references.push_back(
+                expert_bank_references(binder, m, m + "input", m + "product", e, w, h, residency));
         } else if (!owners.empty()) {
             for (std::size_t r = 0; r < device.size(); ++r) {
                 const auto gate_up = qwen3_5::loading::expert_rows(owners[i][r], 2 * w);
@@ -348,6 +329,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             tail(b, *moe.down);
             tail(b, *moe.gate_up);
         }
+        moe.stq = stq_expert_uses(b, m, m + "input", m + "product", h, w);
         if (config.core(i)) {
             LoopWeights loop;
             loop.queries = vector(p + "loop/queries", {4, h});
@@ -437,7 +419,11 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         dw.context_norm    = vector("dspark/context_norm", {h});
         dw.final_norm      = vector("dspark/final_norm", {h});
         dw.mask_embedding  = vector("dspark/mask_embedding", {h});
-        dw.markov_embed    = b.direct("dspark/markov_embed", {vocab, rank}, QType::BF16);
+        // A step reads one row of the Markov embedding, its predecessor's: the embedding stays in
+        // mapped host memory. The output is read for all 16,384 candidates a step and stays on
+        // the device.
+        dw.markov_embed    = b.direct("dspark/markov_embed", {vocab, rank}, QType::BF16,
+                                      artifact::Residency::Mapped);
         dw.joint           = vector("dspark/joint", {3 * rank, 2 * rank + 2 * h});
         dw.joint_bias      = vector("dspark/joint_bias", {3 * rank});
         dw.markov_out      = b.direct("dspark/markov_out", {vocab, rank}, QType::BF16);
@@ -496,9 +482,13 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                         {n + "target_features"});
         ids.selector_projection = b.parameter(n + "candidate_selector/hidden_projection",
                                               {rank, h}, {n + "final_hidden"});
-        ids.predecessor =
-            bf16(n + "candidate_selector/predecessor_codebook", {fc.vocab_size, rank});
-        ids.successor = bf16(n + "candidate_selector/successor_codebook", {fc.vocab_size, rank});
+        // The selector reads a few codebook rows a round: they stay in mapped host memory.
+        const auto codebook = [&](const std::string& name) {
+            return b.direct(n + "candidate_selector/" + name, {fc.vocab_size, rank}, QType::BF16,
+                            artifact::Residency::Mapped);
+        };
+        ids.predecessor = codebook("predecessor_codebook");
+        ids.successor   = codebook("successor_codebook");
         for (std::uint32_t i = 0; i < fc.num_hidden_layers; ++i) {
             const std::string p = n + "layers/" + std::to_string(i) + "/";
             const std::string a = p + "attention/";
@@ -523,53 +513,92 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             ids.layers.push_back(layer);
         }
     }
+    // The EAGLE-3 drafter on rank 0: its projections as stored, the norms the shared Ops read BF16
+    // and its own kernels' tensors FP32.
+    std::optional<eagle3::Config> eagle3_config;
+
+    struct Eagle3LayerIds {
+        WeightId input_norm, post_attention_norm, query_norm, key_norm, context_key_norm;
+        WeightId query, key, value, output, context_key, context_value, gate, up, down;
+    };
+
+    struct Eagle3Ids {
+        WeightId tap_norms, fusion, context_norms, target_gate, draft_gate, draft_norm, step_bias,
+            final_norm;
+        std::vector<Eagle3LayerIds> layers;
+    };
+
+    std::optional<Eagle3Ids> eagle3_ids;
+    if (options.eagle3) {
+        const eagle3::Config& ec = eagle3_config.emplace(
+            parse_eagle3_config(reader.directory().component("eagle3").config, config));
+        const std::uint64_t taps = ec.taps(), rows = ec.num_hidden_layers + 1ULL;
+        const std::uint64_t eq = ec.query_width(), ekv = ec.key_width();
+        const std::uint64_t inner = ec.intermediate_size, width = ec.head_dim;
+        const auto bf16 = [&](const std::string& name, artifact::Shape shape) {
+            return b.direct(name, std::move(shape), QType::BF16);
+        };
+        const std::string n = "eagle3/";
+        Eagle3Ids& ids      = eagle3_ids.emplace();
+        ids.tap_norms       = vector(n + "tap_norms", {taps, h});
+        ids.fusion          = vector(n + "fusion", {rows, taps, h});
+        ids.context_norms   = vector(n + "context_norms", {rows, h});
+        ids.target_gate     = vector(n + "target_gate", {h});
+        ids.draft_gate      = vector(n + "draft_gate", {h});
+        ids.draft_norm      = vector(n + "draft_norm", {h});
+        ids.step_bias       = vector(n + "step_bias", {h});
+        ids.final_norm      = bf16(n + "final_norm", {h});
+        for (std::uint32_t i = 0; i < ec.num_hidden_layers; ++i) {
+            const std::string p = n + "layers/" + std::to_string(i) + "/";
+            const std::string a = p + "attention/";
+            Eagle3LayerIds layer;
+            layer.input_norm          = bf16(p + "input_norm", {h});
+            layer.post_attention_norm = bf16(p + "post_attention_norm", {h});
+            layer.query_norm          = bf16(a + "query_norm", {width});
+            layer.key_norm            = bf16(a + "key_norm", {width});
+            layer.context_key_norm    = bf16(a + "context_key_norm", {width});
+            layer.query               = b.parameter(a + "query", {eq, h}, {p + "attention_input"});
+            layer.key                 = b.parameter(a + "key", {ekv, h}, {p + "attention_input"});
+            layer.value               = b.parameter(a + "value", {ekv, h}, {p + "attention_input"});
+            layer.output              = b.parameter(a + "output", {h, eq}, {a + "output_input"});
+            layer.context_key   = b.parameter(a + "context_key", {ekv, h}, {p + "context_input"});
+            layer.context_value = b.parameter(a + "context_value", {ekv, h}, {p + "context_input"});
+            layer.gate          = b.parameter(p + "mlp/gate", {inner, h}, {p + "mlp_input"});
+            layer.up            = b.parameter(p + "mlp/up", {inner, h}, {p + "mlp_input"});
+            layer.down          = b.parameter(p + "mlp/down", {h, inner}, {p + "mlp_product"});
+            ids.layers.push_back(layer);
+        }
+    }
     InstanceInfo info;
     info.name            = reader.directory().metadata.value("name", std::string("Inkling-2-Mini"));
     info.metadata_json   = reader.directory().metadata.dump();
     info.provenance_json = reader.directory().provenance.dump();
     info.artifact_id     = reader.artifact_id();
+    info.base_artifact_id = reader.base_artifact_id();
+    info.expert_counts   = reader.directory().expert_counts;
     auto pending         = std::move(b.weights);
     auto materialization = std::move(binder).finish();
+    StoredExpertBanks stored_experts(
+        reader, expert_references,
+        {.experts = e, .width = w, .input = h, .mxfp8_rows = true, .tcq_rows = true});
+    if (options.experts == ExpertResidency::Host) {
+        order_pinned_experts(materialization, device, reader, "inkling2", stored_experts.pieces(),
+                             options.expert_pinning);
+    }
     auto backing         = artifact::materialize(
         reader, std::move(materialization), device, observer, nullptr,
         {.files_after_bytes    = options.expert_host_bytes,
+         .later_pins_bytes     = options.expert_pinning.later_pins_bytes,
+         .locked_after_bytes   = options.expert_locked_bytes,
          .device_shortage_hint = qwen3_5::loading::device_experts_hint(options.experts, true)});
     auto bound   = qwen3_5::loading::resolve_weights(std::move(pending), backing);
-    std::vector<ExpertBanks> expert_banks;
-    for (const auto& reference : expert_references) {
-        ExpertBanks bank;
-        auto gu = expert_blobs(reader, reference[0], backing, e, 2 * w, h, bank.gate_up_type,
-                               bank.gate_up_row_bytes);
-        auto down = expert_blobs(reader, reference[1], backing, e, h, w, bank.down_type,
-                                 bank.down_row_bytes);
-        const bool mxfp8 = bank.gate_up_type == QType::MXFP8;
-        if (mxfp8 != (bank.down_type == QType::MXFP8)) {
-            throw artifact::ArtifactError(reference[0].name +
-                                          ": a layer's expert banks are both MXFP8 or neither");
-        }
-        for (std::size_t x = 0; x < gu.rows.size(); ++x) {
-            if (mxfp8) {
-                bank.delivery.experts.push_back({std::move(gu.rows[x]), std::move(down.rows[x]),
-                                                 std::move(gu.scales[x]),
-                                                 std::move(down.scales[x])});
-            } else {
-                bank.delivery.experts.push_back({std::move(gu.rows[x]), std::move(down.rows[x])});
-            }
-        }
-        // The executor's expert tables: gate rows, up rows, the [gate; up] parent and down rows,
-        // or for MXFP8 the [gate; up] scales, down scales, [gate; up] codes and down codes.
-        bank.delivery.aliases =
-            mxfp8 ? std::vector<ExpertAlias>{{2, 0}, {3, 0}, {0, 0}, {1, 0}}
-                  : std::vector<ExpertAlias>{
-                        {0, 0}, {0, w * bank.gate_up_row_bytes}, {0, 0}, {1, 0}};
-        expert_banks.push_back(std::move(bank));
-    }
     auto model = std::unique_ptr<Model>(new Model(std::move(config), std::move(weights),
                                                   std::move(bound), std::move(resources),
                                                   std::move(info), std::move(backing)));
+    model->replicas_         = qwen3_5::AuxiliaryReplicas(model->bound_, device);
     model->expert_residency_ = options.experts;
     model->expert_owners_    = std::move(owners);
-    model->expert_banks_     = std::move(expert_banks);
+    model->expert_banks_     = std::move(stored_experts).resolve(reader, model->backing_);
     model->vision_config_    = std::move(vision_config);
     model->vision_           = std::move(vision_weights);
     model->vision_placement_ = options.vision;
@@ -618,6 +647,51 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         model->dflash2_config_ = std::move(dflash2_config);
         model->dflash2_        = std::move(p);
     }
+    if (eagle3_ids) {
+        const auto tensor = [&](WeightId id, std::initializer_list<std::int32_t> extents,
+                                DType dtype) {
+            const Tensor t = weight_tensor(model->weight(id).view, extents);
+            if (t.dtype != dtype) {
+                throw artifact::ArtifactError(model->weight(id).name + ": another number format");
+            }
+            return t;
+        };
+        const auto linear = [&](WeightId id) {
+            return ops::prepare_linear_weight(model->input(id));
+        };
+        const eagle3::Config& ec = *eagle3_config;
+        const auto hh = std::int32_t(h), d = std::int32_t(ec.head_dim);
+        const auto taps = std::int32_t(ec.taps()), rows = std::int32_t(ec.num_hidden_layers) + 1;
+        eagle3::Operands p;
+        p.tap_norms     = tensor(eagle3_ids->tap_norms, {hh, taps}, DType::FP32);
+        p.fusion        = tensor(eagle3_ids->fusion, {hh, taps, rows}, DType::FP32);
+        p.context_norms = tensor(eagle3_ids->context_norms, {hh, rows}, DType::FP32);
+        p.target_gate   = tensor(eagle3_ids->target_gate, {hh}, DType::FP32);
+        p.draft_gate    = tensor(eagle3_ids->draft_gate, {hh}, DType::FP32);
+        p.draft_norm    = tensor(eagle3_ids->draft_norm, {hh}, DType::FP32);
+        p.step_bias     = tensor(eagle3_ids->step_bias, {hh}, DType::FP32);
+        p.final_norm    = tensor(eagle3_ids->final_norm, {hh}, DType::BF16);
+        for (const auto& lw : eagle3_ids->layers) {
+            eagle3::LayerOperands l;
+            l.input_norm          = tensor(lw.input_norm, {hh}, DType::BF16);
+            l.post_attention_norm = tensor(lw.post_attention_norm, {hh}, DType::BF16);
+            l.query_norm          = tensor(lw.query_norm, {d}, DType::BF16);
+            l.key_norm            = tensor(lw.key_norm, {d}, DType::BF16);
+            l.context_key_norm    = tensor(lw.context_key_norm, {d}, DType::BF16);
+            l.query               = linear(lw.query);
+            l.key                 = linear(lw.key);
+            l.value               = linear(lw.value);
+            l.output              = linear(lw.output);
+            l.context_key         = linear(lw.context_key);
+            l.context_value       = linear(lw.context_value);
+            l.gate                = linear(lw.gate);
+            l.up                  = linear(lw.up);
+            l.down                = linear(lw.down);
+            p.layers.push_back(std::move(l));
+        }
+        model->eagle3_config_ = std::move(eagle3_config);
+        model->eagle3_        = std::move(p);
+    }
     if (options.experts == ExpertResidency::Disk || model->expert_file_bytes() > 0) {
         for (const auto& file : reader.directory().files) {
             model->expert_files_.push_back(file.path ? options.artifact.parent_path() / *file.path
@@ -625,7 +699,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         }
     }
     if (!options.dspine.empty()) {
-        model->dspine_ = dspine::load_model(options.dspine, device, observer);
+        model->dspine_ = dspine::load_model(options.dspine, device, observer, {}, reader.weights());
     }
     return model;
 }

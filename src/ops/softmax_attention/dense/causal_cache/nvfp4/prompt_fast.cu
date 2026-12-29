@@ -32,7 +32,8 @@ void launch_fast_for(const Tensor& q, const Tensor& positions, const Tensor* val
     const auto* value_scales =
         static_cast<const KvValueScaleT<kStorage>*>(cache.v_scale_pages.data);
     const auto width = static_cast<std::int32_t>(q.ne[2]);
-    const RotatedFastPromptPlan plan = rotated_fast_prompt_plan(q.ne[1], width, max_visible_keys);
+    const RotatedFastPromptPlan plan = rotated_fast_prompt_plan(
+        q.ne[1], width, max_visible_keys, current_device_multiprocessors(170));
     auto scope                       = workspace.scope();
     RotatedFastPromptPartials partials{};
     if (plan.splits > 1)
@@ -100,7 +101,7 @@ void causal_attention_prompt_nvfp4_fast_launch(const Tensor& q, const Tensor& po
                                                std::uint32_t max_visible_keys,
                                                WorkspaceArena& workspace, Tensor& out,
                                                cudaStream_t stream) {
-    with_causal_query_geometry(q.ne[1], [&]<typename Geometry>() {
+    with_causal_geometry(q.ne[1], cache.num_kv_heads, [&]<typename Geometry>() {
         launch_fast_for<Geometry>(q, positions, valid_columns, table_rows, scale, cache,
                                   max_visible_keys, workspace, out, stream);
     });

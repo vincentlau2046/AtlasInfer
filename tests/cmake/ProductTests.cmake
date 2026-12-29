@@ -88,12 +88,24 @@ ninfer_add_test(ninfer_systemone_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_systemone.cpp"
   LIBRARIES ninfer_serve)
 
+ninfer_add_test(ninfer_decision_budget_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_decision_budget.cpp"
+  LIBRARIES ninfer_serve Threads::Threads)
+
+ninfer_add_test(ninfer_decide_http_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_decide_http.cpp"
+  LIBRARIES ninfer_serve Threads::Threads)
+
 ninfer_add_test(ninfer_branch_memo_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_branch_memo.cpp"
   LIBRARIES ninfer_serve)
 
 ninfer_add_test(ninfer_serve_metrics_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_serve_metrics.cpp"
+  LIBRARIES ninfer_serve)
+
+ninfer_add_test(ninfer_prefix_trace_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_prefix_trace.cpp"
   LIBRARIES ninfer_serve)
 
 ninfer_add_test(ninfer_request_log_test
@@ -119,6 +131,10 @@ ninfer_add_test(ninfer_answer_now_test
 ninfer_add_test(ninfer_stop_control_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_stop_control.cpp"
   LIBRARIES ninfer_serve)
+
+ninfer_add_test(ninfer_dexter_protocol_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_dexter_protocol.cpp"
+  LIBRARIES ninfer_serve ninfer::json)
 
 ninfer_add_test(ninfer_http_error_handler_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_error_handler.cpp"
@@ -149,3 +165,9 @@ foreach(t IN ITEMS ninfer_hub_test ninfer_mcp_proxy_test ninfer_media_acquire_te
   add_dependencies(${t} ninfer_local_tls_fixture)
   target_include_directories(${t} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/tls")
 endforeach()
+
+ninfer_add_test(ninfer_calibration_report_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_calibration_report.cpp"
+          ${PROJECT_SOURCE_DIR}/apps/calibrate/report.cpp
+  LIBRARIES ninfer_runtime_support ninfer_calibration ninfer::httplib ninfer::json Threads::Threads)
+target_include_directories(ninfer_calibration_report_test PRIVATE ${PROJECT_SOURCE_DIR}/apps/calibrate)

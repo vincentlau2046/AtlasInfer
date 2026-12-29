@@ -1,9 +1,11 @@
 #include "core/vmm.h"
 
+#include "core/device_buffer.h"
 #include "core/device_wait.h"
 
 #include <algorithm>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -17,6 +19,16 @@ void check(CUresult result, const char* expression) {
     (void)cuGetErrorName(result, &name);
     throw std::runtime_error(std::string(expression) + " failed: " +
                              (name != nullptr ? name : "unknown CUresult"));
+}
+
+void check_device_allocation(CUresult result, const char* expression) {
+    if (result == CUDA_ERROR_OUT_OF_MEMORY || result == CUDA_ERROR_NOT_READY) {
+        throw DeviceMemoryExhausted(std::string(expression) +
+                                    (result == CUDA_ERROR_NOT_READY
+                                         ? " failed: CUDA_ERROR_NOT_READY"
+                                         : " failed: CUDA_ERROR_OUT_OF_MEMORY"));
+    }
+    check(result, expression);
 }
 
 void ensure_driver_initialized() {
@@ -66,8 +78,74 @@ std::size_t granularity(int device) {
 CUmemGenericAllocationHandle create(std::size_t bytes, int device) {
     const CUmemAllocationProp prop = allocation_properties(device);
     CUmemGenericAllocationHandle handle{};
-    NINFER_CU_CHECK(cuMemCreate(&handle, bytes, &prop, 0));
+    check_device_allocation(cuMemCreate(&handle, bytes, &prop, 0), "cuMemCreate");
     return handle;
+}
+
+namespace {
+
+// The calling thread's innermost exchange.
+thread_local GranuleExchange* exchange = nullptr;
+
+} // namespace
+
+GranuleExchange::GranuleExchange(int device) : GranuleExchange(std::span(&device, 1)) {}
+
+GranuleExchange::GranuleExchange(std::span<const int> devices) : outer_(exchange) {
+    for (const int device : devices) {
+        if (of(device) == nullptr) { shares_.push_back({device, granularity(device), {}}); }
+    }
+    exchange = this;
+}
+
+GranuleExchange::~GranuleExchange() {
+    exchange = outer_;
+    for (const Share& share : shares_) {
+        for (const auto handle : share.held) { (void)cuMemRelease(handle); }
+    }
+}
+
+GranuleExchange::Share* GranuleExchange::of(int device) noexcept {
+    for (GranuleExchange* at = exchange; at != nullptr; at = at->outer_) {
+        for (Share& share : at->shares_) {
+            if (share.device == device) { return &share; }
+        }
+    }
+    return nullptr;
+}
+
+std::uint64_t GranuleExchange::held_bytes(int device) noexcept {
+    const Share* const share = of(device);
+    return share == nullptr ? 0 : share->held.size() * share->granule;
+}
+
+void GranuleExchange::flush(int device, std::uint64_t bytes) noexcept {
+    Share* const share = of(device);
+    if (share == nullptr) { return; }
+    for (std::uint64_t given = 0; given < bytes && !share->held.empty(); given += share->granule) {
+        (void)cuMemRelease(share->held.back());
+        share->held.pop_back();
+    }
+}
+
+CUmemGenericAllocationHandle create_granule(std::size_t granule, int device) {
+    if (GranuleExchange::Share* const share = GranuleExchange::of(device);
+        share != nullptr && !share->held.empty()) {
+        const auto handle = share->held.back();
+        share->held.pop_back();
+        return handle;
+    }
+    return create(granule, device);
+}
+
+void release_granule(CUmemGenericAllocationHandle handle, int device) noexcept {
+    if (GranuleExchange::Share* const share = GranuleExchange::of(device)) {
+        try {
+            share->held.push_back(handle);
+            return;
+        } catch (const std::bad_alloc&) {} // the device takes it
+    }
+    (void)cuMemRelease(handle);
 }
 
 namespace {
@@ -108,7 +186,8 @@ void set_access(CUdeviceptr va, std::size_t bytes, std::span<const int> devices)
         access[index].flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     }
     const DeviceWaitScope waiting("a change of memory access");
-    NINFER_CU_CHECK(cuMemSetAccess(va, bytes, access.data(), access.size()));
+    check_device_allocation(cuMemSetAccess(va, bytes, access.data(), access.size()),
+                            "cuMemSetAccess");
 }
 
 CUresult unmap(CUdeviceptr va, std::size_t bytes) noexcept {
@@ -118,7 +197,7 @@ CUresult unmap(CUdeviceptr va, std::size_t bytes) noexcept {
 
 void map(CUdeviceptr va, std::size_t bytes, CUmemGenericAllocationHandle handle,
          std::span<const int> devices) {
-    NINFER_CU_CHECK(cuMemMap(va, bytes, 0, handle, 0));
+    check_device_allocation(cuMemMap(va, bytes, 0, handle, 0), "cuMemMap");
     try {
         set_access(va, bytes, devices);
     } catch (...) {

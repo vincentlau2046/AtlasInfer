@@ -19,8 +19,7 @@ namespace ninfer::models::qwen4_exp {
 
 struct HybridExpertLayer {
     std::size_t rank = 0;
-    // The experts each token selects (moe_route's top-k): 10 for Qwen3.8-Flash-Next, 8 for
-    // Qwen4-35B-A3B. The hidden width is the experts' gate input width.
+    // Routed experts per token. The hidden width is the experts' gate input width.
     std::uint32_t top = 0;
     // Host-readable operands borrowed from the immutable Model, including each Use's policy.
     std::vector<ops::CpuExpertWeights> experts;
@@ -40,7 +39,7 @@ public:
                   // Internal injection point for a delayed-worker cancellation check.
                   std::function<void()> before_cpu = {},
                   // Whether the stream takes the supervisor's operands through mapped memory and a
-                  // kernel instead of a queued copy; unset follows serialized_copy_queue(). A test
+                  // kernel instead of a queued copy; unset follows constrained_expert_copies(). A test
                   // sets it to run either exchange on any driver.
                   std::optional<bool> mapped_exchange = {});
     ~HybridExperts();

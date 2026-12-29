@@ -1,7 +1,8 @@
 // Flint's quantized KV planes (kv_format.h) against independent oracles, at Flint's full blocks
 // (32 query heads over 4 KV heads of width 128), for int8 (Int8G64 keys and values), rk8v4
-// (Int8G64 keys, packed Int4G32 values) and rk4v4 (Lloyd-Max 4-bit keys, rotated; Int4G32
-// values):
+// (Int8G64 keys, packed Int4G32 values), rk4v4 (Lloyd-Max 4-bit keys, rotated; Int4G32 values),
+// fp8 (Fp8Row keys and values), nvfp4 (Nvfp4G16), k8v4 (Fp8Row keys, Nvfp4G16 values), mxfp8,
+// rk4v4-e8 and rk2v4-e8 (Int4E8 and RootE8 keys, rotated; Int4G32 values):
 //  - kv_store of a prompt chunk's rows (slot = first + row, one sequence) and of decode rows (each
 //    row's own slot and sequence, in any order): the codes, decoded on the host with their stored
 //    scales, stay near the F16 rows they encode (a coding's own error), or near H x / 8 for a
@@ -14,6 +15,7 @@
 //    rows, one and many splits, against an FP64 attention over the host-decoded halves; refused
 //    over a ring.
 
+#include "../../ops/kv_cache_e8_root_host.h"
 #include "../../ops/kv_cache_lloyd4_oracle.h"
 #include "../../ops/kv_row128_hadamard_oracle.h"
 #include "core/device_buffer.h"
@@ -36,6 +38,7 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -98,9 +101,19 @@ double half_at(const std::uint8_t* scales, int group) {
     return __half2float(h);
 }
 
-// One plane row's represented values from its codes and stored FP16 scales.
+// An E4M3 code's value.
+double e4m3_value(std::uint8_t code) {
+    const int e = (code >> 3) & 15, m = code & 7;
+    const double magnitude =
+        e == 0 ? m * std::ldexp(1.0, -9) : (1.0 + m / 8.0) * std::ldexp(1.0, e - 7);
+    return (code & 0x80) != 0 ? -magnitude : magnitude;
+}
+
+// One plane row's represented values from its codes and stored scales, decoded as each coding
+// specifies (ops/kv_cache/kv_row.h).
 std::vector<double> decode_row(KvCoding coding, const std::uint8_t* codes,
                                const std::uint8_t* scales) {
+    static constexpr double kE2m1[8] = {0, .5, 1, 1.5, 2, 3, 4, 6};
     std::vector<double> x(kD);
     for (int d = 0; d < kD; ++d) {
         const int nibble = d % 2 ? codes[d / 2] >> 4 : codes[d / 2] & 15;
@@ -109,9 +122,22 @@ std::vector<double> decode_row(KvCoding coding, const std::uint8_t* codes,
             x[d] = double(std::int8_t(codes[d])) * half_at(scales, d / 64);
             break;
         case KvCoding::Int4G32: x[d] = double((nibble ^ 8) - 8) * half_at(scales, d / 32); break;
+        case KvCoding::Int4E8: x[d] = double((nibble ^ 8) - 8) * half_at(scales, d / 64); break;
         case KvCoding::Lloyd4:
             x[d] = double(test::lloyd4_code(std::uint8_t(nibble))) * half_at(scales, d / 64);
             break;
+        case KvCoding::Fp8Row: x[d] = e4m3_value(codes[d]) * half_at(scales, 0); break;
+        case KvCoding::Mxfp8:
+            x[d] = e4m3_value(codes[d]) * std::ldexp(1.0, int(scales[d / 32]) - 127);
+            break;
+        case KvCoding::Nvfp4G16:
+            x[d] = ((nibble & 8) != 0 ? -1 : 1) * kE2m1[nibble & 7] * e4m3_value(scales[d / 16]);
+            break;
+        case KvCoding::RootE8: {
+            const test::e8_root::Code code{codes[2 * (d / 8)], codes[2 * (d / 8) + 1]};
+            x[d] = double(test::e8_root::decode(code)[d % 8]) * half_at(scales, d / 64);
+            break;
+        }
         default: throw std::logic_error("not a Flint plane coding");
         }
     }
@@ -123,7 +149,12 @@ struct Plane {
     KvCoding coding;
     int sequences, slots;
     bool rotated;
-    DeviceBuffer codes, scales;
+    DeviceBuffer codes, scales, center;
+    int prefix = 0, width = 0;
+    void enable_center(int n) {
+        prefix = n;
+        center = DeviceBuffer(std::size_t(sequences) * kKv * kD * 2);
+    }
     Plane(KvCoding c, int s, int n, bool r = false)
         : coding(c), sequences(s), slots(n), rotated(r),
           codes(std::size_t(s) * kKv * n * mf::kv_code_bytes(c)),
@@ -141,6 +172,11 @@ struct Plane {
         v.scale_seq  = v.scale_head * kKv;
         v.coding     = coding;
         v.rotated    = rotated;
+        v.hadamard   = width;
+        v.center     = center.p;
+        v.heads      = kKv;
+        v.sequences  = sequences;
+        v.prefix     = prefix;
         return v;
     }
     [[nodiscard]] std::size_t row(int sequence, int head, int slot) const {
@@ -162,6 +198,7 @@ struct HostPlane {
                                       scales.data() + r * mf::kv_scale_bytes(p.coding));
             std::copy(x.begin(), x.end(), values.begin() + std::ptrdiff_t(r * kD));
         }
+        test::restore_prefix_mean(values, p.slots, p.prefix);
     }
     // The value as the planes' readers see it: the decode rounded to FP16.
     [[nodiscard]] float half(std::size_t row, int d) const {
@@ -237,9 +274,10 @@ const __half* stored_row(const Stored& s, int slots, int sequence, int head, int
 
 // kv_store's round trip: the decoded rows against the halves they encode (rotated: against
 // H x / 8); unwritten rows zero.
-void store_case(const char* name, KvCoding coding, bool rotated, double bound, std::mt19937& rng) {
+void store_case(const char* name, KvCoding coding, bool rotated, double bound, std::mt19937& rng, int width = 0) {
     Plane plane(coding, 2, 300, rotated);
-    const Stored s = store(plane, coding == KvCoding::Lloyd4 ? 1.5f : 1.0f, 40, rng);
+    plane.width = width;
+    const Stored s = store(plane, rotated ? 1.5f : 1.0f, 40, rng);
     const HostPlane host(plane);
     Error e;
     std::size_t untouched = 0, unwritten = 0;
@@ -263,8 +301,8 @@ void store_case(const char* name, KvCoding coding, bool rotated, double bound, s
                 }
                 std::vector<double> x(kD);
                 for (int d = 0; d < kD; ++d) { x[d] = __half2float(want[d]); }
-                if (rotated) {
-                    x = test::hadamard128(x.data());
+                if (rotated || width) {
+                    x = width ? test::signed_hadamard(x.data(), width) : test::hadamard128(x.data());
                     for (auto& v : x) { v *= 0.125; }
                 }
                 for (int d = 0; d < kD; ++d) {
@@ -282,8 +320,9 @@ void store_case(const char* name, KvCoding coding, bool rotated, double bound, s
 
 // kv_load of slots [begin, end) of each sequence: the host decode rounded to FP16, exactly; the
 // other slots keep the sentinel.
-void load_case(const char* name, KvCoding coding, std::mt19937& rng) {
+void load_case(const char* name, KvCoding coding, std::mt19937& rng, int prefix = 0) {
     Plane plane(coding, 2, 300);
+    if (prefix) { plane.enable_center(prefix); }
     (void)store(plane, 1.0f, 0, rng);
     const HostPlane host(plane);
     const int begin = 17, end = 251;
@@ -326,23 +365,23 @@ void load_case(const char* name, KvCoding coding, std::mt19937& rng) {
 }
 
 // rotate_queries against the FP64 H q / 16.
-void rotate_case(std::mt19937& rng) {
+void rotate_case(std::mt19937& rng, int width = 0) {
     const int rows = 5;
     std::normal_distribution<float> normal(0.0f, 1.0f);
     std::vector<float> q(std::size_t(rows) * kQuery * kD);
     for (auto& v : q) { v = normal(rng); }
     DeviceBuffer dq = upload(q);
-    ops::kv128::rotate_queries(static_cast<float*>(dq.p), std::int64_t(rows) * kQuery, nullptr);
+    ops::kv128::rotate_queries(static_cast<float*>(dq.p), std::int64_t(rows) * kQuery, nullptr, width);
     check(cudaDeviceSynchronize(), "rotate_queries");
     const auto got = download<float>(dq, q.size());
     Error e;
     for (std::size_t row = 0; row < std::size_t(rows) * kQuery; ++row) {
         const std::vector<double> x(q.begin() + std::ptrdiff_t(row * kD),
                                     q.begin() + std::ptrdiff_t((row + 1) * kD));
-        const auto y = test::hadamard128(x.data());
-        for (int d = 0; d < kD; ++d) { e.add(got[row * kD + std::size_t(d)], y[d] / 16.0); }
+        const auto y = width ? test::signed_hadamard(x.data(), width) : test::hadamard128(x.data());
+        for (int d = 0; d < kD; ++d) { e.add(got[row * kD + std::size_t(d)], y[d] / (width == 64 ? 8.0 : 16.0)); }
     }
-    report(e.rel() < 1e-6, "rotate_queries H q / 16, " + std::to_string(rows * kQuery) +
+    report(e.rel() < 1e-6, "rotate_queries width " + std::to_string(width) + ", " + std::to_string(rows * kQuery) +
                                " rows: rms " + num(e.rel()));
 }
 
@@ -351,10 +390,14 @@ void rotate_case(std::mt19937& rng) {
 // FP64.
 void attention_case(const char* name, KvCoding key, KvCoding value, bool rotated,
                     const std::vector<int>& positions, const std::vector<int>& sequences,
-                    int splits, std::mt19937& rng) {
+                    int splits, std::mt19937& rng, bool centered = false) {
     const int b     = int(positions.size());
     const int slots = *std::max_element(positions.begin(), positions.end()) + 1;
     Plane kp(key, 2, slots, rotated), vp(value, 2, slots);
+    if (centered) {
+        kp.enable_center(32);
+        vp.enable_center(64);
+    }
     (void)store(kp, 1.5f, 0, rng);
     (void)store(vp, 1.0f, 0, rng);
     const HostPlane kh(kp), vh(vp);
@@ -462,19 +505,42 @@ int main() {
         store_case("Int8G64", KvCoding::Int8G64, false, 8.0e-3, rng);
         store_case("Int4G32", KvCoding::Int4G32, false, 1.1e-1, rng);
         store_case("Lloyd4", KvCoding::Lloyd4, true, 1.2e-1, rng);
+        store_case("Fp8Row", KvCoding::Fp8Row, false, 6.0e-2, rng);
+        store_case("Mxfp8", KvCoding::Mxfp8, false, 6.0e-2, rng);
+        store_case("Nvfp4G16", KvCoding::Nvfp4G16, false, 1.5e-1, rng);
+        store_case("Int4E8", KvCoding::Int4E8, true, 2.0e-1, rng);
+        store_case("RootE8", KvCoding::RootE8, true, 5.7e-1, rng);
         rotate_case(rng);
-        load_case("Int8G64", KvCoding::Int8G64, rng);
-        load_case("Int4G32", KvCoding::Int4G32, rng);
-        load_case("Lloyd4", KvCoding::Lloyd4, rng);
+        for (const auto& [name, coding] :
+             {std::pair{"Int8G64", KvCoding::Int8G64}, std::pair{"Int4G32", KvCoding::Int4G32},
+              std::pair{"Lloyd4", KvCoding::Lloyd4}, std::pair{"Fp8Row", KvCoding::Fp8Row},
+              std::pair{"Mxfp8", KvCoding::Mxfp8}, std::pair{"Nvfp4G16", KvCoding::Nvfp4G16},
+              std::pair{"Int4E8", KvCoding::Int4E8}, std::pair{"RootE8", KvCoding::RootE8}}) {
+            load_case(name, coding, rng);
+        }
         for (const auto& [name, key, value, rotated] :
              {std::tuple{"int8", KvCoding::Int8G64, KvCoding::Int8G64, false},
               std::tuple{"rk8v4", KvCoding::Int8G64, KvCoding::Int4G32, false},
-              std::tuple{"rk4v4", KvCoding::Lloyd4, KvCoding::Int4G32, true}}) {
+              std::tuple{"rk4v4", KvCoding::Lloyd4, KvCoding::Int4G32, true},
+              std::tuple{"fp8", KvCoding::Fp8Row, KvCoding::Fp8Row, false},
+              std::tuple{"nvfp4", KvCoding::Nvfp4G16, KvCoding::Nvfp4G16, false},
+              std::tuple{"k8v4", KvCoding::Fp8Row, KvCoding::Nvfp4G16, false},
+              std::tuple{"mxfp8", KvCoding::Mxfp8, KvCoding::Mxfp8, false},
+              std::tuple{"rk4v4-e8", KvCoding::Int4E8, KvCoding::Int4G32, true},
+              std::tuple{"rk2v4-e8", KvCoding::RootE8, KvCoding::Int4G32, true}}) {
             attention_case(name, key, value, rotated, {0, 900}, {0, 1}, 1, rng);
             attention_case(name, key, value, rotated, {40, 1999}, {1, 0}, 64, rng);
             attention_case(name, key, value, rotated, {1200, 1201, 1202, 1203}, {0, 0, 0, 0}, 16,
                            rng);
         }
+        for (int width : {64, 128}) {
+            rotate_case(rng, width);
+            store_case("signed INT8", KvCoding::Int8G64, false, 8.0e-3, rng, width);
+        }
+        load_case("centered K", KvCoding::Fp8Row, rng, 32);
+        load_case("centered V", KvCoding::Fp8Row, rng, 64);
+        attention_case("centered", KvCoding::Fp8Row, KvCoding::Fp8Row, false,
+                       {31, 32, 63, 64, 128, 130}, {0, 0, 1, 1, 0, 1}, 4, rng, true);
         ring_refused();
         std::cout << (failures == 0 ? "OK" : "FAIL") << " Flint KV planes\n";
         return failures == 0 ? 0 : 1;

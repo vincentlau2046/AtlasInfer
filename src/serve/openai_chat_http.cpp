@@ -30,7 +30,7 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
         const auto body                  = parse_json_body(req);
         request                          = parse_chat_completion_request(body, limits);
         request.generation.ngram_session = resolve_ngram_session(req, body, options_);
-        lease                            = lease_model(request.model, req);
+        lease                            = lease_model(request.model, req, &request.generation);
         request.model                    = lease.model();
     } catch (const ApiException& exception) {
         write_openai_error(res, exception.error());
@@ -108,6 +108,7 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
         }
         lifecycle->done(outcome);
         try {
+            set_lora_header(res, service->options().steering, request.generation);
             set_ngram_generation_header(res, outcome.metrics.ngram_archive);
             const std::string trial_id = req.get_header_value("X-Atlas-Trial-Id");
             set_owned_json_content(res, make_chat_completion_response(
@@ -135,9 +136,10 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
                                                           options_.usage_chunk_choice,
                                                           request.generation.reported_top_logprobs());
 
+        set_lora_header(res, service->options().steering, request.generation);
         prepare_sse_response(res);
         res.set_chunked_content_provider(
-            "text/event-stream",
+            kEventStreamType,
             [this, service, stream, encoder, lifecycle, return_progress,
              timings_per_token](std::size_t, httplib::DataSink& sink) -> bool {
                 if (stream->started.exchange(true, std::memory_order_acq_rel)) {

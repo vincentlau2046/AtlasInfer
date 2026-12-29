@@ -11,13 +11,14 @@
 #include <cstdint>
 
 // The two-stage prefill: one kernel normalizes Q/K and prepares each 16-token chunk's control
-// matrices, a second carries the FP32 state through the chunks and writes the output. The
-// WY/state-passing/output pipeline in ../chunked remains the default; the device profile or
-// NINFER_GDN_TWO_STAGE selects this one.
+// matrices, a second carries the FP32 state through the chunks and writes the output. It is the
+// default from 64 tokens on; the device profile or NINFER_GDN_TWO_STAGE may select the
+// WY/state-passing/output pipeline in ../chunked, the only one Pascal runs.
 namespace ninfer::ops::detail::gated_delta_net::two_stage {
 
 inline constexpr int kChunkSize = 16;
 inline constexpr int kMinTokens = 16;
+inline constexpr int kMaxStops  = 3;
 inline constexpr float kNormEps = 1.0e-6F;
 
 struct Arguments {
@@ -27,6 +28,12 @@ struct Arguments {
     __nv_bfloat16* out;
     int qk_heads, value_heads, tokens;
     float scale;
+
+    // States published on the way: after `chunks` chunks to `state`; null past the last one.
+    struct Stop {
+        float* state = nullptr;
+        int chunks   = 0;
+    } stops[kMaxStops] = {};
 };
 
 // Q/K are independent of value-head gates. One packet is shared by the entire Q/K group.

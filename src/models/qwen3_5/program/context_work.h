@@ -38,7 +38,7 @@ runtime::PrefillWork rebuild_work_at_frontier(const PreparedPromptData& prompt,
 
 // The prefill units a branched read's branches take at most (nothing without branches).
 std::uint64_t branch_service_work(const std::vector<runtime::ReadBranch>* branches,
-                                  std::uint32_t prefill_chunk) noexcept;
+                                  std::uint32_t pass_columns) noexcept;
 
 std::optional<qwen3_5::TargetKVRequirement>
 retained_requirement_after_drops(const qwen3_5::ContinuationSummary& summary,
@@ -46,8 +46,7 @@ retained_requirement_after_drops(const qwen3_5::ContinuationSummary& summary,
 
 runtime::ContextTransferRequirement
 state_transfer_requirement(const StateImageHostLayout& layout,
-                           runtime::ContextTransferDirection direction,
-                           bool dflash_local_only = false);
+                           runtime::ContextTransferDirection direction, bool in_place_only = false);
 
 runtime::ContextTransferRequirement
 kv_transfer_requirement(runtime::ContextResourceClass resource,

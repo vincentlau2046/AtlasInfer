@@ -4,6 +4,7 @@
 #include "ops/softmax_attention/dense/causal_cache/int8/small_t_route.h"
 
 #include "ops/common/device_route.h"
+#include "ops/softmax_attention/dense/causal_cache/pv_route.h"
 #include "ops/common/device_tier.h"
 #include "ops/softmax_attention/dense/causal_cache/geometry.cuh"
 #include "ops/softmax_attention/dense/causal_cache/small_t_width.h"
@@ -18,8 +19,8 @@
 
 namespace ninfer::ops::detail {
 
-std::string small_t_i8_route_key(std::int32_t q_heads, KvCacheStorage storage,
-                                 std::int32_t width) {
+std::string small_t_i8_route_key(std::int32_t group_size, std::int32_t q_heads,
+                                 KvCacheStorage storage, std::int32_t width) {
     const char* coding = "int8";
     switch (storage) {
     case KvCacheStorage::RotatedInt8KeyInt4ValueGroup64:
@@ -37,7 +38,9 @@ std::string small_t_i8_route_key(std::int32_t q_heads, KvCacheStorage storage,
     default:
         break;
     }
-    return "attn_i8_small/h" + std::to_string(q_heads) + "/" + coding + "/w" +
+    // Sixteen query heads are over two KV heads or, with a name of their own, over four.
+    const char* heads = group_size == CausalD256H16Kv4::GroupSize ? "kv4/" : "/";
+    return "attn_i8_small/h" + std::to_string(q_heads) + heads + coding + "/w" +
            std::to_string(width);
 }
 
@@ -46,8 +49,8 @@ std::optional<SmallTI8Tier> small_t_i8_routed_tier(std::int32_t group_size,
                                                    KvCacheStorage storage, std::int32_t width,
                                                    std::int32_t window) {
     const int rows = small_t_i8_row_tiles(group_size, width);
-    const std::string_view routed =
-        device_route_schedule(small_t_i8_route_key(model_q_heads, storage, width), window);
+    const std::string_view routed = device_route_schedule(
+        small_t_i8_route_key(group_size, model_q_heads, storage, width), window);
     if (routed.empty()) { return std::nullopt; }
     for (int index = 0; index <= kSmallTI8TiledTiers; ++index) {
         const auto tier = static_cast<SmallTI8Tier>(index);
@@ -77,6 +80,12 @@ SmallTI8Tier small_t_i8_select_tier(std::int32_t group_size, std::int32_t model_
             small_t_i8_routed_tier(group_size, model_q_heads, storage, width, window);
         routed && (*routed != Pipelined || !partition.strided())) {
         return *routed;
+    }
+    if (group_size == CausalD256H16Kv4::GroupSize) {
+        // One Q row tile up to four columns and two up to eight: more warps a CTA on small grids,
+        // as six query heads per KV head take with two row tiles.
+        const std::int32_t small_window = width >= 6 ? 8198 : 1029;
+        return rows == 2 && window <= small_window ? W16C1K32 : W8C2K32;
     }
     if (width >= 6) {
         // Small grids need more warps per CTA. From 2K to 8K, Bc=64 halves key loop iterations;
@@ -109,16 +118,16 @@ SmallTI8Tier small_t_i8_select_tier(std::int32_t group_size, std::int32_t model_
 
 namespace {
 
-// Sums each key tile's PV products in FP16 where the device profile's "attn_pv_f16" says "on"
+// Sums each key tile's PV products in FP16 where the device profile's "attn_pv_f16/decode" says "on"
 // (GeForce parts accumulate FP16 at twice their FP32-accumulator rate); NINFER_SMALLT_PV_F16=0|1
 // overrides the profile.
-bool small_t_pv_f16() {
+bool small_t_pv_f16(KvCacheStorage storage, int q, int kv) {
     static const int forced = [] {
         const char* value = std::getenv("NINFER_SMALLT_PV_F16");
         return value == nullptr ? -1 : (value[0] == '1' ? 1 : 0);
     }();
     if (forced >= 0) { return forced == 1; }
-    return device_route_schedule("attn_pv_f16", 1) == "on";
+    return pv_schedule(false, storage, q, kv);
 }
 
 // Calls `f.template operator()<Tier>()` when the geometry has the tier for `TokenTile` columns. The
@@ -167,7 +176,7 @@ void small_t_i8_partial_launch(std::int32_t width, KvCacheStorage storage, std::
         const SmallTI8Tier tier = small_t_i8_select_tier(Geometry::GroupSize, Geometry::ModelQHeads,
                                                          width, storage, launch.partition, window);
         // Invariant reductions keep the products of every key tile in FP32.
-        launch.pv_f16 = small_t_pv_f16() &&
+        launch.pv_f16 = small_t_pv_f16(storage, launch.q_heads, launch.q_heads / Geometry::GroupSize) &&
                         (tier == SmallTI8Tier::Pipelined || !launch.partition.segmented());
         with_small_t_width<Geometry>(width, [&]<int TokenTile>() {
             if constexpr (kSmallTI8TierBuilt<Geometry, TokenTile, SmallTI8Tier::Pipelined>) {
@@ -227,6 +236,8 @@ NINFER_SMALL_T_I8_DISPATCH(CausalD256H24Kv4, CausalAppendInput)
 NINFER_SMALL_T_I8_DISPATCH(CausalD256H24Kv4, CausalCachedInput)
 NINFER_SMALL_T_I8_DISPATCH(CausalD256H16Kv2, CausalAppendInput)
 NINFER_SMALL_T_I8_DISPATCH(CausalD256H16Kv2, CausalCachedInput)
+NINFER_SMALL_T_I8_DISPATCH(CausalD256H16Kv4, CausalAppendInput)
+NINFER_SMALL_T_I8_DISPATCH(CausalD256H16Kv4, CausalCachedInput)
 #undef NINFER_SMALL_T_I8_DISPATCH
 
 } // namespace ninfer::ops::detail

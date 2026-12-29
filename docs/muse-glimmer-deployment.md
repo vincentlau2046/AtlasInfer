@@ -1,0 +1,70 @@
+# Meta Muse Glimmer 1.5 30B NVFP4 部署与配置指南
+
+本指南覆盖 `AtlasInfer 0.2.17` 在单卡 32 GB NVIDIA Blackwell（RTX 5090 / 5090 D）与 24 GiB 容器内存上限下运行 **Meta Muse Glimmer 1.5 30B NVFP4** 的模型准备、精度-性能权衡及运行时调优。
+
+## 1. 架构与硬件预算
+
+- **模型结构**：52 层 Dense Transformer（`hidden_size=6656`、SwiGLU `19968`、32 Q / 2 KV、`head_dim=128`），按 `[SWA-2048, SWA-2048, SWA-2048, Global-NoPE]` 周期交替（39 层滑窗 F16 环形缓冲 + 13 层全注意力），词表 `202,048`；内置 5 层 NVFP4 DFlash2 草稿器与 50 块 ViT-G/14 视觉塔。无外部磁盘 PLE 表。
+- **单卡 32 GB 显存分配**：
+  - 文本 NVFP4 权重约 **16.1 GiB** + DFlash2 约 **2.4 GiB**（纯文本默认不驻留视觉塔）
+  - 剩余 **~13.5 GiB** 供 39 层滑窗环与 13 层全局 KV、多路并发和显存前缀复用
+  - 若开启 `ATLASINFER_VISION=1`，默认 `--vision-residency overlay` 从固定主机内存流式加载视觉塔，不挤占常驻显存
+
+## 2. 模型文件准备
+
+使用官方兼容的 v4 单文件转换产物（Apache-2.0 许可，含 `text` + `vision` + `dflash2`）：
+
+- 目录（默认）：`$HOME/models/muse-glimmer-1.5-nvfp4/`
+- 文件名：`Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer`（19,305,465,860 字节，约 17.98 GiB）
+- SHA-256：`8233f24ad7c3e6c3572f78cb4946a2f8f8c2b12426ab5721e39ef08fc0de86da`
+
+```bash
+sha256sum "$HOME/models/muse-glimmer-1.5-nvfp4/Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer"
+```
+
+也可以用 `tools/convert/muse_glimmer.py` 从 Hugging Face `meta-models/Muse-Glimmer-1.5-30B` 或 ModelOpt NVFP4 权重自行转换。
+
+## 3. 四个本地配置档位（`ATLASINFER_PROFILE`）
+
+| 档位 | 权重 / KV 路径 | 推测解码 | 上下文 / 并发 | 适用场景 |
+|---|---|---|---|---|
+| **`balanced`（默认）** | 原生 NVFP4 W4A4 + `int8` KV | DFlash2 (7) + 8-gram | 64K / 8 路 | 本地生产默认：显存减半、精度与 F16 持平，吞吐最优 |
+| **`desktop`** | 同 `balanced` + `--think-stitch tool-gap-spec` | DFlash2 (7) + 8-gram | 64K / 8 路 | 单用户 Coding Agent 多轮交互：后台剔除 ATEM `to=self` 推理并预缝合 `CP_clean` |
+| **`longctx`** | 原生 NVFP4 W4A4 + `k8v4` KV | DFlash2 (7) + 8-gram | 128K / 4 路 | 长上下文整仓代码分析与多文件审查 |
+| **`exact`** | `--nvfp4-w4a16` + `bf16` KV | DFlash2 (7) + `--draft-gemv-order` | 32K / 1 路 | 单槽严格贪心数值对齐与精度回归标定 |
+
+示例：
+
+```bash
+# 默认 balanced（64K / INT8 KV / DFlash2-7）
+./scripts/muse-glimmer-1.5.sh
+
+# 桌面 Coding Agent 模式（开启 Muse ATEM Tool-Gap SpecStitch）
+ATLASINFER_PROFILE=desktop ./scripts/muse-glimmer-1.5.sh
+
+# 128K 长上下文模式
+ATLASINFER_PROFILE=longctx ./scripts/muse-glimmer-1.5.sh
+
+# 开启多模态视觉输入（流式 overlay 驻留）
+ATLASINFER_VISION=1 ./scripts/muse-glimmer-1.5.sh
+```
+
+也可以通过 `docker compose -f compose.muse-glimmer.yaml up` 运行默认 `balanced` 档位。
+
+## 4. 适配到 Muse Glimmer 1.5 的 AtlasInfer 核心机制
+
+1. **零影子页缓存加载（`--host-weight-policy evict`）**：17.98 GiB v4 文件加载完成即通过 `fdatasync + POSIX_FADV_DONTNEED` 回收 Linux 页缓存，保证 24 GiB Cgroup 下 `host_weight_shadow_mib ≈ 0`、`swap_delta_mib == 0`。
+2. **Quartet-GDS 代价感知淘汰（`--tier-planner quartet-cost-aware`）**：主机/磁盘多层前缀镜像淘汰按复用频次、前缀恢复计算代价与占用字节打分，替代均匀 LRU。
+3. **Read-Priority Yield 与零重叠落盘**：后台异步溢写以 4 MiB 块 `fdatasync + POSIX_FADV_DONTNEED` 零页缓存推进，前台并发恢复读立即让步，保持 `restore_write_overlaps == 0`。
+4. **Cgroup 自适配主机缓存与页下界告警（`--host-cache-mib auto`）**：读取 Cgroup v2 内存硬限自动计算安全主机缓存预算，并在预算低于单快照基线时在 `/v1/status` 发出诊断告警。
+5. **Muse ATEM `to=self` Tool-Gap SpecStitch（`desktop` 档位）**：Muse Glimmer 1.5 采用 ATEM 协议（`<|start|>assistant to=self<|message|>...<|eom|><|start|>assistant to=<tool>...`）。在工具调用间隙、低并发空闲窗口，引擎基于 O(1) 显存快照（含 39 层滑窗环）后台预缝合剔除 `to=self` 推理段的干净上下文 `CP_clean`，下轮工具回传直接复用。
+6. **运行期不变式自愈（`--recover-invariant-failures`）**：默认开启，防范长序列高并发下的异常数值污染单槽并避免整进程崩溃。
+
+## 5. 运维与遥测
+
+- **就绪探针**：`GET http://127.0.0.1:18090/readyz`
+- **管理状态**：`GET http://127.0.0.1:18091/v1/status`（包含 `kv_dtype`、`tier_planner`、`host_cache_budget_mib`、`host_weight_shadow_mib`、`swap_delta_mib`、`restore_write_overlaps`、`specstitch` 与 `storage_io_status`）
+- **Prometheus 指标**：`GET http://127.0.0.1:18091/metrics`
+- **优雅停机**：`docker stop -t 90 atlasinfer-muse-glimmer`（保证内存中未刷盘的上下文镜像安全持久化至 `/cache/spill`）
+
+实测精度、吞吐与创新消融数据见 [docs/muse-glimmer-validation.md](muse-glimmer-validation.md)。
