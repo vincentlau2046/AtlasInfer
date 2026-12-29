@@ -90,3 +90,11 @@ third_party/media-sources/
 /.atlasfabric-atlasinfer/
 
 local_tls_material.h
+/SIGMETRICS/
+/paper/
+v0.2.*_audit.md
+v0.2.*_reevaluation.md
+/docs/PAPER-ROADMAP.md
+/docs/paper_macros.tex
+/scripts/*paper*
+/scripts/package-atc2027-artifact.py

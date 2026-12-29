@@ -324,6 +324,7 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.vram_prefix_tree           = options.vram_prefix_tree;
     engine_options.admission_batch            = options.admission_batch;
     engine_options.prefix_recheck             = options.prefix_recheck;
+    engine_options.qwen4_fixed_rows           = options.qwen4_fixed_rows;
     engine_options.kv_cache_automatic       = options.kv_cache_automatic;
     engine_options.loop_kv                  = options.loop_kv;
     engine_options.loop_depth               = options.loop_depth;
@@ -440,6 +441,10 @@ void GenerationService::refuse_family_options() const {
     // context caches of their own, with a prefix cache file and session slots but not the hybrid
     // prefix cache. Those options would start and do nothing.
     const std::string architecture = engine_->load_summary().architecture;
+    if (options_.qwen4_fixed_rows && architecture != "Qwen4ExpForCausalLM" &&
+        architecture != "Qwen4ForCausalLM") {
+        throw std::invalid_argument("--qwen4-fixed-rows requires the Flash-Next engine");
+    }
     const bool own_cache =
         architecture == "Gemma4ForCausalLM" || architecture == "FlintForCausalLM" ||
         architecture == "DeepseekV41ForCausalLM" || architecture == "HYV4FlashForCausalLM" ||

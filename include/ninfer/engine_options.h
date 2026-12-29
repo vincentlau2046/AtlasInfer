@@ -814,6 +814,7 @@ struct EngineOptions {
     // Flash-Next family only. Zero admits all free slots before a scheduler step.
     std::uint32_t admission_batch = 0;
     bool prefix_recheck = false;
+    bool qwen4_fixed_rows = false;
     // Per-GPU route profile (ops/common/device_route.h). "auto" installs the profile measured for
     // this device -- per route key, the entry at device_profile_path over the table compiled into
     // the binary; an entry measured against another route catalog is skipped -- and calibrates a

@@ -29,6 +29,10 @@ curl -fsS http://127.0.0.1:18091/v1/status
 
 客户端使用 `http://127.0.0.1:18090/v1` 和模型 ID `qwen4-35b-a3b-nvfp4`。管理口 18091 只用于本机运维。两个端口均绑定回环地址，默认直连服务没有鉴权，仅用于可信单用户主机。用 `docker stop -t 90 atlasinfer-qwen4` 关闭前台容器，缓存会保留，按业务数据管理其访问权限。每个实例需要独立缓存和端口。
 
+## 调度配置
+
+默认保留持久化缓存。需要减少磁盘竞争时，使用 `ATLASINFER_PROFILE=memory ./scripts/qwen4-35b.sh`。纯文本、贪心解码的一致性验证可选 `ATLASINFER_PROFILE=fixed ./scripts/qwen4-35b.sh`。后两种模式都不跨重启恢复提示词，切换前先停止现有实例。参见[适用范围和取舍](docs/qwen4-deployment.md)。
+
 ## 接入 AtlasFabric
 
 已安装 AtlasFabric 的用户可在独立数据根将本机 AtlasInfer 设为外部默认上游。先让容器就绪，再运行以下命令。初始化只运行一次，已有目录会被拒绝。若 9200 已被占用，给启动命令加 `--port 19200`，给检查命令加 `--gateway-port 19200`。

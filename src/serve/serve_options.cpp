@@ -499,6 +499,7 @@ std::string serve_usage_text(const char* argv0) {
            "                                survive restarts\n"
            "  --disk-kv-gib N               disk tier budget (default 64)\n"
            "  --disk-kv-async               Linux image cache: one background eviction writer\n"
+           "  --qwen4-fixed-rows            Flash-Next: isolate text prompt and decode rows\n"
            "  --prefix-recheck              Flash-Next: retry partial VRAM hits before prefill\n"
            "  --admission-batch N           Flash-Next: admissions per step (1..64, default all)\n"
            "  --disk-kv-restore             seed a new request's matching prefix from the\n"
@@ -972,6 +973,8 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             })) { continue; }
         if (product::switch_option(arg, "prefix-recheck",
                                    [&](bool on) { options.prefix_recheck = on; })) { continue; }
+        if (product::switch_option(arg, "qwen4-fixed-rows",
+                                   [&](bool on) { options.qwen4_fixed_rows = on; })) { continue; }
         if (arg == "--admission-batch") {
             const auto n = parse_nonnegative_int(require_value("--admission-batch"), "admission-batch");
             if (n < 1 || static_cast<std::uint32_t>(n) > kMaximumConcurrency) {
@@ -2281,6 +2284,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         options.context_cache.enabled                = false;
         options.context_cache.host_state_slots       = 0;
         options.context_cache.host_kv_capacity_bytes = 0;
+    }
+    if (options.qwen4_fixed_rows && (!options.context_cache.disk_kv_path.empty() ||
+        !options.context_cache.hybrid.persistent_file.empty() || options.prefix_recheck ||
+        options.think_stitch != ThinkStitchPolicy::Off)) {
+        throw std::invalid_argument("--qwen4-fixed-rows uses only aligned VRAM prefixes");
     }
     if (options.context_cache.disk_kv_async && options.context_cache.disk_kv_path.empty()) {
         throw std::invalid_argument("--disk-kv-async needs --disk-kv-path");

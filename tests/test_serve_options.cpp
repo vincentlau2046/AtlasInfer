@@ -1132,6 +1132,15 @@ int main() {
     failures += check(disabled_cache_capacity_rejected,
                       "root-only server mode accepted context-cache capacity options");
 
+    failures += check(!defaults.qwen4_fixed_rows &&
+                          parse({"ninfer-serve", "model.ninfer", "--qwen4-fixed-rows"}).qwen4_fixed_rows,
+                      "fixed rows must be opt-in");
+    bool fixed_disk_rejected = false;
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--qwen4-fixed-rows",
+                     "--disk-kv-path", "/tmp/l3"});
+    } catch (const std::invalid_argument&) { fixed_disk_rejected = true; }
+    failures += check(fixed_disk_rejected, "fixed rows must not resume unaligned disk states");
     const auto limited = parse({"ninfer-serve", "model.ninfer", "--prefix-recheck",
                                 "--admission-batch", "2"});
     failures += check(limited.prefix_recheck && limited.admission_batch == 2 &&

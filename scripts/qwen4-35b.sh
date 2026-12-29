@@ -26,6 +26,13 @@ models=$(cd -- "$models" && pwd -P)
 cache=$(cd -- "$cache" && pwd -P)
 [[ -w $cache && $cache != / && $models != / && $cache/ != "$models/"* && $models/ != "$cache/"* ]] ||
   { echo "Provide a separate writable cache directory" >&2; exit 2; }
+# Keep the persistent profile explicit. The other profiles never read old spill files.
+case "${ATLASINFER_PROFILE:-persistent}" in
+  persistent) tier=(--host-cache-mib 1024 --disk-kv-path /cache/spill --disk-kv-restore) ;;
+  memory) tier=(--host-cache-mib 1024) ;;
+  fixed) tier=(--qwen4-fixed-rows --resting-state-codec fp32 --decode-rounds-per-prefill 32) ;;
+  *) echo "ATLASINFER_PROFILE must be persistent, memory or fixed" >&2; exit 2 ;;
+esac
 exec docker run --rm --pull=never --stop-timeout 90 \
   --name "${ATLASINFER_CONTAINER_NAME:-atlasinfer-qwen4}" \
   --user "$(id -u):$(id -g)" --gpus "device=$gpu" --ulimit memlock=-1:-1 \
@@ -35,5 +42,4 @@ exec docker run --rm --pull=never --stop-timeout 90 \
   -p "127.0.0.1:$data:8080" -p "127.0.0.1:$admin:8081" \
   "$image" atlasinfer-serve "/models/$model" --ngram-table "/models/$table" \
   --ngram-residency disk --ngram-io direct --host-weight-policy evict --spec none \
-  --kv-dtype nvfp4 --max-context 32768 --max-concurrency 8 --host-cache-mib 1024 \
-  --disk-kv-path /cache/spill --disk-kv-restore "$@"
+  --kv-dtype nvfp4 --max-context 32768 --max-concurrency 8 "${tier[@]}" "$@"

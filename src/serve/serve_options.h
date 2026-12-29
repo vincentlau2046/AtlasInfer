@@ -134,6 +134,7 @@ struct ServeOptions {
     // Flash-Next family only. Zero admits all free slots before a scheduler step.
     std::uint32_t admission_batch = 0;
     bool prefix_recheck = false;
+    bool qwen4_fixed_rows = false;
     std::uint32_t tool_loop_guard                            = 4;
     HostWeightPolicy host_weight_policy    = HostWeightPolicy::Evict;
     LoopKvCache loop_kv                    = LoopKvCache::PerPass; // Inkling 2: --loop-kv

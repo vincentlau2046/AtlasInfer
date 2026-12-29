@@ -53,13 +53,13 @@ def stream(body, anthropic):
                 tokens=count, digest=digest.hexdigest())
 
 
-def coding(turns, worker, concurrency, direct):
+def coding(turns, worker, concurrency, direct, cap):
     rows = []
     for index, turn in enumerate(turns):
         if index:
             time.sleep(min(1.5, max(0, float(turn.get("tool_gap_ms", 0))/1000)))
         body = copy.deepcopy(turn["request"])
-        body.update(model=MODEL, stream=True, max_tokens=min(int(body.get("max_tokens") or 64), 64))
+        body.update(model=MODEL, stream=True, max_tokens=min(int(body.get("max_tokens") or cap), cap))
         if direct:
             body["thinking"] = {"type": "disabled"}
             body["temperature"] = 0.0
@@ -84,7 +84,7 @@ def shared(suffix, cap=160):
                        messages=[dict(role="user", content=prefix+suffix)]), False)
 
 
-def run(trace, concurrency, direct):
+def run(trace, concurrency, direct, parallelism=None, compare=None, cap=64):
     sessions = {}
     if trace:
         for line in trace.read_text().splitlines():
@@ -96,9 +96,9 @@ def run(trace, concurrency, direct):
         shared("Warmup.", 8)
     start = time.monotonic()
     rows = []
-    with ThreadPoolExecutor(concurrency) as pool:
+    with ThreadPoolExecutor(parallelism or concurrency) as pool:
         if trace:
-            for group in pool.map(lambda i: coding(groups[i % len(groups)], i, concurrency, direct), range(concurrency)):
+            for group in pool.map(lambda i: coding(groups[i % len(groups)], i, concurrency, direct, cap), range(concurrency)):
                 rows.extend(group)
         else:
             for wave in range(3):
@@ -109,11 +109,25 @@ def run(trace, concurrency, direct):
     gaps = sorted(g for r in rows for g in r["gaps"])
     def pct(data, q):
         return round(data[math.ceil(q*len(data))-1], 2) if data else None
-    print(json.dumps(dict(requests=len(rows), empty=len(rows)-len(first), seconds=round(seconds, 2),
+    result = dict(requests=len(rows), empty=len(rows)-len(first), seconds=round(seconds, 2),
                           tps=round(sum(r["tokens"] for r in rows)/seconds, 2),
                           first50=pct(first, .5), first95=pct(first, .95),
                           gap99=pct(gaps, .99), worst=pct(gaps, 1),
-                          hashes=[r["digest"] for r in rows])), flush=True)
+                          hashes=[r["digest"] for r in rows])
+    result["stalls_1s"] = sum(g >= 1000 for g in gaps)
+    if compare:
+        result["mismatches"] = differences(json.loads(compare.read_text()), result)
+    print(json.dumps(result), flush=True)
+    if result["empty"] or result.get("mismatches"):
+        raise SystemExit(1)
+
+
+def differences(reference, result):
+    """Compare every response in worker/turn order, including absent outputs."""
+    if reference["empty"] or reference["requests"] != len(reference["hashes"]):
+        raise ValueError("incomplete reference")
+    from itertools import zip_longest
+    return sum(a != b for a, b in zip_longest(reference["hashes"], result["hashes"]))
 
 
 if __name__ == "__main__":
@@ -121,5 +135,11 @@ if __name__ == "__main__":
     parser.add_argument("--trace", type=Path)
     parser.add_argument("--concurrency", type=int, choices=range(1, 65), default=8)
     parser.add_argument("--direct", action="store_true", help="disable thinking on trace requests")
+    parser.add_argument("--parallelism", type=int, choices=range(1, 65),
+                        help="limit simultaneous sessions without changing inputs or worker tags")
+    parser.add_argument("--compare", type=Path, help="fail on any visible output digest change")
+    parser.add_argument("--trace-cap", type=int, default=64, help="positive trace output token cap")
     args = parser.parse_args()
-    run(args.trace, args.concurrency, args.direct)
+    if args.trace_cap < 1:
+        parser.error("--trace-cap must be positive")
+    run(args.trace, args.concurrency, args.direct, args.parallelism, args.compare, args.trace_cap)

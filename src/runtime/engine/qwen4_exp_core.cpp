@@ -464,7 +464,10 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     executor.kv_cache                 = options.kv_cache;
     executor.kv_policy                = options.kv_policy;
     executor.kv_anchor_budget_pct     = options.kv_anchor_budget_pct;
-    executor.resting_state_codec      = options.resting_state_codec;
+    // A quantized recurrent snapshot changes logits only on cache hits, so peer
+    // arrival order would affect generation even with identical execution shapes.
+    executor.resting_state_codec = options.qwen4_fixed_rows ? RestingStateCodec::Fp32
+                                                           : options.resting_state_codec;
     executor.image_blocks             = options.context_cache.host_cache_sharing.value();
     // Host and disk experts trade device KV for expert slots by default; device experts stream it
     // only where every position's KV would crowd the device (on an RTX 3090, A3B's 262,144
@@ -891,6 +894,7 @@ struct Qwen4ExpCore::Impl {
     const bool reuse_prefixes;
     const std::uint32_t admission_batch;
     const bool prefix_recheck;
+    const bool fixed_rows;
     bool holds_ready = false; // every slot's hold snapshot has its buffers
     const std::uint32_t drafts; // MTP drafts a speculative round proposes; 0 without speculation
     const std::uint32_t lookup_ngram; // --lookup-ngram: tokens a context lookup matches; 0 is off
@@ -1028,7 +1032,8 @@ struct Qwen4ExpCore::Impl {
           domain(i.model->resources().public_token_count),
           structured_output(options.structured_output),
           reuse_prefixes(options.context_cache.enabled), admission_batch(options.admission_batch),
-          prefix_recheck(options.prefix_recheck), drafts(i.executor->draft_tokens()),
+          prefix_recheck(options.prefix_recheck), fixed_rows(options.qwen4_fixed_rows),
+          drafts(i.executor->draft_tokens()),
           lookup_ngram(options.speculative.lookup_ngram),
           lookup_drafts(i.executor->options().lookup_tokens),
           verify_drafts(i.executor->verify_tokens()),
@@ -1051,6 +1056,12 @@ struct Qwen4ExpCore::Impl {
                                                    *options.specstitch_protected_slots))
                                          : std::nullopt),
           specstitch_min_tokens(validate_specstitch_min_tokens(options.specstitch_min_tokens)) {
+        if (fixed_rows && (drafts || lookup_ngram || options.enable_vision ||
+                           think_stitch != ThinkStitchPolicy::Off || prefix_recheck ||
+                           !options.context_cache.disk_kv_path.empty() ||
+                           !options.context_cache.hybrid.persistent_file.empty())) {
+            throw std::invalid_argument("--qwen4-fixed-rows requires text, --spec none and no persistent cache");
+        }
         if (think_stitch != ThinkStitchPolicy::Off) {
             think_open_tokens  = i.frontend.tokenize_text("<think>", true);
             think_close_tokens = i.frontend.tokenize_text("</think>", true);
@@ -1149,7 +1160,7 @@ struct Qwen4ExpCore::Impl {
                                              : 0U,
                 device);
             const std::uint64_t budget =
-                sized.host_cache_budget_bytes.value_or(cache.host_kv_capacity_bytes);
+                fixed_rows ? 0 : sized.host_cache_budget_bytes.value_or(cache.host_kv_capacity_bytes);
             // The pages of two images of a whole context (where a prompt's turn closed and where
             // its sequence ended, what a new request stores first), within a quarter of the
             // budget, pinned now rather than while the request that displaces them waits. Without
@@ -1871,6 +1882,8 @@ struct Qwen4ExpCore::Impl {
     // Keeps what sequence `s` holds before its state goes: the prefix its last prompt's turn
     // closed at, and where it ended.
     void retire(std::uint32_t s) {
+        // A live decode endpoint does not have the arithmetic of a full prompt chunk.
+        if (fixed_rows) { return; }
         Slot& slot          = slots[s];
         const bool anchored = !slot.anchor.empty() && slot.anchor.size() <= slot.fed.size() &&
                               std::equal(slot.anchor.begin(), slot.anchor.end(), slot.fed.begin());
@@ -2266,8 +2279,10 @@ struct Qwen4ExpCore::Impl {
         // snapshot at the end of its last prompt when the prompt continues that, else from the
         // longest prefix the store keeps; what the sequence held goes to the store first.
         std::uint32_t reused = 0;
-        r.departs = reuse_prefixes && r.reusable && !r.branches ? furthest_departure(r) : 0;
-        if (reuse_prefixes && r.reusable) {
+        r.departs = !fixed_rows && reuse_prefixes && r.reusable && !r.branches
+                        ? furthest_departure(r) : 0;
+        // In fixed-row mode begin_prefill looks up only complete prompt chunks.
+        if (!fixed_rows && reuse_prefixes && r.reusable) {
             // A drafting request resumes only from a state its MTP block followed: a read's
             // prompt passes skip the block (stop_drafting).
             const bool drafting          = drafts_for(r);
@@ -2354,7 +2369,7 @@ struct Qwen4ExpCore::Impl {
         slot.disposable  = r.disposable;
         r.reused = r.prefilled = reused;
         place_departure(r, reused);
-        inject_sibling_frontier(r);
+        if (!fixed_rows) { inject_sibling_frontier(r); }
         if (std::getenv("NINFER_SPILL_TRACE")) {
             std::fprintf(stderr, "CACHE admit %zu %zu %u %zu %u\n",
                          static_cast<std::size_t>(r.slot), r.prompt_tokens.size(), reused,
@@ -2475,7 +2490,7 @@ struct Qwen4ExpCore::Impl {
             const std::uint32_t lead_tokens = prompt_step(*prefilling, true).tokens;
             std::uint32_t tokens            = 0;
             try {
-                if (executor.packs_prompts() && plain_prompt(*prefilling)) {
+                if (!fixed_rows && executor.packs_prompts() && plain_prompt(*prefilling)) {
                     tokens = packed_prefill_step(prefilling);
                 } else {
                     prefill_step(prefilling);
@@ -2517,6 +2532,9 @@ struct Qwen4ExpCore::Impl {
 
     [[nodiscard]] std::uint32_t decode_rounds_before(std::uint32_t tokens,
                                                      std::uint32_t active_decode_lanes = 0) const {
+        // With isolated rows, even a short prefill interrupts every stream. Honour
+        // the configured decode quantum also when only one or two lanes remain.
+        if (fixed_rows && active_decode_lanes != 0) { return decode_rounds_per_prefill; }
         if (tokens <= 64 && active_decode_lanes > 0 && active_decode_lanes < slots.size()) {
             return 0;
         }
@@ -3860,7 +3878,12 @@ struct Qwen4ExpCore::Impl {
                 next_mask(request);
             } catch (...) { fail(request, std::current_exception()); }
         }
-        if (!batch.empty()) { plain_step(batch); }
+        if (fixed_rows && batch.size() > 1) {
+            // Retain round-robin progress without a peer-dependent GEMM row count.
+            for (const auto& request : batch) { plain_step({request}); }
+        } else if (!batch.empty()) {
+            plain_step(batch);
+        }
         if (!speculative.empty()) { speculative_round(speculative); }
         {
             std::lock_guard lock(stats_mutex);
@@ -4779,6 +4802,24 @@ Qwen4ExpCore::make_request(GroupMember& member, std::optional<std::uint32_t>& bu
             request->checkpoint_at = at;
             request->shared_at.insert(
                 std::upper_bound(request->shared_at.begin(), request->shared_at.end(), at), at);
+        }
+    }
+    if (impl_->fixed_rows) {
+        // Peer arrivals must never change the sequence of prefill shapes. Only publish
+        // complete, chunk-aligned prompt states, never a partial tail or decoded state.
+        const auto n = static_cast<std::uint32_t>(request->prompt_tokens.size());
+        const auto chunk = impl_->instance.executor->options().prefill_chunk;
+        request->anchor_at = 0;
+        request->checkpoint_at = 0;
+        request->shared_at.clear();
+        request->vram_only_at.clear();
+        if (request->reusable && !options.execution.branches && impl_->vram_tree.enabled()) {
+            for (std::uint64_t at = chunk; at < n; at += chunk) {
+                if ((at / chunk) % 4 == 0 || n - at <= chunk) {
+                    request->shared_at.push_back(static_cast<std::uint32_t>(at));
+                }
+            }
+            request->vram_only_at = request->shared_at;
         }
     }
     request->prompt_summary  = prompt_summary;
