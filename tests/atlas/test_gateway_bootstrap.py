@@ -48,3 +48,25 @@ class Bootstrap(unittest.TestCase):
         with patch.object(atlasfabric, "request", side_effect=[answer, truncated]):
             with self.assertRaises(RuntimeError):
                 atlasfabric.smoke(18090, None)
+
+    def test_admin_status_invariants(self):
+        healthy = {
+            "state": "L0_ACTIVE",
+            "model_id": atlasfabric.MODEL,
+            "kv_dtype": "rk8v4",
+            "tier_planner": "quartet-cost-aware",
+            "swap_delta_mib": 0.0,
+            "host_weight_shadow_mib": 0.02,
+        }
+        with patch.object(atlasfabric, "request", return_value=healthy):
+            out = atlasfabric.verify_admin_status(18091)
+            self.assertEqual(out["state"], "L0_ACTIVE")
+        for bad in (
+            dict(healthy, state="LOADING"),
+            dict(healthy, model_id="other"),
+            dict(healthy, swap_delta_mib=1.5),
+            dict(healthy, host_weight_shadow_mib=128.0),
+        ):
+            with patch.object(atlasfabric, "request", return_value=bad):
+                with self.assertRaises(RuntimeError):
+                    atlasfabric.verify_admin_status(18091)

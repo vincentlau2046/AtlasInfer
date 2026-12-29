@@ -499,6 +499,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                survive restarts\n"
            "  --disk-kv-gib N               disk tier budget (default 64)\n"
            "  --disk-kv-async               Linux image cache: one background eviction writer\n"
+           "  --disk-kv-write-mib-s N       Linux async disk-KV write rate cap in MiB/s (0: unpaced,\n"
+           "                                default 0; applies only with --disk-kv-async)\n"
            "  --qwen4-fixed-rows            Flash-Next: isolate text prompt and decode rows\n"
            "  --prefix-recheck              Flash-Next: retry partial VRAM hits before prefill\n"
            "  --admission-batch N           Flash-Next: admissions per step (1..64, default all)\n"
@@ -971,6 +973,12 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
 #endif
                 options.context_cache.disk_kv_async = on;
             })) { continue; }
+        if (arg == "--disk-kv-write-mib-s") {
+            const auto mib_s =
+                parse_nonnegative_int(require_value("--disk-kv-write-mib-s"), "disk-kv-write-mib-s");
+            options.context_cache.disk_kv_write_mib_s = static_cast<std::uint64_t>(mib_s);
+            continue;
+        }
         if (product::switch_option(arg, "prefix-recheck",
                                    [&](bool on) { options.prefix_recheck = on; })) { continue; }
         if (product::switch_option(arg, "qwen4-fixed-rows",
@@ -2292,6 +2300,9 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     }
     if (options.context_cache.disk_kv_async && options.context_cache.disk_kv_path.empty()) {
         throw std::invalid_argument("--disk-kv-async needs --disk-kv-path");
+    }
+    if (options.context_cache.disk_kv_write_mib_s > 0 && !options.context_cache.disk_kv_async) {
+        throw std::invalid_argument("--disk-kv-write-mib-s needs --disk-kv-async");
     }
     if (options.context_cache.disk_kv_path.empty() &&
         (options.context_cache.disk_kv_restore || options.context_cache.disk_kv_directstorage ||

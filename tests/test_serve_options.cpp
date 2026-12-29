@@ -1151,7 +1151,20 @@ int main() {
     failures += check(parse({"ninfer-serve", "model.ninfer", "--disk-kv-path", "/tmp/l3",
                              "--disk-kv-async"}).context_cache.disk_kv_async,
                       "background eviction requires an explicit disk tier");
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--disk-kv-path", "/tmp/l3",
+                             "--disk-kv-async", "--disk-kv-write-mib-s", "256"})
+                              .context_cache.disk_kv_write_mib_s == 256,
+                      "async write rate cap must reach context cache options");
 #endif
+    failures += check(defaults.context_cache.disk_kv_write_mib_s == 0,
+                      "disk kv write pacing must default to unpaced (0)");
+    bool pace_without_async = false;
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--disk-kv-path", "/tmp/l3",
+                     "--disk-kv-write-mib-s", "256"});
+    } catch (const std::invalid_argument&) { pace_without_async = true; }
+    failures += check(pace_without_async,
+                      "disk kv write pacing must require --disk-kv-async");
     for (const auto* n : {"0", "65"}) {
         bool rejected = false;
         try { (void)parse({"ninfer-serve", "model.ninfer", "--admission-batch", n}); }

@@ -210,12 +210,13 @@ SparseAttentionWeights bind_attention_share(Bindings& b, const TextConfig& c, co
     const std::string a = p + "attention/", i = p + "indexer/";
     const std::vector<std::string> input{p + "mixer_input"};
     const std::uint64_t iq = std::uint64_t(c.indexer_n_heads) * c.indexer_head_dim;
-    const auto whole = [&](const std::string& name, const Shape& shape,
-                           const std::vector<std::string>& inputs,
-                           std::optional<QType> format) {
-        if (rank != 0) { return replica(b, name, shape, inputs, format, rank); }
-        return shape.size() == 1 ? b.direct(name, shape, format.value_or(QType::BF16))
-                                 : b.parameter(name, shape, inputs);
+    const auto whole_direct = [&](const std::string& name, std::uint64_t dim, QType format) {
+        return rank == 0 ? b.direct(name, {dim}, format)
+                         : replica(b, name, {dim}, {}, format, rank);
+    };
+    const auto whole_param = [&](const std::string& name, std::uint64_t rows, std::uint64_t cols) {
+        return rank == 0 ? b.parameter(name, {rows, cols}, input)
+                         : replica(b, name, {rows, cols}, input, {}, rank);
     };
     SparseAttentionWeights out;
     out.query      = b.piece(a + "query", {q, h}, input, {}, rank, row_piece(query));
@@ -224,12 +225,12 @@ SparseAttentionWeights bind_attention_share(Bindings& b, const TextConfig& c, co
     out.value      = b.piece(a + "value", {kv, h}, input, {}, rank, row_piece(heads));
     out.output     = b.piece(a + "output", {h, q}, {a + "gated_output"}, {}, rank,
                              column_piece({query}));
-    out.query_norm       = whole(a + "query_norm", {c.head_dim}, {}, scalar_format(c));
-    out.key_norm         = whole(a + "key_norm", {c.head_dim}, {}, scalar_format(c));
-    out.index_query      = whole(i + "query", {iq, h}, input, {});
-    out.index_key        = whole(i + "key", {c.indexer_head_dim, h}, input, {});
-    out.index_query_norm = whole(i + "query_norm", {c.indexer_head_dim}, {}, scalar_format(c));
-    out.index_key_norm   = whole(i + "key_norm", {c.indexer_head_dim}, {}, scalar_format(c));
+    out.query_norm       = whole_direct(a + "query_norm", c.head_dim, scalar_format(c));
+    out.key_norm         = whole_direct(a + "key_norm", c.head_dim, scalar_format(c));
+    out.index_query      = whole_param(i + "query", iq, h);
+    out.index_key        = whole_param(i + "key", c.indexer_head_dim, h);
+    out.index_query_norm = whole_direct(i + "query_norm", c.indexer_head_dim, scalar_format(c));
+    out.index_key_norm   = whole_direct(i + "key_norm", c.indexer_head_dim, scalar_format(c));
     return out;
 }
 

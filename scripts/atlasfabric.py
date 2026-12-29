@@ -37,6 +37,25 @@ def verify_server(port):
         raise RuntimeError("Qwen4 is not served on this port")
 
 
+def verify_admin_status(admin_port):
+    status = request(admin_port, "/v1/status")
+    if status.get("state") != "L0_ACTIVE":
+        raise RuntimeError(f"unexpected residency state: {status.get('state')!r}")
+    if status.get("model_id") != MODEL:
+        raise RuntimeError(f"unexpected model_id on admin port: {status.get('model_id')!r}")
+    swap_mib = float(status.get("swap_delta_mib", 0.0))
+    if swap_mib != 0.0:
+        raise RuntimeError(f"non-zero swap_delta_mib: {swap_mib}")
+    shadow_mib = float(status.get("host_weight_shadow_mib", 0.0))
+    if shadow_mib >= 64.0:
+        raise RuntimeError(f"host_weight_shadow_mib too high: {shadow_mib}")
+    print(
+        f"PASS /v1/status state={status['state']} kv={status.get('kv_dtype')} "
+        f"planner={status.get('tier_planner')} shadow={shadow_mib:.3f}MiB swap={swap_mib:.1f}MiB"
+    )
+    return status
+
+
 def initialize(root, port):
     if root.exists():
         raise FileExistsError(f"refusing to overwrite {root}")
@@ -106,12 +125,15 @@ if __name__ == "__main__":
     parser.add_argument("action", choices=["init", "check", "direct"])
     parser.add_argument("--root", type=Path, default=Path.home() / ".atlasfabric-atlasinfer")
     parser.add_argument("--data-port", type=int, default=18090)
+    parser.add_argument("--admin-port", type=int, default=18091)
     parser.add_argument("--gateway-port", type=int, default=9200)
     args = parser.parse_args()
     if args.action == "init":
         initialize(args.root, args.data_port)
     elif args.action == "direct":
         verify_server(args.data_port)
+        if args.admin_port > 0:
+            verify_admin_status(args.admin_port)
         smoke(args.data_port, None)
     else:
         status = request(args.gateway_port, "/api/status")

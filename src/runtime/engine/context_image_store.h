@@ -197,6 +197,8 @@ struct ContextImageStoreOptions {
     // leaves the tier write-only.
     bool disk_restore = false;
     bool async_eviction = false;
+    // Optional background eviction rate cap in MiB/s (0 = unthrottled; async writer only).
+    std::uint64_t async_write_mib_s = 0;
     // The stable bytes at the start of an image at a position (see above), in which images of one
     // state share pages; without a function, each image has pages of its own.
     std::function<std::uint64_t(std::uint32_t)> stable_bytes;
@@ -252,6 +254,7 @@ context_image_store_options(const ContextCacheOptions& cache, std::uint64_t host
                                                              : (std::uint64_t(64) << 30);
         out.disk_restore = cache.disk_kv_restore;
         out.async_eviction = cache.disk_kv_async;
+        out.async_write_mib_s = cache.disk_kv_write_mib_s;
     }
     return out;
 }
@@ -320,6 +323,7 @@ public:
         finish_spill();
 #if defined(__linux__)
         async_ = options.async_eviction;
+        async_write_mib_s_ = options.async_write_mib_s;
         trace_ = std::getenv("NINFER_SPILL_TRACE") != nullptr;
 #endif
         host_budget_  = options.host_budget / kPageBytes * kPageBytes;
@@ -1113,9 +1117,11 @@ private:
         }
     }
 
-    // Linux-native paced Tier-3 NVMe writer: writes in 4 MiB chunks with fdatasync(), drops clean
-    // spill pages via POSIX_FADV_DONTNEED (preserving zero-shadow Cgroup v2 accounting), and applies
-    // an 800 MiB/s token-bucket sleep yield (>0.5 ms) so sequential spills do not starve O_DIRECT PLE.
+    // Linux-native zero-shadow Tier-3 NVMe writer: writes in 4 MiB chunks with fdatasync() and
+    // drops clean spill pages via POSIX_FADV_DONTNEED so Cgroup v2 file cache stays near zero.
+    // Synchronous inline eviction (`ready == nullptr`) runs unpaced so admission never stalls on
+    // voluntary sleeps; optional rate pacing (`async_write_mib_s_ > 0`) applies only to the
+    // background writer (`ready != nullptr`) that can overlap concurrent PLE reads.
 #if defined(__linux__)
     bool write_file_linux(const std::filesystem::path& path, const Image& image,
                           std::atomic<std::size_t>* ready = nullptr) const {
@@ -1148,9 +1154,12 @@ private:
              write_all(image.media.data(), sizeof(ContextMediaMark) * image.media.size());
 
         constexpr std::uint64_t kPacedWriteChunk = 4ULL << 20;
-        constexpr double kTargetBytesPerSec      = 800.0 * 1024.0 * 1024.0;
-        const auto t0                            = std::chrono::steady_clock::now();
-        std::uint64_t bytes_written              = 0;
+        const double target_bytes_per_sec =
+            (ready != nullptr && async_write_mib_s_ > 0)
+                ? static_cast<double>(async_write_mib_s_) * 1024.0 * 1024.0
+                : 0.0;
+        const auto t0               = std::chrono::steady_clock::now();
+        std::uint64_t bytes_written = 0;
 
         for (std::uint64_t at = 0; ok && at < image.bytes; at += kPageBytes) {
             const auto* base        = image.pages[at / kPageBytes].get();
@@ -1167,12 +1176,16 @@ private:
                 }
                 (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
                 bytes_written += chunk;
-                const double expected_s = static_cast<double>(bytes_written) / kTargetBytesPerSec;
-                const double elapsed_s =
-                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                const double sleep_s = expected_s - elapsed_s;
-                if (!ready && sleep_s > 0.0005) {
-                    std::this_thread::sleep_for(std::chrono::duration<double>(sleep_s));
+                if (target_bytes_per_sec > 0.0) {
+                    const double expected_s =
+                        static_cast<double>(bytes_written) / target_bytes_per_sec;
+                    const double elapsed_s =
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
+                            .count();
+                    const double sleep_s = expected_s - elapsed_s;
+                    if (sleep_s > 0.0005) {
+                        std::this_thread::sleep_for(std::chrono::duration<double>(sleep_s));
+                    }
                 }
             }
             if (ok && ready) {
@@ -1329,6 +1342,7 @@ private:
 
     std::unique_ptr<Spill> pending_;
     [[maybe_unused]] bool async_ = false;
+    [[maybe_unused]] std::uint64_t async_write_mib_s_ = 0;
     bool trace_ = false;
     std::uint64_t host_budget_ = 0, host_reserve_ = 0, host_used_ = 0;
     std::uint64_t disk_budget_ = 0, disk_used_ = 0;

@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Foreground OCI launcher. Docker owns shutdown, with a grace period for flushing images.
 set -euo pipefail
-image=${ATLASINFER_IMAGE:-atlasinfer:qwen4-35b-0.2.14-sm120a}
+image=${ATLASINFER_IMAGE:-atlasinfer:qwen4-35b-0.2.15-sm120a}
 models=${ATLASINFER_MODEL_DIR:-$HOME/models/qwen4-35b-a3b-ninfer}
 cache=${ATLASINFER_CACHE_DIR:-$HOME/.cache/atlasinfer/qwen4-35b}
 gpu=${ATLASINFER_GPU_ID:-0}
 data=${ATLASINFER_DATA_PORT:-18090}
 admin=${ATLASINFER_ADMIN_PORT:-18091}
+kv_dtype=${ATLASINFER_KV_DTYPE:-rk8v4}
+tier_planner=${ATLASINFER_TIER_PLANNER:-quartet-cost-aware}
 model=qwen4-35b-a3b-nvfp4.ninfer
 table=Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer
 
@@ -26,12 +28,13 @@ models=$(cd -- "$models" && pwd -P)
 cache=$(cd -- "$cache" && pwd -P)
 [[ -w $cache && $cache != / && $models != / && $cache/ != "$models/"* && $models/ != "$cache/"* ]] ||
   { echo "Provide a separate writable cache directory" >&2; exit 2; }
-# Keep the persistent profile explicit. The other profiles never read old spill files.
+# Keep the persistent and desktop profiles explicit. memory/fixed never read old spill files.
 case "${ATLASINFER_PROFILE:-persistent}" in
-  persistent) tier=(--host-cache-mib 1024 --disk-kv-path /cache/spill --disk-kv-restore) ;;
-  memory) tier=(--host-cache-mib 1024) ;;
-  fixed) tier=(--qwen4-fixed-rows --resting-state-codec fp32 --decode-rounds-per-prefill 32) ;;
-  *) echo "ATLASINFER_PROFILE must be persistent, memory or fixed" >&2; exit 2 ;;
+  persistent) tier=(--spec none --host-cache-mib 1024 --disk-kv-path /cache/spill --disk-kv-restore) ;;
+  desktop) tier=(--spec mtp --draft-tokens 4 --lookup-ngram 8 --think-stitch tool-gap-spec --host-cache-mib 1024 --disk-kv-path /cache/spill --disk-kv-restore) ;;
+  memory) tier=(--spec none --host-cache-mib 1024) ;;
+  fixed) tier=(--spec none --qwen4-fixed-rows --resting-state-codec fp32 --decode-rounds-per-prefill 32) ;;
+  *) echo "ATLASINFER_PROFILE must be persistent, desktop, memory or fixed" >&2; exit 2 ;;
 esac
 exec docker run --rm --pull=never --stop-timeout 90 \
   --name "${ATLASINFER_CONTAINER_NAME:-atlasinfer-qwen4}" \
@@ -41,5 +44,6 @@ exec docker run --rm --pull=never --stop-timeout 90 \
   --mount "type=bind,src=$cache,dst=/cache" \
   -p "127.0.0.1:$data:8080" -p "127.0.0.1:$admin:8081" \
   "$image" atlasinfer-serve "/models/$model" --ngram-table "/models/$table" \
-  --ngram-residency disk --ngram-io direct --host-weight-policy evict --spec none \
-  --kv-dtype nvfp4 --max-context 32768 --max-concurrency 8 "${tier[@]}" "$@"
+  --ngram-residency disk --ngram-io direct --host-weight-policy evict \
+  --kv-dtype "$kv_dtype" --tier-planner "$tier_planner" \
+  --max-context 32768 --max-concurrency 8 "${tier[@]}" "$@"

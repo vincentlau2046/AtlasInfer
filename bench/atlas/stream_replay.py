@@ -9,8 +9,10 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import os
+
 MODEL = "qwen4-35b-a3b-nvfp4"
-URL = "http://127.0.0.1:18990/v1/"
+URL = os.environ.get("ATLASINFER_REPLAY_URL", "http://127.0.0.1:18990/v1/")
 client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 

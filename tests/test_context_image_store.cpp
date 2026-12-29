@@ -105,7 +105,7 @@ std::filesystem::path scratch() {
 
 void configure(Store& store, std::uint64_t pages, const std::filesystem::path& disk,
                bool restore, const std::string& profile = "test-image3-profile",
-               bool async_eviction = false) {
+               bool async_eviction = false, std::uint64_t async_write_mib_s = 0) {
     ContextImageStoreOptions options;
     options.host_budget  = pages * kPage;
     options.host_reserve = 4 * kPage;
@@ -113,6 +113,7 @@ void configure(Store& store, std::uint64_t pages, const std::filesystem::path& d
     options.disk_budget  = disk.empty() ? 0 : 64 * kPage;
     options.disk_restore = restore;
     options.async_eviction = async_eviction;
+    options.async_write_mib_s = async_write_mib_s;
     store.configure(options, profile, image_bytes, {});
     store.pin_reserve();
 }
@@ -295,6 +296,16 @@ void check_background_spill(const std::filesystem::path& root) {
         configure(store, 6, dir, true, "async-profile", true);
         check(loads(store, b, 200, 2) && loads(store, c, 300, 3) && loads(store, a, 100, 1),
               "each asynchronously evicted payload survives restart");
+    }
+    {
+        const auto paced_dir = root / "async-paced";
+        Store store;
+        configure(store, 6, paced_dir, true, "async-paced-profile", true, 512);
+        (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 11));
+        (void)store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(), save(200, 12));
+        store.spill_to_disk();
+        check(on_disk(paced_dir) == 2 && loads(store, a, 100, 11) && loads(store, b, 200, 12),
+              "paced background eviction preserves payloads byte for byte");
     }
     {
         Store store;

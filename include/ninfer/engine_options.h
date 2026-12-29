@@ -319,6 +319,8 @@ struct ContextCacheOptions {
     bool disk_kv_restore = false;
     // Linux ContextImageStore only. One in-flight write charged to the host page budget.
     bool disk_kv_async = false;
+    // Optional background eviction rate cap in MiB/s (0 = unthrottled; requires --disk-kv-async).
+    std::uint64_t disk_kv_write_mib_s = 0;
     // Restore reads go through Microsoft DirectStorage (Windows builds with NINFER_DIRECTSTORAGE);
     // any other build refuses it at load. A failed batch falls back to mapped reads.
     bool disk_kv_directstorage = false;

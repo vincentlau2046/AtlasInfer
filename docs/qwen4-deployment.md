@@ -7,11 +7,11 @@
 使用已构建镜像做离线交付时，在构建机执行以下命令，并通过可信渠道分别传递归档和校验值。归档不含模型。
 
 ```bash
-docker save -o atlasinfer-0.2.14.tar atlasinfer:qwen4-35b-0.2.14-sm120a
-sha256sum atlasinfer-0.2.14.tar > atlasinfer-0.2.14.tar.sha256
+docker save -o atlasinfer-0.2.15.tar atlasinfer:qwen4-35b-0.2.15-sm120a
+sha256sum atlasinfer-0.2.15.tar > atlasinfer-0.2.15.tar.sha256
 # 在目标机执行
-sha256sum -c atlasinfer-0.2.14.tar.sha256
-docker load -i atlasinfer-0.2.14.tar
+sha256sum -c atlasinfer-0.2.15.tar.sha256
+docker load -i atlasinfer-0.2.15.tar
 ```
 
 ## 模型准备
@@ -39,7 +39,7 @@ python3.11 tools/atlas/verify_artifact.py --model-dir "$ATLASINFER_MODEL_DIR"
 
 ## 容器与网关
 
-首选 [Docker 启动脚本](../scripts/qwen4-35b.sh)。指定单卡编号 `ATLASINFER_GPU_ID`，可设置 `ATLASINFER_IMAGE` 为本机已加载的完整镜像 ID。通过 `ATLASINFER_DATA_PORT`、`ATLASINFER_ADMIN_PORT` 和 `ATLASINFER_CACHE_DIR` 更换端口和缓存目录。把脚本以普通用户运行，缓存与模型目录不得嵌套。缓存存放提示词和模型状态，切勿纳入 Git 或镜像。
+首选 [Docker 启动脚本](../scripts/qwen4-35b.sh)。指定单卡编号 `ATLASINFER_GPU_ID`，可设置 `ATLASINFER_IMAGE` 为本机已加载的完整镜像 ID。通过 `ATLASINFER_DATA_PORT`、`ATLASINFER_ADMIN_PORT`、`ATLASINFER_CACHE_DIR` 更换端口和缓存目录，通过 `ATLASINFER_KV_DTYPE`（默认 `rk8v4`，可显式切回 `nvfp4`）和 `ATLASINFER_TIER_PLANNER`（默认 `quartet-cost-aware`）覆盖 KV 精度与分级调度策略。把脚本以普通用户运行，缓存与模型目录不得嵌套。缓存存放提示词和模型状态，切勿纳入 Git 或镜像。
 
 也提供 [Compose 配置](../compose.yaml)。先构建镜像，再在启用 Compose 的主机运行以下命令。两种启动方式只能选一种。
 
@@ -58,13 +58,16 @@ docker compose up -d --no-build
 
 | 模式 | 使用场景 | 代价 |
 |---|---|---|
-| persistent（默认） | 跨重启复用提示词，1 GiB 主机缓存加磁盘恢复 | 淘汰时的同步写入可能让其他流停顿数秒 |
-| memory | 无跨重启需求的低延迟业务，1 GiB 主机缓存及显存树 | 不读写原磁盘缓存，重启后冷启动，批形状仍受同伴请求影响 |
-| fixed | Qwen4 文本贪心解码复现检查，使用 --qwen4-fixed-rows 和 FP32 循环状态快照 | 不打包不同请求的预填充，逐请求执行解码，每轮仍轮转全部活跃槽。只复用完整分块边界的显存快照，关闭主机和磁盘恢复。完全并发时吞吐可能下降 |
+| persistent（默认） | 跨重启复用提示词，1 GiB 主机缓存加磁盘恢复，默认 `rk8v4` + `quartet-cost-aware` | 同步驱逐落盘采用 4 MiB 分块 `fdatasync + POSIX_FADV_DONTNEED` 零页缓存污染写入，重压下写盘延迟取决于本地 SSD 带宽 |
+| desktop | 单用户低并发桌面 Coding Agent（如 Claude Code）交互加速：在 `persistent` 基础上启用 `--spec mtp --draft-tokens 4 --lookup-ngram 8 --think-stitch tool-gap-spec` | 高并发下推测验证开销高于直解，建议仅用于 1–2 路交互 |
+| memory | 无跨重启需求的低延迟业务，1 GiB 主机缓存及显存前缀树 | 不读写磁盘缓存，重启后冷启动，批形状仍受同伴请求影响 |
+| fixed | Qwen4 文本贪心解码复现检查，使用 `--qwen4-fixed-rows` 和 FP32 循环状态快照 | 不打包不同请求的预填充，逐请求执行解码，每轮仍轮转全部活跃槽。只复用完整分块边界的显存快照，关闭主机和磁盘恢复。完全并发时吞吐下降 |
 
 ```bash
+ATLASINFER_PROFILE=desktop ./scripts/qwen4-35b.sh
+# 或减少磁盘竞争
 ATLASINFER_PROFILE=memory ./scripts/qwen4-35b.sh
-# 或在独立测试中选择
+# 或在独立测试中选择复现模式
 ATLASINFER_PROFILE=fixed ./scripts/qwen4-35b.sh
 ```
 
@@ -72,12 +75,13 @@ fixed 限定本次单 GPU、无草稿、纯文本服务配置。每四个预填�
 
 ## 可选调度策略
 
-下列参数可单独附在 `scripts/qwen4-35b.sh` 后。三项均默认关闭，保留原来按可用槽位准入、前缀匹配和同步限速写盘的行为。
+下列参数可单独附在 `scripts/qwen4-35b.sh` 后。四项均默认关闭，保留按可用槽位准入、同步无休眠零页缓存写盘的默认行为。
 
 | 参数 | 适用范围与成本 |
 |---|---|
 | `--prefix-recheck` | Flash-Next 系列的纯文本非草稿请求已部分命中时，在首次预填充前复查更长的可用显存前缀。新增一次查找。 |
 | `--admission-batch 2` | Flash-Next 每轮至多新接收两个请求，取值 1 到 64。保持 FIFO，可能改变批形状、输出和尾延迟。 |
 | `--disk-kv-async` | Linux ContextImageStore 需设置磁盘路径。最多一个后台驱逐写入任务，页仍计入锁页预算。逐块同步后释放已读页，完成后才发布文件。可能竞争 SSD 带宽，恢复和退出仍可能等待。 |
+| `--disk-kv-write-mib-s N` | 仅与 `--disk-kv-async` 组合使用：限制后台写入线程速率（单位 MiB/s，`0` 为不限速），避免后台写盘抢占同期 PLE 直读 NVMe 带宽。不会拖慢同步内联驱逐。 |
 
 组合仅供显式对照，结果见[验证记录](qwen4-validation.md)。如出现抖动，关闭容器并去掉附加参数重启。

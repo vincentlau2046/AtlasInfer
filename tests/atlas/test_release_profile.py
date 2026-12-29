@@ -40,7 +40,7 @@ class Release(unittest.TestCase):
             docker.chmod(0o700)
             env = dict(PATH=tmp + os.pathsep + os.environ["PATH"], HOME=tmp,
                        ATLASINFER_MODEL_DIR=str(models))
-            for profile in ("persistent", "fixed", "memory", "typo"):
+            for profile in ("persistent", "desktop", "fixed", "memory", "typo"):
                 with self.subTest(profile=profile):
                     env["ATLASINFER_PROFILE"] = profile
                     proc = subprocess.run(["bash", ROOT / "scripts/qwen4-35b.sh"], env=env,
@@ -51,9 +51,27 @@ class Release(unittest.TestCase):
                         self.assertNotIn("run", args)
                         continue
                     self.assertEqual(proc.returncode, 0, proc.stderr)
-                    self.assertEqual("--disk-kv-path" in args, profile == "persistent")
-                    self.assertEqual("--disk-kv-restore" in args, profile == "persistent")
+                    self.assertEqual(args[args.index("--kv-dtype") + 1], "rk8v4")
+                    self.assertEqual(args[args.index("--tier-planner") + 1], "quartet-cost-aware")
+                    self.assertEqual("--disk-kv-path" in args, profile in ("persistent", "desktop"))
+                    self.assertEqual("--disk-kv-restore" in args, profile in ("persistent", "desktop"))
                     self.assertEqual("--qwen4-fixed-rows" in args, profile == "fixed")
+                    if profile == "desktop":
+                        self.assertEqual(args[args.index("--spec") + 1], "mtp")
+                        self.assertEqual(args[args.index("--draft-tokens") + 1], "4")
+                        self.assertEqual(args[args.index("--lookup-ngram") + 1], "8")
+                        self.assertEqual(args[args.index("--think-stitch") + 1], "tool-gap-spec")
+                    else:
+                        self.assertEqual(args[args.index("--spec") + 1], "none")
+                        self.assertNotIn("--think-stitch", args)
                     if profile == "fixed":
                         self.assertEqual(args[args.index("--resting-state-codec") + 1], "fp32")
                         self.assertEqual(args[args.index("--decode-rounds-per-prefill") + 1], "32")
+            override_env = dict(env, ATLASINFER_PROFILE="persistent", ATLASINFER_KV_DTYPE="nvfp4",
+                                ATLASINFER_TIER_PLANNER="lru-uniform")
+            proc = subprocess.run(["bash", ROOT / "scripts/qwen4-35b.sh"], env=override_env,
+                                  text=True, capture_output=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            override_args = proc.stdout.splitlines()
+            self.assertEqual(override_args[override_args.index("--kv-dtype") + 1], "nvfp4")
+            self.assertEqual(override_args[override_args.index("--tier-planner") + 1], "lru-uniform")
