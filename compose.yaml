@@ -3,12 +3,13 @@
 # and host loopback-only dual-port bindings (127.0.0.1:18090 -> :8080, 127.0.0.1:18091 -> :8081).
 services:
   atlasinfer:
-    image: ${ATLASINFER_IMAGE:-atlasinfer:0.2.23-sm120a}
+    image: ${ATLASINFER_IMAGE:-atlasinfer:0.2.24-sm120a}
     build:
       context: .
       args:
         ARCHS: "120a"
     container_name: ${ATLASINFER_CONTAINER_NAME:-atlasinfer-qwen4}
+    restart: ${ATLASINFER_RESTART_POLICY:-unless-stopped}
     user: "${ATLASINFER_UID:-1000}:${ATLASINFER_GID:-1000}"
     read_only: true
     tmpfs:
@@ -21,8 +22,17 @@ services:
     memswap_limit: 24g
     stop_grace_period: 90s
     pull_policy: never
+    environment:
+      - ATLASINFER_ADMIN_TOKEN=${ATLASINFER_ADMIN_TOKEN:-}
+      - ATLASINFER_API_KEY=${ATLASINFER_API_KEY:-}
     ulimits:
       memlock: -1
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/readyz"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 30s
     ports:
       - "127.0.0.1:${ATLASINFER_DATA_PORT:-18090}:8080"
       - "127.0.0.1:${ATLASINFER_ADMIN_PORT:-18091}:8081"

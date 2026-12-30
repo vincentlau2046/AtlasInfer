@@ -359,6 +359,11 @@ def sample_resources(admin_url: str, container: str = "") -> dict[str, Any]:
         "swap_delta_mib": round(float(st.get("swap_delta_mib", 0.0)), 4),
         "disk_cache_used_mib": round(float(st.get("disk_cache_used_mib", 0.0)), 2),
         "disk_cache_budget_mib": round(float(st.get("disk_cache_budget_mib", 0.0)), 2),
+        "disk_cache_evictions": int(st.get("disk_cache_evictions", 0)),
+        "spill_async_count": int(st.get("spill_async_count", 0)),
+        "spill_sync_count": int(st.get("spill_sync_count", 0)),
+        "ple_read_p99_ms": round(float(st.get("ple_read_p99_ms", 0.0)), 2),
+        "restore_write_overlaps": int(st.get("restore_write_overlaps", 0)),
         "disk_spill_errors": int(st.get("disk_spill_errors", 0)),
         "corrupt_disk_images_removed": int(st.get("corrupt_disk_images_removed", 0)),
         "storage_io_status": st.get("storage_io_status"),
@@ -454,9 +459,19 @@ def evaluate_leak_assertions(
         "fd_flat": (fd_drift is None) or (fd_drift <= max_fd_drift),
         "disk_within_quota": not disk_over_quota,
         "zero_spill_errors": all(s["disk_spill_errors"] == 0 for s in samples),
+        "zero_overlaps": all(int(s.get("restore_write_overlaps", 0)) == 0 for s in samples),
     }
     checks["ok"] = all(
-        checks[k] for k in ("vram_flat", "cgroup_anon_flat", "swap_zero", "fd_flat", "disk_within_quota", "zero_spill_errors")
+        checks[k]
+        for k in (
+            "vram_flat",
+            "cgroup_anon_flat",
+            "swap_zero",
+            "fd_flat",
+            "disk_within_quota",
+            "zero_spill_errors",
+            "zero_overlaps",
+        )
     )
     return checks
 
@@ -467,6 +482,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--admin-url", default="http://127.0.0.1:18091")
     parser.add_argument("--model-id", required=True)
     parser.add_argument("--container", default="", help="Optional container name for /proc/<pid>/fd sampling")
+    parser.add_argument("--admin-token", default="", help="Optional admin token for periodic /admin/cache/evict")
+    parser.add_argument("--evict-every", type=int, default=0, help="Trigger POST /admin/cache/evict every N cycles (0=off)")
     parser.add_argument("--cycles", type=int, default=4, help="Number of soak cycles (or until --duration-s expires)")
     parser.add_argument("--duration-s", type=float, default=0.0, help="Optional minimum soak duration in seconds")
     parser.add_argument("--concurrency", type=int, default=4)
@@ -482,6 +499,7 @@ def main(argv: list[str] | None = None) -> int:
     errors: list[str] = []
     abort_results: list[dict[str, Any]] = []
     cancel_results: list[dict[str, Any]] = []
+    evict_results: list[dict[str, Any]] = []
 
     cycle = 0
     while True:
@@ -531,6 +549,20 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             errors.append(f"cycle={cycle}: cancel error: {exc}")
 
+        if args.evict_every > 0 and (cycle + 1) % args.evict_every == 0:
+            hdrs = {"Authorization": f"Bearer {args.admin_token}"} if args.admin_token else None
+            ev_code, ev_body = http_json(
+                "POST",
+                f"{args.admin_url.rstrip('/')}/admin/cache/evict",
+                payload={"tier": "all"},
+                headers=hdrs,
+                timeout=30.0,
+            )
+            ev_ok = (ev_code == 200)
+            evict_results.append({"cycle": cycle, "http_status": ev_code, "ok": ev_ok})
+            if not ev_ok:
+                errors.append(f"cycle={cycle}: periodic /admin/cache/evict failed (http={ev_code} body={ev_body})")
+
         samples.append(sample_resources(args.admin_url, args.container))
         cycle += 1
 
@@ -541,6 +573,19 @@ def main(argv: list[str] | None = None) -> int:
     max_gap_ms = max((t["max_gap_ms"] for t in all_turns), default=0.0)
     ttfts = sorted(t["ttft_ms"] for t in all_turns)
     ttft_p95 = ttfts[int(0.95 * (len(ttfts) - 1))] if ttfts else 0.0
+    disk_evictions_delta = int(samples[-1].get("disk_cache_evictions", 0)) - int(samples[0].get("disk_cache_evictions", 0))
+    peak_disk_used_mib = max((float(s.get("disk_cache_used_mib", 0.0)) for s in samples), default=0.0)
+    max_ple_p99 = max((float(s.get("ple_read_p99_ms", 0.0)) for s in samples), default=0.0)
+    max_overlaps = max((int(s.get("restore_write_overlaps", 0)) for s in samples), default=0)
+
+    # Keep full samples for short runs, or stride down to <=40 representative points for long endurance soaks
+    if len(samples) > 40:
+        stride = max(1, (len(samples) - 1) // 38)
+        emitted_samples = samples[::stride]
+        if emitted_samples[-1] is not samples[-1]:
+            emitted_samples.append(samples[-1])
+    else:
+        emitted_samples = samples
 
     report = {
         "schema_version": 1,
@@ -554,6 +599,10 @@ def main(argv: list[str] | None = None) -> int:
         "stalls_1s": stalls_1s,
         "max_gap_ms": round(max_gap_ms, 2),
         "ttft_p95_ms": round(ttft_p95, 2),
+        "peak_disk_cache_used_mib": round(peak_disk_used_mib, 2),
+        "disk_cache_evictions_delta": disk_evictions_delta,
+        "max_ple_read_p99_ms": round(max_ple_p99, 2),
+        "max_restore_write_overlaps": max_overlaps,
         "sse_aborts": {
             "count": len(abort_results),
             "all_ok": all(a["ok"] for a in abort_results),
@@ -564,9 +613,14 @@ def main(argv: list[str] | None = None) -> int:
             "all_ok": all(c["ok"] for c in cancel_results),
             "max_reclaim_ms": max((c["reclaim_ms"] for c in cancel_results), default=0.0),
         },
+        "periodic_evicts": {
+            "count": len(evict_results),
+            "all_ok": all(e["ok"] for e in evict_results),
+        },
         "leak_assertions": leaks,
         "errors": errors,
-        "samples": samples,
+        "sample_count_total": len(samples),
+        "samples": emitted_samples,
         "pass": (len(errors) == 0 and leaks["ok"] and len(all_turns) > 0),
     }
     text = json.dumps(report, indent=2)

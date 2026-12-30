@@ -91,6 +91,25 @@ bin="$home/$arch"
 [[ -x "$bin/atlasinfer-serve" ]] || { printf 'This image has no %s build.\n' "$arch" >&2; exit 1; }
 export PATH="$bin:$PATH"
 
+emit_serve_config() {
+  printf 'host = %s\nport = %s\nadmin-host = %s\nadmin-port = %s\n' \
+    "$NINFER_HOST" "$NINFER_PORT" "$ATLASINFER_ADMIN_HOST" "$ATLASINFER_ADMIN_PORT"
+  if [[ -n "${ATLASINFER_ADMIN_TOKEN:-}" ]]; then
+    if [[ "$ATLASINFER_ADMIN_TOKEN" == *$'\n'* || "$ATLASINFER_ADMIN_TOKEN" == *$'\r'* ]]; then
+      printf 'ATLASINFER_ADMIN_TOKEN must be single-line.\n' >&2
+      exit 2
+    fi
+    printf 'admin-token = %s\n' "$ATLASINFER_ADMIN_TOKEN"
+  fi
+  if [[ -n "${ATLASINFER_API_KEY:-}" ]]; then
+    if [[ "$ATLASINFER_API_KEY" == *$'\n'* || "$ATLASINFER_API_KEY" == *$'\r'* ]]; then
+      printf 'ATLASINFER_API_KEY must be single-line.\n' >&2
+      exit 2
+    fi
+    printf 'api-key = %s\n' "$ATLASINFER_API_KEY"
+  fi
+}
+
 case "$command" in
   run)
     model="${1:-qwen4-35b-a3b}"
@@ -104,13 +123,9 @@ case "$command" in
       exec "$bin/atlasinfer-serve" "$@"
     fi
     if [[ $# -gt 0 && "$1" != -* ]]; then
-      exec "$bin/atlasinfer-serve" "$1" \
-        --config <(printf 'host = %s\nport = %s\nadmin-host = %s\nadmin-port = %s\n' \
-          "$NINFER_HOST" "$NINFER_PORT" "$ATLASINFER_ADMIN_HOST" "$ATLASINFER_ADMIN_PORT") "${@:2}"
+      exec "$bin/atlasinfer-serve" "$1" --config <(emit_serve_config) "${@:2}"
     fi
-    exec "$bin/atlasinfer-serve" \
-      --config <(printf 'host = %s\nport = %s\nadmin-host = %s\nadmin-port = %s\n' \
-        "$NINFER_HOST" "$NINFER_PORT" "$ATLASINFER_ADMIN_HOST" "$ATLASINFER_ADMIN_PORT") "$@" ;;
+    exec "$bin/atlasinfer-serve" --config <(emit_serve_config) "$@" ;;
   atlasinfer-perplexity|ninfer-perplexity|perplexity)
     exec "$bin/atlasinfer-perplexity" "$@" ;;
   atlasinfer-calibrate|ninfer-calibrate|calibrate)

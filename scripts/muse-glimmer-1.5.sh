@@ -2,7 +2,7 @@
 # Foreground OCI launcher for Meta Muse Glimmer 1.5 30B NVFP4 on a single Blackwell GPU.
 # Docker owns shutdown, with a grace period for flushing context images.
 set -euo pipefail
-image=${ATLASINFER_IMAGE:-atlasinfer:0.2.23-sm120a}
+image=${ATLASINFER_IMAGE:-atlasinfer:0.2.24-sm120a}
 models=${ATLASINFER_MODEL_DIR:-$HOME/models/muse-glimmer-1.5-nvfp4}
 cache=${ATLASINFER_CACHE_DIR:-$HOME/.cache/atlasinfer/muse-glimmer-1.5}
 gpu=${ATLASINFER_GPU_ID:-0}

@@ -1,0 +1,113 @@
+groups:
+  - name: atlasinfer.reliability
+    interval: 15s
+    rules:
+      - alert: AtlasInferServiceNotActive
+        expr: atlas_model_state != 1
+        for: 2m
+        labels:
+          severity: critical
+          component: atlasinfer
+        annotations:
+          summary: "AtlasInfer model is not in L0_ACTIVE state (state={{ $value }})"
+          description: "AtlasInfer residency state has stayed outside L0_ACTIVE (1) for >2m (0=loading, 2=sleep, 3=unloaded)."
+
+      - alert: AtlasInferDiskWriteBackoffActive
+        expr: atlas_disk_write_backoff_active == 1
+        for: 30s
+        labels:
+          severity: critical
+          component: atlasinfer-storage
+        annotations:
+          summary: "AtlasInfer disk spill circuit-breaker backoff is active"
+          description: "Disk-tier checkpoint spills hit ENOSPC/EIO and entered circuit-breaker backoff. Inference continues in degraded mode; inspect free space on /cache and collect atlasinfer-support-bundle.py."
+
+      - alert: AtlasInferDiskSpillErrorsDetected
+        expr: increase(atlas_disk_spill_errors_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+          component: atlasinfer-storage
+        annotations:
+          summary: "AtlasInfer recorded {{ $value }} disk spill write error(s) in 5m"
+          description: "Check /cache disk space, mount permissions, and NVMe SMART health."
+
+      - alert: AtlasInferCorruptDiskImagesSelfHealed
+        expr: increase(atlas_corrupt_disk_images_removed_total[15m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+          component: atlasinfer-storage
+        annotations:
+          summary: "AtlasInfer self-healed {{ $value }} corrupt/truncated disk checkpoint(s)"
+          description: "Corrupt or truncated .img files were automatically unlinked without interrupting serving. Verify power stability and SSD health."
+
+      - alert: AtlasInferStorageIODegraded
+        expr: atlas_storage_io_degraded == 1
+        for: 1m
+        labels:
+          severity: warning
+          component: atlasinfer-storage
+        annotations:
+          summary: "AtlasInfer runtime storage I/O is degraded"
+          description: "Check /v1/status storage_io_status (degraded_disk_write_error, degraded_ple_read_tail, or degraded_restore_overlap)."
+
+      - alert: AtlasInferPleReadTailHigh
+        expr: atlas_ple_direct_read_latency_ms{quantile="0.99"} > 25
+        for: 1m
+        labels:
+          severity: warning
+          component: atlasinfer-storage
+        annotations:
+          summary: "Qwen4 PLE direct read P99 latency exceeded 25ms ({{ $value }}ms)"
+          description: "Heavy write contention on a shared NVMe can elevate PLE read tail. Consider separating ATLASINFER_CACHE_DIR onto a dedicated NVMe."
+
+      - alert: AtlasInferRestoreWriteOverlapDetected
+        expr: increase(atlas_restore_write_overlaps_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          component: atlasinfer-storage
+        annotations:
+          summary: "Async disk spill overlapped active restore read ({{ $value }})"
+          description: "Read-priority yield invariant violated; collect support bundle and report regression."
+
+      - alert: AtlasInferSwapDetected
+        expr: atlas_host_swap_delta_bytes > 1048576 or atlas_cgroup_memory_bytes{field="swap"} > 1048576
+        for: 30s
+        labels:
+          severity: critical
+          component: atlasinfer-memory
+        annotations:
+          summary: "AtlasInfer container swap activity detected (>1 MiB)"
+          description: "Verify --memory-swap equals --memory and check host memory headroom."
+
+      - alert: AtlasInferHostWeightShadowLeak
+        expr: atlas_host_ram_bytes{part="weight_shadow"} > 67108864
+        for: 1m
+        labels:
+          severity: warning
+          component: atlasinfer-memory
+        annotations:
+          summary: "Host weight page-cache shadow exceeded 64 MiB"
+          description: "Verify --host-weight-policy evict is active."
+
+      - alert: AtlasInferCgroupMemoryNearCeiling
+        expr: atlas_cgroup_memory_bytes{field="limit"} > 0 and (atlas_cgroup_memory_bytes{field="current"} / atlas_cgroup_memory_bytes{field="limit"}) > 0.90
+        for: 2m
+        labels:
+          severity: warning
+          component: atlasinfer-memory
+        annotations:
+          summary: "AtlasInfer container Cgroup memory exceeded 90% of limit"
+          description: "Consider lowering ATLASINFER_HOST_CACHE_MAX_MIB or checking for host cache pressure."
+
+      - alert: AtlasInferDiskCacheQuotaNearFull
+        expr: atlas_disk_cache_budget_bytes > 0 and (atlas_disk_cache_used_bytes / atlas_disk_cache_budget_bytes) > 0.95
+        for: 5m
+        labels:
+          severity: info
+          component: atlasinfer-storage
+        annotations:
+          summary: "AtlasInfer disk cache is above 95% of configured quota (LRU eviction active)"
+          description: "Normal under sustained multi-session churn; increase ATLASINFER_DISK_KV_GIB if warm hit rate drops."

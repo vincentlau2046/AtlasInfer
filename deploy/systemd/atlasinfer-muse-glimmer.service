@@ -1,0 +1,22 @@
+[Unit]
+Description=AtlasInfer — Meta Muse Glimmer 1.5 30B NVFP4 Local Inference Service
+Documentation=https://github.com/vincentlau2046/AtlasInfer
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/AtlasInfer
+Environment=ATLASINFER_RESTART_POLICY=no
+EnvironmentFile=-%h/.config/atlasinfer/muse-glimmer.env
+ExecStartPre=/usr/bin/docker compose -f %h/AtlasInfer/compose.muse-glimmer.yaml config -q
+ExecStart=/usr/bin/docker compose -f %h/AtlasInfer/compose.muse-glimmer.yaml up --no-build --remove-orphans
+ExecStop=/usr/bin/docker compose -f %h/AtlasInfer/compose.muse-glimmer.yaml down --timeout 90
+TimeoutStartSec=180
+TimeoutStopSec=95
+Restart=on-failure
+RestartSec=5
+KillMode=process
+
+[Install]
+WantedBy=default.target

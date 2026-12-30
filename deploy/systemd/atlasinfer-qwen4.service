@@ -1,0 +1,22 @@
+[Unit]
+Description=AtlasInfer — Qwen4-35B-A3B NVFP4 Local Inference Service
+Documentation=https://github.com/vincentlau2046/AtlasInfer
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/AtlasInfer
+Environment=ATLASINFER_RESTART_POLICY=no
+EnvironmentFile=-%h/.config/atlasinfer/qwen4.env
+ExecStartPre=/usr/bin/docker compose -f %h/AtlasInfer/compose.yaml config -q
+ExecStart=/usr/bin/docker compose -f %h/AtlasInfer/compose.yaml up --no-build --remove-orphans
+ExecStop=/usr/bin/docker compose -f %h/AtlasInfer/compose.yaml down --timeout 90
+TimeoutStartSec=180
+TimeoutStopSec=95
+Restart=on-failure
+RestartSec=5
+KillMode=process
+
+[Install]
+WantedBy=default.target

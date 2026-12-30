@@ -46,14 +46,18 @@ def _start_mock_servers(state: _MockState):
             self.end_headers()
 
         def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw_body = self.rfile.read(length) if length > 0 else b"{}"
             auth = self.headers.get("Authorization")
             if auth != f"Bearer {state.key}":
+                err_body = b'{"error":"unauthorized"}'
                 self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err_body)))
                 self.end_headers()
-                self.wfile.write(b'{"error":"unauthorized"}')
+                self.wfile.write(err_body)
                 return
-            length = int(self.headers.get("Content-Length", "0"))
-            req = json.loads(self.rfile.read(length).decode())
+            req = json.loads(raw_body.decode())
             with state.lock:
                 state.inflight += 1
                 concurrent_now = state.inflight

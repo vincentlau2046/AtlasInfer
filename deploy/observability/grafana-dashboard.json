@@ -1,0 +1,118 @@
+{
+  "schemaVersion": 39,
+  "title": "AtlasInfer — Local Blackwell Inference & Storage Health",
+  "uid": "atlasinfer-blackwell-ops",
+  "version": 1,
+  "editable": true,
+  "tags": ["atlasinfer", "blackwell", "llm", "storage"],
+  "timezone": "browser",
+  "refresh": "5s",
+  "time": {
+    "from": "now-30m",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Model Residency State (1=L0_ACTIVE)",
+      "gridPos": {"x": 0, "y": 0, "w": 6, "h": 4},
+      "targets": [{"refId": "A", "expr": "atlas_model_state"}]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Storage I/O Degraded (0=OK, 1=DEGRADED)",
+      "gridPos": {"x": 6, "y": 0, "w": 6, "h": 4},
+      "targets": [{"refId": "A", "expr": "atlas_storage_io_degraded"}]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Disk Write Backoff Active",
+      "gridPos": {"x": 12, "y": 0, "w": 6, "h": 4},
+      "targets": [{"refId": "A", "expr": "atlas_disk_write_backoff_active"}]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Swap Delta (Bytes, Target = 0)",
+      "gridPos": {"x": 18, "y": 0, "w": 6, "h": 4},
+      "targets": [{"refId": "A", "expr": "atlas_host_swap_delta_bytes"}]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "GPU VRAM Breakdown (GiB)",
+      "gridPos": {"x": 0, "y": 4, "w": 12, "h": 8},
+      "targets": [
+        {"refId": "A", "legendFormat": "used", "expr": "atlas_vram_slab_bytes{part=\"used\"} / 1073741824"},
+        {"refId": "B", "legendFormat": "weights", "expr": "atlas_vram_slab_bytes{part=\"weights\"} / 1073741824"},
+        {"refId": "C", "legendFormat": "free", "expr": "atlas_vram_slab_bytes{part=\"free\"} / 1073741824"}
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Cgroup v2 & Host RAM Accounting (GiB)",
+      "gridPos": {"x": 12, "y": 4, "w": 12, "h": 8},
+      "targets": [
+        {"refId": "A", "legendFormat": "cgroup_current", "expr": "atlas_cgroup_memory_bytes{field=\"current\"} / 1073741824"},
+        {"refId": "B", "legendFormat": "cgroup_anon", "expr": "atlas_cgroup_memory_bytes{field=\"anon\"} / 1073741824"},
+        {"refId": "C", "legendFormat": "cgroup_file", "expr": "atlas_cgroup_memory_bytes{field=\"file\"} / 1073741824"},
+        {"refId": "D", "legendFormat": "host_cache_budget", "expr": "atlas_host_cache_budget_bytes / 1073741824"},
+        {"refId": "E", "legendFormat": "weight_shadow", "expr": "atlas_host_ram_bytes{part=\"weight_shadow\"} / 1073741824"}
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Disk KV Tier Usage, Quota & LRU Evictions",
+      "gridPos": {"x": 0, "y": 12, "w": 12, "h": 8},
+      "targets": [
+        {"refId": "A", "legendFormat": "disk_used_gib", "expr": "atlas_disk_cache_used_bytes / 1073741824"},
+        {"refId": "B", "legendFormat": "disk_budget_gib", "expr": "atlas_disk_cache_budget_bytes / 1073741824"},
+        {"refId": "C", "legendFormat": "disk_evictions", "expr": "atlas_disk_cache_evictions_total"}
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "PLE Direct Read Latency (ms) & Async Spill Protection",
+      "gridPos": {"x": 12, "y": 12, "w": 12, "h": 8},
+      "targets": [
+        {"refId": "A", "legendFormat": "ple_p50_ms", "expr": "atlas_ple_direct_read_latency_ms{quantile=\"0.5\"}"},
+        {"refId": "B", "legendFormat": "ple_p99_ms", "expr": "atlas_ple_direct_read_latency_ms{quantile=\"0.99\"}"},
+        {"refId": "C", "legendFormat": "ple_max_ms", "expr": "atlas_ple_direct_read_latency_ms{quantile=\"max\"}"},
+        {"refId": "D", "legendFormat": "spill_ple_backoffs", "expr": "atlas_spill_ple_backoffs_total"},
+        {"refId": "E", "legendFormat": "spill_read_yields", "expr": "atlas_spill_read_yields_total"}
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Context Tier Restores & SpecStitch Efficiency",
+      "gridPos": {"x": 0, "y": 20, "w": 12, "h": 8},
+      "targets": [
+        {"refId": "A", "legendFormat": "restore_vram", "expr": "atlas_tier_restore_total{tier=\"vram\"}"},
+        {"refId": "B", "legendFormat": "restore_ram", "expr": "atlas_tier_restore_total{tier=\"ram\"}"},
+        {"refId": "C", "legendFormat": "restore_nvme", "expr": "atlas_tier_restore_total{tier=\"nvme\"}"},
+        {"refId": "D", "legendFormat": "specstitch_hits", "expr": "atlas_specstitch_hits_total"},
+        {"refId": "E", "legendFormat": "specstitch_completed", "expr": "atlas_specstitch_completed_total"},
+        {"refId": "F", "legendFormat": "tool_loop_guarded", "expr": "atlas_tool_loop_guarded_total"}
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Storage Faults, Self-Healing & Sync Spill Wait",
+      "gridPos": {"x": 12, "y": 20, "w": 12, "h": 8},
+      "targets": [
+        {"refId": "A", "legendFormat": "disk_spill_errors", "expr": "atlas_disk_spill_errors_total"},
+        {"refId": "B", "legendFormat": "corrupt_images_removed", "expr": "atlas_corrupt_disk_images_removed_total"},
+        {"refId": "C", "legendFormat": "restore_write_overlaps", "expr": "atlas_restore_write_overlaps_total"},
+        {"refId": "D", "legendFormat": "spill_sync_wait_ms_max", "expr": "atlas_spill_sync_wait_ms_max"}
+      ]
+    }
+  ]
+}
