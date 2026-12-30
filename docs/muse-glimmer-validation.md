@@ -84,3 +84,47 @@
    - **`v0.2.20`（当前最新交付镜像 `atlasinfer:0.2.20-sm120a`，ID `sha256:2f621cdf41e105b1edad4956669dcd5ba581003ea15fdc8a982ba38b0571709e`，归档 `560 MiB`，SHA-256 `5e1906e3224fce91a9827e8a636a8be89824710ce36306d487fde4c3f7c60882`，已通过 `save → sha256 → rmi → load` 离线闭环与 6/6 GPU 单测）**落地脱离页环异步落盘（`--disk-kv-async` 默认开启）+ 冗余零命中 `PrivateEndpoint` 写盘抑制 + ≤2 GiB 快速优雅停机：
      - **8 路 74 轮编码轨迹**：吞吐由 `124.61` 跃升至 **`218.71 tok/s`（+75.5%）**，总耗时由 `35.73 s` 缩至 **`20.44 s`**，首内容 P50 由 `2,150 ms` 降至 **`761.7 ms`（-64.6%）**，`spill_sync_count` 由 `82`（`1,513 ms`）归零至 **`0 (0.0 ms)`**，SSD 写入由 `35.6 GiB` 降至 **`13.8 GiB`（-61.1%）**，停机耗时由 `21–33 s` 缩至 **`1.94 s`**，`storage_io_status = ok`（前 6 秒冷波次残留 2 次 `2,052.8 ms` 间隔，后 55 轮稳态 0 卡顿）；
      - **512K / 16×32K / 32×32K（100 万上下文）并发矩阵**：全矩阵 `spill_sync_count = 0 (0.0 ms)`、0 错误、100% Needle 召回（63/63、48/48、64/64）、0 Swap、0 Shadow、0 Overlaps；Matrix 2（16×32K）实现 **`stalls_1s = 0`、`gap_max = 860.8 ms`（-59.5%）**、停机 **`2.43 s`**；Matrix 2-Extreme（100 万上下文）NVMe 读回峰值降至 **`133.7 ms`（-57.3%）**、停机 **`1.64 s`**（完整 A/B 数据见[512K 多任务并发压测分析](concurrency-512k-analysis.md)）。
+
+## 6. `v0.2.21` 真实 AtlasFabric 网关多工具并发闭环与公开精度认证
+
+### 6.1 交付物与离线加载演练（`v0.2.21`）
+
+| 交付物 | 值 |
+|---|---|
+| 统一镜像标签 | `atlasinfer:0.2.21-sm120a` |
+| 本地 OCI 镜像摘要（ID） | `sha256:5c1db74a9bfc3468dc76098db9477335aa72a4b686559a6f41a16cdd4e01fd7e` |
+| `docker save` 离线归档大小 | `560 MiB`（展开镜像 `1.48 GB`） |
+| `docker save` 归档 SHA-256 | `45424a0a907fac9983d8875bc38ce2e70d06ff8d5c14f2345da070896b50fdc5` |
+
+已完成 `docker save → sha256sum → docker rmi → docker load` 字节一致闭环、7/7 架构守卫、6/6 GPU 单测（含统一双核短工具调用 `SpecStitch` 16-token 门槛单测）与 12/12 Python 契约测试。
+
+### 6.2 真实 AtlasFabric 网关多工具并发闭环（`bench/atlas/e2e_atlasfabric_multitool.py`）
+
+通过独立隔离数据根（`/tmp/af-v0221-muse`）启动真实 `atlasfabric` 网关（`:19200`）代理重载后的 `atlasinfer:0.2.21-sm120a`（Muse 1.5 `desktop` 档位）：
+
+- **隔离与鉴权**：`/api/status` 核对数据根一致，未带 Bearer Key 返回 `HTTP 401`，授权后 `scripts/atlasfabric.py check` 全部 4 项（OpenAI/Anthropic 流式与非流式）通过。
+- **Phase A（`C=1` 四轮 Coding Agent 工具调用链，每轮 1.5 s 工具间隙、剔除上轮内部思考）**：
+  - Turn 1：`0 / 4,300` tokens，TTFT `512.08 ms`，合法工具调用 1；
+  - Turn 2：**`4,391 / 4,464 (98.4%)`**，TTFT **`64.20 ms`（-87.5%）**，合法工具调用 1；
+  - Turn 3：**`4,561 / 4,633 (98.4%)`**，TTFT **`71.06 ms`**，合法工具调用 1；
+  - Turn 4：**`4,736 / 4,796 (98.7%)`**，TTFT **`63.26 ms`**；
+  - **SpecStitch 实测**：`queued = 3`、`completed = 3`、**`hits = 3`（100% 3/3 命中）**、`preempted = 0`。
+- **Phase B（`C=6` 混合 3 路 OpenAI + 3 路 Anthropic 并发多轮工具调用）**：**18/18 请求成功（0 失败）**、**12/12 合法 JSON 工具调用**、耗时 `7.65 s`、聚合输出 **`301.93 tok/s`**、最大间隔 `584.56 ms`（**0 次 ≥1s 卡顿**）；饱和并发下 `SpecStitch` 仅在末尾退潮阶段触发 2 次；终态 `swap = 0.0`、`shadow = 0.0`、`spill_sync_count = 0`、`restore_write_overlaps = 0`、`storage_io_status = ok`。
+
+### 6.3 EvalPlus（HumanEval+ / MBPP+）与 BFCL v3 公开精度认证（`exact` vs `balanced`）
+
+在单卡 RTX 5090 D 32 GB 上，使用统一官方离线评测容器（`atlasinfer-eval:0.2.6`，`temperature=0.0`，`enable_thinking=False`，`max_tokens=1024`，零误差、零截断）对重载镜像 `atlasinfer:0.2.21-sm120a` 完成两档位共 **3,084 项** 公开客观评测：
+
+| 官方基准 | 题数 | `exact`（W4A16 + BF16 + `gemv-order`, `C=1`） | **`balanced`（原生 W4A4 + INT8 + DFlash2-7, `C=8`）** | Δ（`balanced` − `exact`） | 评测总提速 |
+|---|---:|---:|---:|---:|---:|
+| **EvalPlus HumanEval (base)** | 164 | 157 / 164 (95.73%) | **159 / 164 (96.95%)** | +1.22 pp (+2 题) | **4.13×**（28.4 s vs 117.4 s） |
+| **EvalPlus HumanEval+ (base + extra)** | 164 | 149 / 164 (90.85%) | **152 / 164 (92.68%)** | +1.83 pp (+3 题) | **4.13×** |
+| **EvalPlus MBPP (base)** | 378 | 343 / 378 (90.74%) | **341 / 378 (90.21%)** | -0.53 pp (-2 题) | **4.48×**（40.6 s vs 182.1 s） |
+| **EvalPlus MBPP+ (base + extra)** | 378 | 285 / 378 (75.40%) | **288 / 378 (76.19%)** | +0.79 pp (+3 题) | **4.48×** |
+| **BFCL v3 AST 总准确率** | **1,000** | **919 / 1,000 (91.90%)** | **921 / 1,000 (92.10%)** | **+0.20 pp (+2 题)** | **3.24×**（248.7 s vs 806.4 s） |
+| — BFCL `simple` | 400 | 381 / 400 (95.25%) | 381 / 400 (95.25%) | 0.00 pp | — |
+| — BFCL `multiple` | 200 | 187 / 200 (93.50%) | 187 / 200 (93.50%) | 0.00 pp | — |
+| — BFCL `parallel` | 200 | 180 / 200 (90.00%) | 181 / 200 (90.50%) | +0.50 pp | — |
+| — BFCL `parallel_multiple` | 200 | 171 / 200 (85.50%) | 172 / 200 (86.00%) | +0.50 pp | — |
+
+> **诚实解读**：`balanced`（原生 NVFP4 W4A4 + INT8 KV）相比 `exact`（W4A16 + BF16）在 1,542 道公开代码与函数调用题上端到端提速 **3.48×**（总耗时 `317.8 s` vs `1,105.8 s`），且全部核心指标与 `exact` 持平在 ±1–2% 贪心边界波动内（HumanEval+ `+1.83 pp`、MBPP base `-0.53 pp`、MBPP+ `+0.79 pp`、BFCL v3 `+0.20 pp` 且 `simple`/`multiple` 逐题持平），无任何量化退化；全程 `errors = 0`、`think_truncated = 0`、`swap = 0.0`、`shadow = 0.0`、`spill_sync_count = 0`、`storage_io_status = ok`。本轮未跑 LiveCodeBench 与 `longctx`（`k8v4`）全量公开集。

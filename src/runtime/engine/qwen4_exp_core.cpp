@@ -1959,7 +1959,7 @@ struct Qwen4ExpCore::Impl {
     }
 
     void enqueue_spec_stitch(const Request& r, FinishReason reason, Slot& held,
-                             std::string_view emitted_content) {
+                             std::string_view emitted_content, bool has_tool_calls) {
         if (think_stitch == ThinkStitchPolicy::Off || reason == FinishReason::Cancelled ||
             !r.reusable || r.disposable || r.output.reasoning_tokens() < 8) {
             return;
@@ -2017,7 +2017,9 @@ struct Qwen4ExpCore::Impl {
             build_specstitch_clean_turn_text(prompt_tail, raw_after_think);
         if (clean_turn.empty()) { return; }
         std::vector<TokenId> suffix = instance.frontend.tokenize_text(clean_turn, true);
-        if (suffix.empty() || suffix.size() < specstitch_min_tokens ||
+        const std::uint32_t min_len =
+            specstitch_min_suffix_tokens(specstitch_min_tokens, has_tool_calls);
+        if (suffix.empty() || suffix.size() < min_len ||
             held.anchor.size() + suffix.size() > max_context) {
             return;
         }
@@ -2865,7 +2867,7 @@ struct Qwen4ExpCore::Impl {
         result.timings.total_seconds = r.prepare_seconds + seconds(r.submitted, now);
         Slot& held   = slots.at(r.slot);
         held.request = nullptr;
-        enqueue_spec_stitch(r, reason, held, result.content);
+        enqueue_spec_stitch(r, reason, held, result.content, !result.tool_calls.empty());
         // The session the sequence keeps, which /slots lists under this slot.
         if (!held.fed.empty()) {
             result.slot           = static_cast<std::int32_t>(r.slot);

@@ -1,6 +1,6 @@
 # AtlasInfer
 
-AtlasInfer 0.2.20 用一张 NVIDIA GPU 为本机应用和 Coding Agent 提供 OpenAI Chat Completions 与 Anthropic Messages 接口。当前统一容器镜像（`atlasinfer:0.2.20-sm120a`）验证于 **Linux x86_64、RTX 5090 D 32 GB**，支持两大 NVFP4 本地主力模型：
+AtlasInfer 0.2.21 用一张 NVIDIA GPU 为本机应用和 Coding Agent 提供 OpenAI Chat Completions 与 Anthropic Messages 接口。当前统一容器镜像（`atlasinfer:0.2.21-sm120a`）验证于 **Linux x86_64、RTX 5090 D 32 GB**，支持两大 NVFP4 本地主力模型：
 
 - **Meta Muse Glimmer 1.5 30B NVFP4**（52 层 Dense SWA/Global-NoPE + 内置 DFlash2 推测草稿器 + ViT-G/14 视觉塔，默认 64K 上下文、8 路并发、INT8 KV + 7-token DFlash2 + Quartet-GDS + 零影子页缓存 + 自适配主机缓存 + Muse ATEM `to=self` SpecStitch）
 - **Qwen4-35B-A3B NVFP4**（MoE + 40 GiB 磁盘直读 PLE 表，默认 32K 上下文、8 路并发、`rk8v4` KV + `quartet-cost-aware` + 自适配主机缓存）
@@ -17,7 +17,7 @@ cd AtlasInfer
 ./scripts/build-image.sh
 ```
 
-统一镜像标签为 `atlasinfer:0.2.20-sm120a`。模型只读挂载，缓存留在宿主机，启动脚本仅使用本地镜像。本版本未发布公共镜像或 pip 包。
+统一镜像标签为 `atlasinfer:0.2.21-sm120a`。模型只读挂载，缓存留在宿主机，启动脚本仅使用本地镜像。本版本未发布公共镜像或 pip 包。
 
 ## 启动 Meta Muse Glimmer 1.5 30B NVFP4
 
@@ -72,6 +72,8 @@ curl -fsS http://127.0.0.1:18091/v1/status
 python3.11 scripts/atlasfabric.py init
 atlasfabric start --root "$HOME/.atlasfabric-atlasinfer" --no-tray
 python3.11 scripts/atlasfabric.py check
+# 多工具混合双协议（OpenAI + Anthropic）并发与 SpecStitch 端到端闭环验收：
+python3.11 bench/atlas/e2e_atlasfabric_multitool.py --root "$HOME/.atlasfabric-atlasinfer" --gateway-port 9200 --admin-port 18091
 ```
 
 网关的客户端基址为 `http://127.0.0.1:9200/v1`，客户端凭据位于独立数据根的 `secrets/keys/local`。请勿分享、上传或记录该文件。两个端口均绑定回环地址，默认直连服务没有鉴权，仅用于可信单用户主机。

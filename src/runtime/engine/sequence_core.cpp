@@ -2208,9 +2208,8 @@ struct SequenceCore<Instance>::Impl {
             atlas::SpecStitchTraits<Instance>::build_clean_turn_text(raw_gen);
         if (clean_text.empty()) { return; }
         std::vector<TokenId> suffix = instance.frontend.tokenize_text(clean_text, true);
-        const std::uint32_t min_len = result.tool_calls.empty()
-                                          ? specstitch_min_tokens
-                                          : std::min<std::uint32_t>(specstitch_min_tokens, 16U);
+        const std::uint32_t min_len =
+            specstitch_min_suffix_tokens(specstitch_min_tokens, !result.tool_calls.empty());
         if (suffix.size() < min_len ||
             held.anchor.size() + suffix.size() >= static_cast<std::size_t>(max_context)) {
             return;

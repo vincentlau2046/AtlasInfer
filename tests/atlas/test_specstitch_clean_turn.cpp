@@ -79,6 +79,14 @@ void test_specstitch_concurrency_auto_gating() {
     require(ninfer::should_interleave_specstitch(1, 0), "1 active lane idle queue can interleave");
     require(!ninfer::should_interleave_specstitch(2, 0), "2+ active lanes must not steal decode cycles");
     require(!ninfer::should_interleave_specstitch(1, 1), "queued foreground request blocks interleave");
+
+    // Concise tool-call suffix threshold parity between SequenceCore and Qwen4ExpCore
+    require(ninfer::specstitch_min_suffix_tokens(64, false) == 64U,
+            "plain text turn must keep configured min_tokens");
+    require(ninfer::specstitch_min_suffix_tokens(64, true) == 16U,
+            "tool-call turn must lower threshold to 16 tokens");
+    require(ninfer::specstitch_min_suffix_tokens(8, true) == 8U,
+            "tool-call threshold must never exceed smaller configured min_tokens");
 }
 
 void test_muse_atem_strips_to_self_and_preserves_tool_call() {

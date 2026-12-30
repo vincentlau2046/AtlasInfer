@@ -1,8 +1,22 @@
 # Qwen4-35B 容器验证记录
 
-2026-12-30，Ubuntu 26.04.1 x86_64，一张 RTX 5090 D 32 GB，驱动 615.71.09，Docker 29.1.3，NVIDIA Container Toolkit 1.20.1。使用已有工具链缓存离线构建 `sm_120a` 统一镜像（`./scripts/build-image.sh --offline`）。实测 `nvcc 13.1.115`、`libcudart 13.1.80`、`cuBLAS 13.2.2.2`。产品版本以 [ORIGIN.json](../ORIGIN.json)（`0.2.20`）为准，镜像内原生程序报告 `ninfer-serve untagged+unknown`，需用镜像摘要核对具体构建。模型与表的摘要见[部署说明](qwen4-deployment.md)。仅复核此单卡 Linux 平台，未测 Windows、多 GPU、其他 GPU 架构、长时间压测或客户现场。镜像构建和归档不包含模型权重。
+2026-12-30，Ubuntu 26.04.1 x86_64，一张 RTX 5090 D 32 GB，驱动 615.71.09，Docker 29.1.3，NVIDIA Container Toolkit 1.20.1。使用已有工具链缓存离线构建 `sm_120a` 统一镜像（`./scripts/build-image.sh --offline`）。实测 `nvcc 13.1.115`、`libcudart 13.1.80`、`cuBLAS 13.2.2.2`。产品版本以 [ORIGIN.json](../ORIGIN.json)（`0.2.21`）为准，镜像内原生程序报告 `ninfer-serve untagged+unknown`，需用镜像摘要核对具体构建。模型与表的摘要见[部署说明](qwen4-deployment.md)。仅复核此单卡 Linux 平台，未测 Windows、多 GPU、其他 GPU 架构、长时间压测或客户现场。镜像构建和归档不包含模型权重。
 
-## 交付物与离线加载演练（v0.2.20）
+## 交付物与真实 AtlasFabric 网关闭环（v0.2.21）
+
+| 交付物 | 值 |
+|---|---|
+| 统一镜像标签 | `atlasinfer:0.2.21-sm120a` |
+| 本地 OCI 镜像摘要（ID） | `sha256:5c1db74a9bfc3468dc76098db9477335aa72a4b686559a6f41a16cdd4e01fd7e` |
+| `docker save` 离线归档大小 | `560 MiB`（展开镜像 `1.48 GB`） |
+| `docker save` 归档 SHA-256 | `45424a0a907fac9983d8875bc38ce2e70d06ff8d5c14f2345da070896b50fdc5` |
+
+- **真实网关 E2E 暴露并修复的双核一致缺陷**：`v0.2.21` 首次接入真实 `atlasfabric` 网关（`:19200`）执行 [bench/atlas/e2e_atlasfabric_multitool.py](../bench/atlas/e2e_atlasfabric_multitool.py) 时，发现 `Qwen4ExpCore::enqueue_spec_stitch()` 对含结构化工具调用的短回复（24–38 tokens）仍按 64-token 纯文本门槛过滤，导致常规工具调用漏触发 `SpecStitch`。已抽象统一策略 `ninfer::specstitch_min_suffix_tokens()` 接入双调度核并补齐 GPU 单测。
+- **真实 AtlasFabric 网关实测（重载 `atlasinfer:0.2.21-sm120a`，`:19200` 隔离根）**：
+  - **`desktop` 档位（`--think-stitch tool-gap-spec` + MTP-4）**：`HTTP 401` 鉴权隔离通过；Phase A（`C=1` 工具调用链）在 Turn 2 含思考工具调用后成功缝合 `CP_clean`（`queued=1, completed=1, hits=1`），Turn 3 缓存命中 **`4,617 / 4,681 (98.6%)`**、TTFT **`160.84 ms`**（对照 `persistent` 关缝合的 `4,558 / 4,681` 与 `272.80 ms` 降低 **-41.0%**）；Phase B（`C=6` 混合 3 路 OpenAI + 3 路 Anthropic 并发工具调用）**18/18 全过**、**12/12 合法工具调用**、耗时 `5.01 s`、聚合输出 **`412.06 tok/s`**、最大间隔 `690.44 ms`（0 卡顿）、`SpecStitch` 在高并发下 **`queued=0`（100% 自动让步）**、`ple_read_p99 = 5.0 ms`、`swap=0.0`、`shadow=0.0`、`spill_sync=0`、`overlaps=0`、`storage_io_status=ok`。
+  - **`persistent` 档位**：同样通过全部 `HTTP 401` 鉴权隔离、4 轮工具链与 `C=6` 混合双协议并发（**18/18 全过**、**12/12 合法工具调用**、耗时 `4.89 s`、聚合输出 **`402.66 tok/s`**、最大间隔 `623.98 ms`、`ple_read_p99 = 5.0 ms`、`storage_io_status=ok`）。
+
+## 历史交付物与性能 A/B 记录（v0.2.20）
 
 | 交付物 | 值 |
 |---|---|

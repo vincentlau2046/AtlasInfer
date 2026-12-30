@@ -185,6 +185,17 @@ should_interleave_specstitch(std::size_t active_decode_lanes,
     return active_decode_lanes == 1U && queued_waiting_requests == 0U;
 }
 
+// Concise Coding Agent tool-call payloads (e.g. a single run_grep/read_file JSON call) are
+// often 16-48 tokens long after stripping reasoning; cap the minimum stitched suffix length
+// to 16 tokens when the assistant turn emitted structured tool calls so both SequenceCore
+// (Muse 1.5) and Qwen4ExpCore stitch tool-gap turns symmetrically.
+[[nodiscard]] inline constexpr std::uint32_t
+specstitch_min_suffix_tokens(std::uint32_t configured_min_tokens,
+                             bool has_tool_calls) noexcept {
+    return has_tool_calls ? (configured_min_tokens < 16U ? configured_min_tokens : 16U)
+                          : configured_min_tokens;
+}
+
 [[nodiscard]] inline std::optional<ThinkStitchPolicy>
 parse_think_stitch_policy(std::string_view value) noexcept {
     if (value == "off") { return ThinkStitchPolicy::Off; }
