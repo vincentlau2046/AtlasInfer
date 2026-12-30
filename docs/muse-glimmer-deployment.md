@@ -1,6 +1,6 @@
 # Meta Muse Glimmer 1.5 30B NVFP4 部署与配置指南
 
-本指南覆盖 `AtlasInfer 0.2.23` 在单卡 32 GB NVIDIA Blackwell（RTX 5090 / 5090 D）与 24 GiB 容器内存上限下运行 **Meta Muse Glimmer 1.5 30B NVFP4** 的模型准备、精度-性能权衡及运行时调优。
+本指南覆盖 `AtlasInfer 0.2.24` 在单卡 32 GB NVIDIA Blackwell（RTX 5090 / 5090 D）与 24 GiB 容器内存上限下运行 **Meta Muse Glimmer 1.5 30B NVFP4** 的模型准备、精度-性能权衡及运行时调优。
 
 ## 1. 架构与硬件预算
 

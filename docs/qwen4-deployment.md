@@ -7,11 +7,10 @@
 使用已构建镜像做离线交付时，在构建机执行以下命令，并通过可信渠道分别传递归档和校验值。归档不含模型。
 
 ```bash
-docker save -o atlasinfer-0.2.23-sm120a.tar atlasinfer:0.2.23-sm120a
-sha256sum atlasinfer-0.2.23-sm120a.tar > atlasinfer-0.2.23-sm120a.tar.sha256
-# 在目标机执行
-sha256sum -c atlasinfer-0.2.23-sm120a.tar.sha256
-docker load -i atlasinfer-0.2.23-sm120a.tar
+# 推荐：一键导出完整离线交付包（含 OCI 归档、manifest.json、SHA256SUMS、启动/运维脚本与校验脚本）
+./scripts/export-offline-bundle.sh --out-dir dist/atlasinfer-0.2.24-offline-sm120a
+# 在目标离线机校验 SHA-256、导入镜像并执行主机预检
+cd atlasinfer-0.2.24-offline-sm120a && ./verify-and-load.sh --run-doctor --model both
 ```
 
 ## 模型准备

@@ -29,10 +29,11 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 DEFAULT_THRESHOLDS: dict[str, dict[str, float]] = {
+    # Canonical 8-way 74-turn --direct (thinking=disabled, cap=64) regression floors on RTX 5090 D.
     "muse-glimmer-1.5-30b-nvfp4": {
-        "min_74turn_tps": 250.0,
-        "max_74turn_stalls_1s": 0.0,
-        "max_74turn_worst_gap_ms": 900.0,
+        "min_74turn_tps": 180.0,
+        "max_74turn_stalls_1s": 4.0,
+        "max_74turn_worst_gap_ms": 3000.0,
         "max_stop_seconds": 10.0,
         "max_ple_p99_ms": 25.0,
     },

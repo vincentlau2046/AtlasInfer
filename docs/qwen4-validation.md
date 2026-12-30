@@ -1,8 +1,26 @@
 # Qwen4-35B 容器验证记录
 
-2026-12-30，Ubuntu 26.04.1 x86_64，一张 RTX 5090 D 32 GB，驱动 615.71.09，Docker 29.1.3，NVIDIA Container Toolkit 1.20.1。使用已有工具链缓存离线构建 `sm_120a` 统一镜像（`./scripts/build-image.sh --offline`）。实测 `nvcc 13.1.115`、`libcudart 13.1.80`、`cuBLAS 13.2.2.2`。当前交付版本构建期自动注入 `ORIGIN.json` 版本号与提交短 SHA，镜像内二进制、`/healthz`、`X-NInfer-Version` 与 `/v1/status.build_version` 均统一上报真实版本 `0.2.23+6bff54d81`。模型与表的摘要见[部署说明](qwen4-deployment.md)。仅复核此单卡 Linux 平台，未测 Windows、多 GPU、其他 GPU 架构、跨夜多小时长烤或客户现场。镜像构建和归档不包含模型权重。
+2026-12-30，Ubuntu 26.04.1 x86_64，一张 RTX 5090 D 32 GB，驱动 615.71.09，Docker 29.1.3，NVIDIA Container Toolkit 1.20.1。使用已有工具链缓存离线构建 `sm_120a` 统一镜像（`./scripts/build-image.sh --offline`）。实测 `nvcc 13.1.115`、`libcudart 13.1.80`、`cuBLAS 13.2.2.2`。当前交付版本构建期自动注入 `ORIGIN.json` 版本号与提交短 SHA，镜像内二进制、`/healthz`、`X-NInfer-Version` 与 `/v1/status.build_version` 均统一上报真实版本 `0.2.24+95fedd2a9`。模型与表的摘要见[部署说明](qwen4-deployment.md)。**当前认证硬件边界仅限单卡 NVIDIA Blackwell（RTX 5090 / RTX 5090 D 32 GB，`sm_120a`，Linux x86_64）**；未测 Windows、其他代际 GPU、多 GPU、跨夜多小时长烤或客户现场。镜像构建和归档不包含模型权重。
 
-## 交付物、多周期商业稳态烤机与 8 路 74 轮回归验收（v0.2.23）
+## 交付物、负向边界、15 分钟耐力烤机与总发布门禁验收（v0.2.24）
+
+| 交付物 | 值 |
+|---|---|
+| 统一镜像标签 | `atlasinfer:0.2.24-sm120a` |
+| 本地 OCI 镜像摘要（ID） | `sha256:1f9cd328964b269bc3b704757fc74a62f3a705e81707c4cb91ff05df019b3c7c` |
+| 容器内真实二进制版本 | `ninfer-serve 0.2.24+95fedd2a9 (nvcc 13.1.115, 120a)` |
+| 离线归档大小 / SHA-256 | `559.3 MiB`（`586,478,592` 字节）/ `cd9964b7cf5079b3b3c78a05b7ebe6fff37426d0afd8547b255a4632c8b08c91` |
+
+- **只读容器健康探针、负向边界与 `/metrics` 契约**：以 `--read-only --cap-drop=ALL --tmpfs /tmp -e ATLASINFER_ADMIN_TOKEN=... --health-cmd="curl -fsS http://127.0.0.1:8080/readyz"` 启动后 **26 s** 进入 Docker `healthy`；`tests/atlas/test_http_negative_boundaries.py` **10/10 PASS**（畸形 JSON / 空消息 / 负 `max_tokens` / `>32768` 上下文溢出均返回清晰 `400`，环境变量注入管理令牌 `401/401/200/200` 生效，实抓 `/metrics` 与 `deploy/observability/*` **22/22 指标 0 缺失**）；`scripts/atlasfabric.py direct` **5/5 PASS**（`ple_p99=4.42 ms`、`shadow=0.023 MiB`、`swap=0.0`、`io=ok`）。
+- **标准 8 路 74 轮回归门禁（`--direct`，`cap=64`）**：`74/74`（`empty=0`）、`21.51 s`、**`200.00 tok/s`**、`first50=901.26 ms`、`first95=5,333.41 ms`、`gap99=378.51 ms`、`worst=722.93 ms`、**`stalls_1s=0`**、`ple_read_p50/p99/max = 0.5 / 5.0 / 23.99 ms`、`spill_sync=0`、`restore_write_overlaps=0`、`swap=0.0`、`storage_io_status=ok`、停机 **`1.75 s`**（`1,754 ms`）。
+- **15 分钟中长时商业耐力烤机 + 8 GiB 在线磁盘 LRU 驱逐实证**（`bench/atlas/soak_commercial.py --duration-s 900 --concurrency 4 --evict-every 60`，`--disk-kv-gib 8`）：
+  - 耗时 **`900.86 s`**，完成 **`282` 周期 / `3,384` 轮**混合 OpenAI+Anthropic 流式推理（`216,522` 输出 tokens），全程 **`stalls_1s = 0`**、`max_gap_ms = 190.43 ms`、`ttft_p95_ms = 1,455.21 ms`；
+  - 异常中止与取消恢复：SSE abort **282/282**（最大回收 `131.54 ms`）、显式 `/v1/requests/:id/cancel` **282/282**（最大回收 `180.33 ms`）、周期 `/admin/cache/evict` **4/4**；
+  - 在线磁盘 LRU 驱逐与 PLE 读尾自愈：`peak_disk_cache_used = 8,184.03 MiB`（严格 < 8,192 MiB 配额）、**在线 LRU 驱逐 `1,331` 次**、`spill_async = 1,552`、`spill_sync = 9`（max `12.07 ms`）、`restore_write_overlaps = 0`、`disk_spill_errors = 0`；在同块消费级 NVMe 连续 15 分钟高强度写盘叠加 `57,479` 批次 PLE 直读期间，4 档 PLE 退避自动触发 **389 次**（诚实披露：中段采样 `max_ple_read_p99_ms` 曾短暂触及 `50.0 ms`、`ple_read_max_ms = 161.82 ms`，随后自动回落至终态 **`ple_read_p99_ms = 10.0 ms`、`storage_io_status = ok`**，且全程流式 `stalls_1s = 0`）；
+  - 中点（7.5 分钟）→ 终点（15 分钟）平坦度：`vram_drift = -30.00 MiB`、`cgroup_anon_drift = +30.87 MiB`、`swap = 0.0 MiB`、**`fd_drift = 0`**、**`pass = true`**，优雅停机 **`1.51 s`**（`1,512 ms`）。
+- **自动化发布门禁**：`scripts/atlasinfer-release-gate.py` 汇总双模型 15 分钟烤机 + 74 轮回归 + 全部离线守卫/单测通过 **`7/7 PASS`**。
+
+## 历史交付物、多周期商业稳态烤机与 8 路 74 轮回归验收（v0.2.23）
 
 | 交付物 | 值 |
 |---|---|

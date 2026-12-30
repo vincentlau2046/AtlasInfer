@@ -56,18 +56,26 @@ export ATLASINFER_MODEL_DIR="$HOME/models/qwen4-35b-a3b-ninfer"
 
 客户端使用 `http://127.0.0.1:18090/v1` 和模型 ID `qwen4-35b-a3b-nvfp4`。关闭前台容器用 `docker stop -t 90 atlasinfer-qwen4`。
 
-## 运维诊断、故障包与稳定性自检
+## 运维诊断、离线交付包、观测资产与发布门禁
 
 ```bash
 # 上线前主机/GPU/Docker/磁盘配额/制品魔数一键体检（退出码: 0 通过, 2 告警, 1 阻断）
 python3.11 scripts/atlasinfer-doctor.py --model both
 
+# 一键导出自包含离线交付包（OCI tar + manifest.json + SHA256SUMS + verify-and-load.sh + 部署模板）
+./scripts/export-offline-bundle.sh --out-dir dist/atlasinfer-0.2.24-offline-sm120a
+
 # 采集严格脱敏的排障压缩包（零 Prompt、零令牌、零 GPU UUID、脱敏用户名）
 python3.11 scripts/atlasinfer-support-bundle.py --admin-url http://127.0.0.1:18091 --container atlasinfer-muse-glimmer -o /tmp/atlasinfer-support.tar.gz
 
-# 商业多周期烤机（混合 OpenAI+Anthropic + 中途 SSE 断链 + POST /v1/requests/:id/cancel + 内存/显存/FD 泄漏断言）
-python3.11 bench/atlas/soak_commercial.py --model-id muse-glimmer-1.5-30b-nvfp4 --container atlasinfer-muse-glimmer --cycles 6
+# 商业耐力烤机（混合 OpenAI+Anthropic + SSE 断链 + POST /v1/requests/:id/cancel + 在线 LRU 驱逐 + 泄漏断言）
+python3.11 bench/atlas/soak_commercial.py --model-id muse-glimmer-1.5-30b-nvfp4 --container atlasinfer-muse-glimmer --duration-s 900
+
+# 自动化发布门禁（架构守卫 + 离线契约 + 可选活体负向探测、烤机与 74 轮回归阈值）
+python3.11 scripts/atlasinfer-release-gate.py --offline-only
 ```
+
+生产级常驻与观测资产位于 [deploy/systemd/](deploy/systemd/README.md)（用户级 systemd 服务模板）与 [deploy/observability/](deploy/observability/README.md)（11 条 Prometheus 告警规则 + 10 面板 Grafana Dashboard JSON）。当前认证硬件范围仅限 **单卡 NVIDIA Blackwell（RTX 5090 / RTX 5090 D 32 GB，`sm_120a`，Linux x86_64）**；其他卡代际与多卡拓扑未经实机验证。
 
 ## 服务验收与接入 AtlasFabric
 

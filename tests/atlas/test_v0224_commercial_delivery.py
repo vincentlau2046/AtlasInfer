@@ -54,7 +54,7 @@ class CommercialDeliveryContractTests(unittest.TestCase):
             text = p.read_text(encoding="utf-8")
             with self.subTest(unit=fname):
                 self.assertIn("TimeoutStopSec=95", text)
-                self.assertIn("--timeout 90", text)
+                self.assertIn("docker stop -t 90", text)
                 self.assertIn("EnvironmentFile=-%h/.config/atlasinfer/", text)
                 self.assertNotIn("/home/vince", text)
                 self.assertNotIn("sk-", text)

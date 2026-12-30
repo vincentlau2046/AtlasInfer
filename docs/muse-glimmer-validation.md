@@ -1,5 +1,43 @@
 # Meta Muse Glimmer 1.5 30B NVFP4 容器验证记录
 
+## 9. `v0.2.24` 商用交付闭环、开箱观测契约、自动化发布门禁与 15 分钟耐力烤机验收
+
+### 9.1 交付物与离线交付包闭环（`v0.2.24`）
+
+| 交付物 | 值 |
+|---|---|
+| 统一镜像标签 | `atlasinfer:0.2.24-sm120a` |
+| 代码提交 / 容器内真实版本 | `95fedd2a9` / `ninfer-serve 0.2.24+95fedd2a9 (nvcc 13.1.115, 120a)` |
+| 本地 OCI 镜像摘要（ID） | `sha256:1f9cd328964b269bc3b704757fc74a62f3a705e81707c4cb91ff05df019b3c7c` |
+| 离线归档大小 / SHA-256 | `559.3 MiB`（`586,478,592` 字节）/ `cd9964b7cf5079b3b3c78a05b7ebe6fff37426d0afd8547b255a4632c8b08c91` |
+| 认证硬件边界 | **单卡 NVIDIA Blackwell（RTX 5090 / RTX 5090 D 32 GB，`sm_120a`，Linux x86_64）**；其他卡代际与多卡未验证、不宣称支持 |
+
+- **离线交付包端到端演练**：使用 `scripts/export-offline-bundle.sh` 生成自包含离线包（含 OCI tar、`manifest.json` 注入 `git_commit=95fedd2a9`、20 文件 `SHA256SUMS`、Compose/systemd/Prometheus/Grafana 资产与 `verify-and-load.sh`），执行 `docker rmi` 删除本地镜像后运行 `./verify-and-load.sh --run-doctor --model both`：20/20 `SHA256SUMS` 校验通过、重载镜像摘要字节一致、`atlasinfer-doctor.py` 8 项硬检全绿（`8 pass, 2 warn, 0 fail`）。
+
+### 9.2 安全基线、健康探针、HTTP 负向边界与真实 AtlasFabric 网关验收
+
+- **只读容器健康探针与零命令行泄漏鉴权**：`docker/entrypoint.sh` 支持将环境变量 `ATLASINFER_ADMIN_TOKEN` / `ATLASINFER_API_KEY` 通过进程替换 `--config` 注入 `atlasinfer-serve`（`docker inspect Config.Cmd` 核实零明文令牌泄漏），配合 `--read-only --cap-drop=ALL --tmpfs /tmp` 与 `--health-cmd="curl -fsS http://127.0.0.1:8080/readyz"` 启动后 **21 s** 进入 Docker `healthy` 状态。
+- **HTTP 负向边界与实时 `/metrics` 契约校验**（`tests/atlas/test_http_negative_boundaries.py` **10/10 PASS**）：OpenAI/Anthropic 畸形 JSON 均返回 `400`、空 `messages` 返回 `400`、负 `max_tokens` 返回 `400`、超过 `max_context=65536` 的超长提示返回清晰 `400 context_length_exceeded`（无 500/崩溃）、环境变量注入管理令牌 `401/401/200/200` 全部生效；实抓活体 `/metrics` 核验 `deploy/observability/prometheus-alerts.yaml` 与 `grafana-dashboard.json` 引用的 **22/22 项指标 100% 匹配（`missing=[]`）**；负向探测后正常推理恢复 `200 OK`、`active_requests=0`。
+- **真实 AtlasFabric 网关多工具并发联调**（隔离根 `/tmp/af-v0224-muse`，`:19200`）：`atlasfabric.py check` 4/4 通过；`e2e_atlasfabric_multitool.py` `status=PASS`（未授权 `401`、Phase A 4 轮 3/3 合法工具调用、Phase B 6 路双协议并发 **18/18 OK**、12/12 合法工具调用、`6.30 s`、**`369.66 tok/s`**、`worst_gap=572.89 ms`、0 卡顿、`swap=0.0`、`overlaps=0`）。
+- **规范 8 路 74 轮 `--direct` 回归门禁（`cap=64`）**：`74/74`（`empty=0`）、`20.07 s`、**`216.34 tok/s`**、`first50=565.82 ms`、`gap99=1,006.61 ms`、`worst=2,585.58 ms`、`stalls_1s=4`（含 74 次 NVMe 读回与 32 次异步写让路，**0 重叠**、`spill_sync=0`、`swap=0.0`、`storage_io_status=ok`、停机 **`1.69 s`**，与 `v0.2.20` 同口径 `218.71 tok/s` 持平无退化）。
+
+### 9.3 15 分钟中长时商业耐力烤机与在线磁盘 LRU 配额驱逐实证
+
+以 `ATLASINFER_DISK_KV_GIB=4`（刻意压紧至 4 GiB 以验证持续触顶在线 LRU 驱逐）、`--admin-token` 与每 60 周期触发一次 `/admin/cache/evict`，连续运行 `bench/atlas/soak_commercial.py --duration-s 900 --concurrency 4`：
+
+| 指标 | 15 分钟实测结果（`pass=true`） |
+|---|---|
+| 时长 / 周期 / 总轮次 / 输出 tokens | **`902.38 s`** / `300` 周期 / **`3,600` 轮**（OpenAI+Anthropic 混合）/ `230,391` tokens |
+| 卡顿与流式间隔 | **`stalls_1s = 0`**、**`max_gap_ms = 68.24 ms`**、`ttft_p95_ms = 1,447.41 ms` |
+| 异常中止 / 显式取消 / 周期清理 | SSE abort **300/300**（最大回收 `100.07 ms`）、显式 cancel **300/300**（最大回收 `98.80 ms`）、周期 evict **5/5** |
+| 在线磁盘 LRU 驱逐与存储健康 | `peak_disk_cache_used = 3,993.30 MiB`（严格 < 4,096 MiB 配额）、**在线 LRU 驱逐 `1,435` 次**、`spill_async = 1,437`、`disk_spill_errors = 0`、`restore_write_overlaps = 0`、`storage_io_status = ok`（持续高压下 `spill_sync_count = 103`，单次最大 `82.90 ms`，未引发任何 ≥1 s 卡顿） |
+| 中点（7.5 分钟）→ 终点（15 分钟）平坦度 | `vram_drift = -12.19 MiB`、`cgroup_anon_drift = -157.51 MiB`、`swap = 0.0 MiB`、**`fd_drift = 0`**、`errors = []` |
+| 优雅停机耗时 | **`0.92 s`**（`915 ms`） |
+
+- **发布总门禁与边界诚实披露**：`scripts/atlasinfer-release-gate.py` 汇总双模型 15 分钟耐力烤机 + 双模型 74 轮回归 + 全部离线守卫与单测录得 **`7/7 PASS`**。宿主机 `vincepc` 未安装 `docker-compose-v2` 插件，故实机验证使用与 Compose 等效参数的 `docker run --read-only --cap-drop=ALL --health-cmd ... -e ATLASINFER_ADMIN_TOKEN=...`，`deploy/systemd/*.service` 已改为直调零依赖启动脚本 `scripts/*.sh`；`compose*.yaml` 已通过离线契约测试，但未在本机执行 `docker compose up/down` 命令本身。
+
+---
+
 ## 8. `v0.2.23` 商用可靠性、冷启动卡顿消除、混沌自愈与运维工具链验收
 
 ### 8.1 交付物与离线加载演练（`v0.2.23`）

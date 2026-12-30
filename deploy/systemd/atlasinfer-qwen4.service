@@ -7,11 +7,10 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=%h/AtlasInfer
-Environment=ATLASINFER_RESTART_POLICY=no
+Environment=ATLASINFER_CONTAINER_NAME=atlasinfer-qwen4
 EnvironmentFile=-%h/.config/atlasinfer/qwen4.env
-ExecStartPre=/usr/bin/docker compose -f %h/AtlasInfer/compose.yaml config -q
-ExecStart=/usr/bin/docker compose -f %h/AtlasInfer/compose.yaml up --no-build --remove-orphans
-ExecStop=/usr/bin/docker compose -f %h/AtlasInfer/compose.yaml down --timeout 90
+ExecStart=%h/AtlasInfer/scripts/qwen4-35b.sh
+ExecStop=/usr/bin/docker stop -t 90 atlasinfer-qwen4
 TimeoutStartSec=180
 TimeoutStopSec=95
 Restart=on-failure

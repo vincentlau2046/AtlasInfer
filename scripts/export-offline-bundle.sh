@@ -43,7 +43,11 @@ if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
 fi
 
 OCI_ID="$(docker image inspect --format '{{.Id}}' "$IMAGE")"
-GIT_SHA="$(git -C "$REPO_ROOT" rev-parse --short=9 HEAD 2>/dev/null || echo unknown)"
+GIT_SHA="${ATLASINFER_GIT_SHA:-$(git -C "$REPO_ROOT" rev-parse --short=9 HEAD 2>/dev/null || true)}"
+if [[ -z "$GIT_SHA" ]]; then
+  ver_line="$(docker run --rm --gpus device=0 "$IMAGE" atlasinfer-serve --version 2>/dev/null || true)"
+  GIT_SHA="$(python3 -c 'import re,sys; m=re.search(r"\+([0-9a-f]{7,12}(?:-dirty)?)", sys.argv[1]); print(m.group(1) if m else "unknown")' "$ver_line")"
+fi
 TAR_NAME="atlasinfer-${VERSION}-sm120a.tar"
 
 rm -rf "$OUT_DIR"

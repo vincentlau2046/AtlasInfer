@@ -7,11 +7,10 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=%h/AtlasInfer
-Environment=ATLASINFER_RESTART_POLICY=no
+Environment=ATLASINFER_CONTAINER_NAME=atlasinfer-muse-glimmer
 EnvironmentFile=-%h/.config/atlasinfer/muse-glimmer.env
-ExecStartPre=/usr/bin/docker compose -f %h/AtlasInfer/compose.muse-glimmer.yaml config -q
-ExecStart=/usr/bin/docker compose -f %h/AtlasInfer/compose.muse-glimmer.yaml up --no-build --remove-orphans
-ExecStop=/usr/bin/docker compose -f %h/AtlasInfer/compose.muse-glimmer.yaml down --timeout 90
+ExecStart=%h/AtlasInfer/scripts/muse-glimmer-1.5.sh
+ExecStop=/usr/bin/docker stop -t 90 atlasinfer-muse-glimmer
 TimeoutStartSec=180
 TimeoutStopSec=95
 Restart=on-failure

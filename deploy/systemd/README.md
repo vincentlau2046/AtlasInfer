@@ -1,6 +1,6 @@
 # AtlasInfer systemd 用户服务部署模板
 
-面向单卡 NVIDIA Blackwell（RTX 5090 / RTX 5090 D 32 GB，Linux x86_64）本地常驻部署。服务模板通过 `docker compose` 启动只读根容器并设置 `TimeoutStopSec=95`（配合容器 `stop_grace_period: 90s` 确保停机前完整刷盘）。
+面向单卡 NVIDIA Blackwell（RTX 5090 / RTX 5090 D 32 GB，Linux x86_64）本地常驻部署。服务模板直接调用 `scripts/muse-glimmer-1.5.sh` / `scripts/qwen4-35b.sh` 启动只读根容器（无需额外安装 `docker-compose-v2` 插件），并设置 `TimeoutStopSec=95`（配合 `docker stop -t 90` 确保停机前完整刷盘）。
 
 ## 安装与启用（以 Muse Glimmer 1.5 为例）
 
