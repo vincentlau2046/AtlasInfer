@@ -396,9 +396,16 @@ def run_shadow_benchmark(
         else {"passed": 0, "total": 0, "pass_rate": 1.0, "cases": []}
     )
 
+    # Unique per-trial prefix nonce prevents cross-trial KV prefix-cache leakage between
+    # baseline and candidate (both see identical cold turn 1 + warm turns 2..N reuse).
+    trial_nonce = uuid.uuid4().hex[:12]
+
     def _worker(worker_id: int) -> list[dict[str, Any]]:
         history: list[dict[str, Any]] = [
-            {"role": "system", "content": SHARED_REPO_PREFIX + f"\n# worker_slot={worker_id}"},
+            {
+                "role": "system",
+                "content": f"# rsi_trial_nonce={trial_nonce}\n{SHARED_REPO_PREFIX}\n# worker_slot={worker_id}",
+            },
         ]
         out: list[dict[str, Any]] = []
         prompts = [
