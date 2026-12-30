@@ -96,6 +96,28 @@ curl -fsS -X POST http://127.0.0.1:18091/admin/runtime-knobs/reset \
 curl -fsS http://127.0.0.1:18091/v1/rsi/workload-profile
 ```
 
+### 闲时自优化编排器、NVMe 拐点标定与标准审批端口（RSI Phase 2）
+
+启动轻量级宿主机守护进程后，容器管理端口 `:18091` 自动通过共享缓存目录中的 Unix Socket（`/cache/rsi/control.sock`，权限 `0600`）聚合全部标准 `/v1/rsi/*` 审批与控制 API（无需开放额外端口，全部写接口受 `ATLASINFER_ADMIN_TOKEN` 保护；真实请求进入 `:18090` 后通过 `/v1/rsi/preempt-watch` 在毫秒级中断试验并还原基线）：
+
+```bash
+# 启动闲时自优化守护进程（亦可通过 deploy/systemd/atlasinfer-rsi.service 常驻）
+ATLASINFER_ADMIN_TOKEN="$ATLASINFER_ADMIN_TOKEN" ./scripts/atlasinfer-rsi daemon \
+  --state-dir "$HOME/.cache/atlasinfer/muse-glimmer-1.5/rsi"
+
+# 查看状态 / 策略 / 手动触发单次闲时演练 / Class C NVMe 拐点标定
+./scripts/atlasinfer-rsi status
+./scripts/atlasinfer-rsi policy --set-json '{"autonomy_mode":"propose_and_approve","idle_window_start":"02:00","idle_window_end":"05:00"}'
+./scripts/atlasinfer-rsi calibrate-nvme --probe-mib 256
+./scripts/atlasinfer-rsi trigger
+
+# 审批提案（Class A 零重启热生效并进入 24h 灰度自动回滚看门狗）、回滚与审计账本
+./scripts/atlasinfer-rsi proposals --status pending
+./scripts/atlasinfer-rsi approve <proposal_id>
+./scripts/atlasinfer-rsi rollback-proposal <proposal_id>
+./scripts/atlasinfer-rsi ledger
+```
+
 生产级常驻与观测资产位于 [deploy/systemd/](deploy/systemd/README.md)（用户级 systemd 服务模板）与 [deploy/observability/](deploy/observability/README.md)（11 条 Prometheus 告警规则 + 10 面板 Grafana Dashboard JSON）。当前认证硬件范围仅限 **单卡 NVIDIA Blackwell（RTX 5090 / RTX 5090 D 32 GB，`sm_120a`，Linux x86_64）**；其他卡代际与多卡拓扑未经实机验证。
 
 ## 服务验收与接入 AtlasFabric

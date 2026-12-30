@@ -7,10 +7,10 @@
 使用已构建镜像做离线交付时，在构建机执行以下命令，并通过可信渠道分别传递归档和校验值。归档不含模型。
 
 ```bash
-# 推荐：一键导出完整离线交付包（含 OCI 归档、manifest.json、SHA256SUMS、启动/运维脚本与校验脚本）
-./scripts/export-offline-bundle.sh --out-dir dist/atlasinfer-0.2.25-offline-sm120a
+# 推荐：一键导出完整离线交付包（含 OCI 归档、manifest.json、SHA256SUMS、启动/运维/RSI 脚本与校验脚本）
+./scripts/export-offline-bundle.sh --out-dir dist/atlasinfer-0.2.26-offline-sm120a
 # 在目标离线机校验 SHA-256、导入镜像并执行主机预检
-cd atlasinfer-0.2.25-offline-sm120a && ./verify-and-load.sh --run-doctor --model both
+cd atlasinfer-0.2.26-offline-sm120a && ./verify-and-load.sh --run-doctor --model both
 ```
 
 ## 模型准备
@@ -95,6 +95,7 @@ fixed 限定本次单 GPU、无草稿、纯文本服务配置。每四个预填�
 - `disk_cache_budget_mib` / `disk_cache_used_mib` / `disk_cache_evictions`：磁盘缓存配额上限、当前磁盘占用与配额回收累计次数。
 - `specstitch` / `tier_restore` / `tool_loop_guarded`：Coding Agent 思考缝合命中率、分层恢复与工具环路拦截结构化汇总。
 - `storage_io_status`：正常为 `ok`；当解码 PLE P99 超过 `25 ms` 报 `degraded_ple_read_tail`，同步写盘等待峰值超过 `500 ms` 报 `degraded_spill_wait`。
-- **无锁运行期热调优与零 Prompt 负载画像（RSI Phase 1）**：`GET/PATCH http://127.0.0.1:18091/admin/runtime-knobs` 支持零重启事务性调整 `decode_rounds_per_prefill`、`prefill_max_skip`、`admission_batch`、`think_stitch_enabled`（即使以 `persistent` `--think-stitch off` 启动亦可实时热切）、`specstitch_min_tokens`、`draft_tokens_cap`（启用 MTP 时）、`tool_loop_guard`、`disk_kv_write_mib_s`、`ple_backoff_pause_ms` 与 `disk_redundant_tail_gap`；`POST /admin/runtime-knobs/reset` 一键回滚至启动基线；`GET /v1/rsi/workload-profile` 提供零 Prompt 并发/长度/前缀复用/TTFT 分布直方图、`idle_seconds` 及自动识别的瓶颈信号（如共享 NVMe 竞争时的 `shared_nvme_ple_contention`），所有写接口受 `ATLASINFER_ADMIN_TOKEN` 保护。
+- **无锁运行期热调优与零 Prompt 负载画像（RSI Phase 1）**：`GET/PATCH http://127.0.0.1:18091/admin/runtime-knobs` 支持零重启事务性调整 11 项 Class A 参数（含 `persistent` 下免重启热切 `think_stitch_enabled`、`disk_kv_write_mib_s`、`ple_backoff_pause_ms` 等）；`POST /admin/runtime-knobs/reset` 一键回滚至启动基线；`GET /v1/rsi/workload-profile` 输出零 Prompt 分布直方图、`idle_seconds` 及自动瓶颈信号（如共享 NVMe 竞争时的 `shared_nvme_ple_contention`）。
+- **闲时自优化、Class C NVMe 拐点标定与标准 `/v1/rsi/*` 审批端口（RSI Phase 2）**：启动 `scripts/atlasinfer-rsi daemon`（或 `deploy/systemd/atlasinfer-rsi.service`）后，`:18091` 自动经 `/cache/rsi/control.sock` 暴露 `/v1/rsi/{status,policy,proposals,trigger,calibrate-nvme,ledger}` 完整控制面（所有写接口受 `ATLASINFER_ADMIN_TOKEN` 保护），真实前台流量到达 `:18090` 时在毫秒级抢占试验并还原基线；对于共享消费级 NVMe，建议在闲时执行 `scripts/atlasinfer-rsi calibrate-nvme --probe-mib 256`（大探针量以穿透 pSLC 缓存测出真实持续写入拐点）。
 
 若宿主机同盘存在备份、构建或其他重写入容器导致 `degraded_ple_read_tail`，建议在宿主机通过 Linux Cgroup v2 `io.max` 限制其他重写入容器的写带宽，或将 `ATLASINFER_CACHE_DIR` 与模型文件拆放到不同 NVMe 设备。

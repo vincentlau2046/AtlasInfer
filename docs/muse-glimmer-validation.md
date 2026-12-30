@@ -1,5 +1,31 @@
 # Meta Muse Glimmer 1.5 30B NVFP4 容器验证记录
 
+## 11. `v0.2.26` RSI Phase 2：闲时可抢占自优化、NVMe 拐点标定与 `:8081` 统一审批控制面验收
+
+### 11.1 交付物与自包含离线包闭环（`v0.2.26`）
+
+| 交付物 | 值 |
+|---|---|
+| 统一镜像标签 | `atlasinfer:0.2.26-sm120a` |
+| 代码提交 / 容器内真实版本 | 引擎 `0015d7881`（RSI 影子去混杂修补 `4aa6fbbef`） / `ninfer-serve 0.2.26+0015d7881 (nvcc 13.1.115, 120a)` |
+| 本地 OCI 镜像摘要（ID） | `sha256:a6394e33e37899c27b9798b46a4280e2119618615767726b4472bed46755243d` |
+| 离线归档大小 / SHA-256 | `559.4 MiB`（`586,550,784` 字节）/ `90fca938ff0b36b5a501f5df83e84abbe0beb6fd7dba24e15188a17466ffb7c8` |
+| 认证硬件边界 | **单卡 NVIDIA Blackwell（RTX 5090 / RTX 5090 D 32 GB，`sm_120a`，Linux x86_64）** |
+
+- **离线包与单测全绿**：35 文件离线交付包（已含 `scripts/atlasinfer-rsi`、`tools/atlas/rsi/*.py` 与 `deploy/systemd/atlasinfer-rsi.service`）完成 `export-offline-bundle.sh → docker rmi → verify-and-load.sh --run-doctor --model both`（35/35 `SHA256SUMS` 一致、`doctor` `8 pass, 2 warn, 0 fail`）。全部 **9/9 C++/CUDA GPU 单测**（含新增 `ForegroundPreemptLatch` 毫秒唤醒与停机测试及 3× `ninfer_context_image_store_test`）、`tests/atlas/test_rsi_phase2.py` **6/6 PASS**、`tests/atlas/test_rsi_loop.py` **6/6 PASS**。
+
+### 11.2 统一 `:8081` `/v1/rsi/*` 桥接、零污染探针、毫秒抢占与审批回滚活体 E2E
+
+- **未挂载降级与 `AF_UNIX` 零端口无缝挂载**：守护进程未启动时 `GET :18091/v1/rsi/status` 返回 `200 {"attached":false,"state":"DETACHED"}`、`/v1/rsi/proposals` 返回 `503 rsi_daemon_unavailable`；启动宿主机 `scripts/atlasinfer-rsi daemon` 后经 `/cache/rsi/control.sock`（`0600`）即时挂载为 `attached=true, state=IDLE_WAIT`，无额外暴露端口；全部写接口严格校验 `--admin-token`（未授权 `401`，授权 `200`）。
+- **Phase 2 活体 E2E（`tests/atlas/test_phase2_rsi_live.py`，`4aa6fbbef` 去混杂版本，5/5 PASS）**：
+  - **零污染探针**：发送 `X-Atlas-Rsi-Probe: 1` 请求至 `:18090` 返回 `200`，核实 `foreground_request_seq` 增量 `0`、`requests_total` 增量 `0`、`idle_seconds` 持续增长（`0.358 → 0.430 s`）。
+  - **Class C NVMe `O_DIRECT` 标定**：经 `POST :18091/v1/rsi/calibrate-nvme`（`32 MiB/tier`，`64/128/256/512 MiB/s`）实测 `direct_io_used=true`、`0.99 s` 完成，各档并发随机读 P99 `0.034 / 0.040 / 0.039 / 0.050 ms`（诚实说明：`32 MiB/tier` 轻探针仍在物理盘 pSLC 缓存内，生产长写拐点标定建议闲时使用 `--probe-mib 256..1024`）。
+  - **真实流量毫秒级抢占**：RSI 进入活跃试验后从 `:18090` 插入真实前台用户请求，`/v1/rsi/preempt-watch` 实时唤醒并取消探针、在 **`2.93 ms`** 内完成基线热参还原（`overridden_after_preempt=[]`），前台请求 `94.13 ms` 返回 `HTTP 200`。
+  - **去混杂影子基准 + 4/4 精度金丝雀 + 审批 → 灰度 → 回滚全闭环**：为消除跨 trial 前缀缓存混杂偏差，`shadow_bench.py`（`4aa6fbbef`）每轮注入独立 `trial_nonce`；实测 `draft_tokens_cap: 0 → 7` 录得真实去混杂收益 **`TPS +89.7%`（`97.0 → 183.9 tok/s`）、`TTFT P50 -28.8%`（`72.9 → 51.9 ms`）、`Canary 100% (4/4)`、`0 Swap`、`0 Overlaps`**；经 `POST :18091/v1/rsi/proposals/{id}/approve` 实时热生效至 `draft_tokens_cap=7` 并进入 `CANARY_WATCH`，经 `POST .../rollback` 原子回滚至 `0`，不可变账本完整记录 `cycle_started → cycle_preempted → cycle_started → proposal_created → proposal_applied_canary → proposal_rolled_back`。
+- **零回归校验**：`test_phase1_hot_knobs_live.py` **8/8 PASS**（`draft_tokens_cap` 0→7 免重启 `1,319.05 → 371.42 ms` 提速 3.55×、`think_stitch_enabled` 热切生效）；`test_http_negative_boundaries.py` **10/10 PASS**（观测 22/22 指标 0 缺失）；标准 8 路 74 轮 `--direct` 回归 **`74/74`（`empty=0`）、`19.72 s`、`220.96 tok/s`、`first50=853.39 ms`、`gap99=621.91 ms`、`worst=926.56 ms`、`stalls_1s=0`、`spill_sync=0`、`restore_write_overlaps=0`、停机 `1.24 s`**；`scripts/atlasinfer-release-gate.py` 总门禁 **`5/5 PASS`**。
+
+---
+
 ## 10. `v0.2.25` RSI Phase 1：无锁 Class A 运行期热调优与零 Prompt 负载画像验收
 
 ### 10.1 交付物与离线交付包闭环（`v0.2.25`）

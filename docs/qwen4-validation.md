@@ -1,6 +1,24 @@
 # Qwen4-35B 容器验证记录
 
-2026-12-30，Ubuntu 26.04.1 x86_64，一张 RTX 5090 D 32 GB，驱动 615.71.09，Docker 29.1.3，NVIDIA Container Toolkit 1.20.1。使用已有工具链缓存离线构建 `sm_120a` 统一镜像（`./scripts/build-image.sh --offline`）。实测 `nvcc 13.1.115`、`libcudart 13.1.80`、`cuBLAS 13.2.2.2`。当前交付版本构建期自动注入 `ORIGIN.json` 版本号与提交短 SHA，镜像内二进制、`/healthz`、`X-NInfer-Version` 与 `/v1/status.build_version` 均统一上报真实版本 `0.2.25+b617e77fd`。模型与表的摘要见[部署说明](qwen4-deployment.md)。**当前认证硬件边界仅限单卡 NVIDIA Blackwell（RTX 5090 / RTX 5090 D 32 GB，`sm_120a`，Linux x86_64）**；未测 Windows、其他代际 GPU、多 GPU、跨夜多小时长烤或客户现场。镜像构建和归档不包含模型权重。
+2026-12-30，Ubuntu 26.04.1 x86_64，一张 RTX 5090 D 32 GB，驱动 615.71.09，Docker 29.1.3，NVIDIA Container Toolkit 1.20.1。使用已有工具链缓存离线构建 `sm_120a` 统一镜像（`./scripts/build-image.sh --offline`）。实测 `nvcc 13.1.115`、`libcudart 13.1.80`、`cuBLAS 13.2.2.2`。当前交付版本构建期自动注入 `ORIGIN.json` 版本号与提交短 SHA，镜像内二进制、`/healthz`、`X-NInfer-Version` 与 `/v1/status.build_version` 均统一上报真实版本 `0.2.26+0015d7881`。模型与表的摘要见[部署说明](qwen4-deployment.md)。**当前认证硬件边界仅限单卡 NVIDIA Blackwell（RTX 5090 / RTX 5090 D 32 GB，`sm_120a`，Linux x86_64）**；未测 Windows、其他代际 GPU、多 GPU、跨夜多小时长烤或客户现场。镜像构建和归档不包含模型权重。
+
+## RSI Phase 2：闲时可抢占自优化、NVMe 拐点标定与 `:8081` 统一审批控制面验收（v0.2.26）
+
+| 交付物 | 值 |
+|---|---|
+| 统一镜像标签 | `atlasinfer:0.2.26-sm120a` |
+| 本地 OCI 镜像摘要（ID） | `sha256:a6394e33e37899c27b9798b46a4280e2119618615767726b4472bed46755243d` |
+| 容器内真实二进制版本 | `ninfer-serve 0.2.26+0015d7881 (nvcc 13.1.115, 120a)`（RSI 去混杂修补 `4aa6fbbef`） |
+| 离线归档大小 / SHA-256 | `559.4 MiB`（`586,550,784` 字节）/ `90fca938ff0b36b5a501f5df83e84abbe0beb6fd7dba24e15188a17466ffb7c8` |
+
+- **实机联调捕获并修复的 A/B 混杂偏差**：初版影子基准（`0015d7881`）在基线与候选间复用固定 `SHARED_REPO_PREFIX`，导致候选首轮误吃基线残留的前缀缓存（放大 Qwen4 吞吐收益至 `+52.7%`）。`4aa6fbbef` 为每轮 trial 注入唯一 `trial_nonce`，使基线与候选经历严格同构的“首轮冷预填 + 后续热复用”，消除跨 trial 混杂后重测实得真实增益 `+8.0%`。
+- **Phase 2 活体 E2E（`tests/atlas/test_phase2_rsi_live.py`，`persistent` + `--admin-token`，5/5 PASS）**：
+  - 统一 `:18091` 经 `/cache/rsi/control.sock` 挂载 `attached=true, state=IDLE_WAIT`，写接口 `401/200` 鉴权严格生效。
+  - **零污染探针**：`X-Atlas-Rsi-Probe: 1` 请求返回 `200`，`foreground_request_seq` 与 `requests_total` 增量均为 `0`，`idle_seconds` 持续递增（`0.361 → 0.428 s`）。
+  - **Class C NVMe `O_DIRECT` 标定**：`0.97 s` 完成 4 档（`64/128/256/512 MiB/s`、`32 MiB/tier`）`O_DIRECT` 并发读测（P99 `0.051 / 0.050 / 0.048 / 0.019 ms`，零探针残留；注：长写拐点标定请闲时加大至 `--probe-mib 256..1024`）。
+  - **实时前台抢占**：RSI 试验中被 `:18090` 真实请求抢占，**`4.83 ms`** 完成基线还原（`overridden_after_preempt=[]`），前台请求 `51.64 ms` 返回 `HTTP 200`。
+  - **去混杂影子基准 + 审批 → 灰度 → 回滚全闭环**：候选 `decode_rounds_per_prefill=16, ple_backoff_pause_ms=18.0` 实测 **`TPS +8.0%`（`263.5 → 284.7 tok/s`）、`TTFT P50 -5.7%`（`70.2 → 66.2 ms`）、`Gap P99 -1.8%`（`12.3 → 12.1 ms`）、`Canary 100% (4/4)`、`0 Swap`、`0 Overlaps`**；经 `:18091` 审批热生效至 `16` 并进入 `CANARY_WATCH`，回滚原子还原至 `32`，审计账本完整落盘。
+- **零回归校验**：`test_phase1_hot_knobs_live.py` **8/8 PASS**（含 `think_stitch_enabled` 热切 `queued_delta=1, completed=1`）；`test_http_negative_boundaries.py` **10/10 PASS**（观测 22/22 指标 0 缺失）；标准 8 路 74 轮 `--direct` 回归 **`74/74`（`empty=0`）、`21.46 s`、`202.01 tok/s`、`first50=988.03 ms`、`first95=5,372.77 ms`、`gap99=274.74 ms`、`worst=520.54 ms`、`stalls_1s=0`、`ple_read_p99=5.0 ms`、`spill_sync=0`、`restore_write_overlaps=0`、`storage_io_status=ok`、停机 `1.70 s`**；`scripts/atlasinfer-release-gate.py` 总门禁 **`5/5 PASS`**。
 
 ## RSI Phase 1：无锁 Class A 运行期热调优与零 Prompt 负载画像验收（v0.2.25）
 
