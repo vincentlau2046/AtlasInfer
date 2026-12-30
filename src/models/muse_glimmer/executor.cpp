@@ -2956,12 +2956,30 @@ struct Executor::Impl {
             forward(0, wide, 1);
         }
         if (spine) {
-            const std::uint32_t s      = 0;
-            const std::int32_t anchor = 2;
-            for (std::uint32_t k = 1; k <= options.draft_tokens; ++k) {
-                std::vector<std::int32_t> drafts(k);
-                std::vector<float> confidence(k);
-                draft({&s, 1}, {&anchor, 1}, k, drafts, confidence);
+            // Pre-warm and capture DFlash2 draft graphs across batch sizes and widths that
+            // SharedRoundPlanner can select live, so cold concurrent bursts never pay lazy
+            // CUDA graph capture overhead inside BatchSpeculationGate's timed decode rounds.
+            const std::uint32_t max_b =
+                options.shared_rows != 0
+                    ? std::min(options.sequences, Executor::kMaxDraftedSequences)
+                    : 1U;
+            const int passes = options.cuda_graphs ? 2 : 1;
+            std::vector<std::uint32_t> draft_seqs;
+            std::vector<std::int32_t> draft_anchors;
+            for (std::uint32_t b = 1; b <= max_b; ++b) {
+                draft_seqs.push_back(b - 1);
+                draft_anchors.push_back(2);
+                const std::uint32_t max_k =
+                    b == 1 ? options.draft_tokens
+                           : runtime::shared_round_drafts(b, options.draft_tokens,
+                                                          options.shared_rows);
+                for (std::uint32_t k = 1; k <= max_k; ++k) {
+                    std::vector<std::int32_t> drafts(std::size_t(b) * k);
+                    std::vector<float> confidence(std::size_t(b) * k);
+                    for (int pass = 0; pass < passes; ++pass) {
+                        draft(draft_seqs, draft_anchors, k, drafts, confidence);
+                    }
+                }
             }
         }
         positions[0] = 0;
@@ -2997,15 +3015,14 @@ struct Executor::Impl {
         }
     }
 
-    // The rounds several requests share, one of each total that the plan's first rounds choose from
+    // The rounds several requests share, one of each total up to options.shared_rows
     // (runtime::kSharedRoundTotals): captured, then timed by a replay, whose time the plan starts
-    // from. A wider round is captured while serving.
+    // from. Capturing the full shared-row range at startup eliminates lazy verify-graph captures
+    // during cold concurrent bursts.
     void time_shared_rounds() {
         const std::uint32_t most = std::min(options.sequences, Executor::kMaxDraftedSequences);
         if (options.shared_rows == 0 || most < 2) { return; }
-        const std::uint32_t widest =
-            std::min(options.shared_rows,
-                     std::max(16U, most * (runtime::SharedRoundPlanner::kFirstDrafts + 1)));
+        const std::uint32_t widest = options.shared_rows;
         for (const std::uint32_t rows : runtime::kSharedRoundTotals) {
             // As few sequences as hold the rows, two at least.
             const std::uint32_t n = std::max(2U, (rows + verify_drafts) / (verify_drafts + 1));

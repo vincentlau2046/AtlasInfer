@@ -206,6 +206,40 @@ void test_adaptive_ple_spill_throttle() {
           "reset must clear windowed backoff counters while keeping cumulative disk usage/budget/evictions");
 }
 
+void test_disk_write_error_and_corrupt_image_telemetry() {
+    ninfer::reset_storage_io_telemetry();
+    ninfer::record_disk_write_backoff_state(false);
+    const auto base = ninfer::snapshot_storage_io_telemetry();
+    check(base.disk_spill_errors == 0 && !base.disk_write_backoff_active &&
+              base.storage_io_status == "ok" && !base.storage_io_degraded,
+          "clean baseline must have 0 disk spill errors and ok status");
+
+    ninfer::record_disk_spill_error(true);
+    ninfer::record_disk_write_backoff_state(true);
+    ninfer::record_corrupt_disk_image_removed();
+    auto snap = ninfer::snapshot_storage_io_telemetry();
+    check(snap.disk_spill_errors == 1 && snap.disk_write_backoff_active &&
+              snap.corrupt_disk_images_removed == base.corrupt_disk_images_removed + 1,
+          "disk spill error, backoff state, and corrupt image counters must update");
+    check(snap.storage_io_degraded && snap.storage_io_status == "degraded_disk_write_error",
+          "disk spill error must mark storage_io_status degraded_disk_write_error");
+
+    // Window reset clears windowed disk_spill_errors but preserves live backoff state and
+    // cumulative corrupt_disk_images_removed counter.
+    ninfer::reset_storage_io_telemetry();
+    snap = ninfer::snapshot_storage_io_telemetry();
+    check(snap.disk_spill_errors == 0 && snap.disk_write_backoff_active &&
+              snap.corrupt_disk_images_removed == base.corrupt_disk_images_removed + 1 &&
+              snap.storage_io_status == "degraded_disk_write_error",
+          "reset keeps active circuit-breaker degraded status and cumulative corrupt count");
+
+    ninfer::record_disk_write_backoff_state(false);
+    snap = ninfer::snapshot_storage_io_telemetry();
+    check(!snap.disk_write_backoff_active && !snap.storage_io_degraded &&
+              snap.storage_io_status == "ok",
+          "clearing backoff returns storage_io_status to ok");
+}
+
 } // namespace
 
 int main() {
@@ -213,6 +247,7 @@ int main() {
     test_read_priority_yield();
     test_ple_histogram_and_reset();
     test_adaptive_ple_spill_throttle();
+    test_disk_write_error_and_corrupt_image_telemetry();
     if (failures != 0) {
         std::cerr << failures << " check(s) failed\n";
         return 1;

@@ -1,4 +1,5 @@
 #include "runtime/engine/atlas/concurrency_policy.h"
+#include "runtime/engine/prefill_policy.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -84,6 +85,30 @@ void test_superseded_endpoint_suppression() {
     CHECK(!is_redundant_disk_endpoint(true, 0U, 0U, 500U, 400U));     // <90% covered
 }
 
+void test_prefill_priority_aging_prevents_starvation() {
+    using ninfer::runtime::PrefillPriority;
+    using ninfer::runtime::kPrefillMaxSkip;
+    using ninfer::runtime::prefill_delay;
+
+    // Normally a short warm prompt (18 tokens left) runs ahead of a long cold prompt (17,693 left).
+    const auto cold_fresh = PrefillPriority::prompt(19207U, 1514U, 6U, 0U);
+    const auto warm_new   = PrefillPriority::prompt(20094U, 20076U, 42U, 0U);
+    CHECK(warm_new < cold_fresh);
+
+    // Once the cold prompt has been skipped kPrefillMaxSkip times, aging overrides SRPT so it
+    // cannot starve indefinitely behind steady warm coding-agent turns.
+    const auto cold_starved = PrefillPriority::prompt(19207U, 1514U, 6U, kPrefillMaxSkip);
+    CHECK(cold_starved < warm_new);
+    // Among two starved prompts, the more skipped one goes first.
+    const auto cold_more_starved = PrefillPriority::prompt(19207U, 1514U, 7U, kPrefillMaxSkip + 2U);
+    CHECK(cold_more_starved < cold_starved);
+
+    // Packed prefill debt math: packing 2048 tokens alongside a 128-token lead charges 30 extra rounds.
+    CHECK(prefill_delay(32U, 2048U, 128U) == 2U);
+    CHECK(prefill_delay(32U, 2048U, 2048U) == 32U);
+    CHECK(prefill_delay(32U, 2048U, 2048U) - prefill_delay(32U, 2048U, 128U) == 30U);
+}
+
 } // namespace
 
 int main() {
@@ -92,6 +117,7 @@ int main() {
     test_long_lead_preserves_full_packing();
     test_admission_pacing_limit();
     test_superseded_endpoint_suppression();
-    std::printf("PASS: atlas_concurrency_policy_test (5 groups)\n");
+    test_prefill_priority_aging_prevents_starvation();
+    std::printf("PASS: atlas_concurrency_policy_test (6 groups)\n");
     return 0;
 }

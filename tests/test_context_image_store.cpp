@@ -1707,6 +1707,107 @@ void check_history(const std::filesystem::path& root) {
     check(!Codec::read(extra, image), "a history longer than its ids is refused");
 }
 
+// Corrupt or truncated .img files are self-healed on both startup scan and runtime read,
+// and repeated disk spill write failures engage bounded circuit-breaker backoff without
+// crashing or blocking live RAM-only operation, then recover once the disk is writable again.
+void check_corrupt_and_backoff(const std::filesystem::path& root) {
+    const auto dir = root / "chaos-corrupt";
+    const auto a = prompt(100), b = prompt(200), c = prompt(300);
+    {
+        Store store;
+        configure(store, 16, dir, true);
+        (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1));
+        (void)store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(), save(200, 2));
+        check(store.spill_to_disk().written == 2 && on_disk(dir) == 2,
+              "seed two valid .img files for chaos checks");
+    }
+    // 1. Startup scan removes bad-magic and truncated-payload .img files while preserving valid ones.
+    {
+        std::ofstream bad(dir / "garbage.img", std::ios::binary);
+        bad << "not-a-valid-ninfimg3-header";
+    }
+    std::filesystem::path file_a, file_b;
+    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+        if (entry.path().filename().string().find("-100.img") != std::string::npos) {
+            file_a = entry.path();
+        } else if (entry.path().filename().string().find("-200.img") != std::string::npos) {
+            file_b = entry.path();
+        }
+    }
+    check(!file_a.empty() && !file_b.empty(), "found both seeded .img files");
+    // Truncate file_a halfway through its payload.
+    std::filesystem::resize_file(file_a, 1024);
+    {
+        const auto corrupt_before = ninfer::snapshot_storage_io_telemetry().corrupt_disk_images_removed;
+        Store store;
+        configure(store, 8, dir, true);
+        const auto corrupt_after = ninfer::snapshot_storage_io_telemetry().corrupt_disk_images_removed;
+        check(corrupt_after == corrupt_before + 2,
+              "startup scan removes garbage and truncated .img files and counts both");
+        check(!std::filesystem::exists(dir / "garbage.img") && !std::filesystem::exists(file_a),
+              "corrupt .img files unlinked on startup scan");
+        check(store.images().size() == 1 && on_disk(dir) == 1 && loads(store, b, 200, 2),
+              "valid sibling .img file remains intact and readable");
+    }
+    // 2. Runtime truncation of a scanned .img file self-heals on load() and never retries it.
+    {
+        Store store;
+        configure(store, 8, dir, true);
+        check(store.images().size() == 1 && std::filesystem::exists(file_b),
+              "valid file_b indexed before runtime truncation");
+        std::filesystem::resize_file(file_b, 2048);
+        const auto corrupt_before = ninfer::snapshot_storage_io_telemetry().corrupt_disk_images_removed;
+        check(!loads(store, b, 200, 2), "loading a runtime-truncated .img returns false cleanly");
+        const auto corrupt_after = ninfer::snapshot_storage_io_telemetry().corrupt_disk_images_removed;
+        check(corrupt_after == corrupt_before + 1 && !std::filesystem::exists(file_b) &&
+                  store.images().empty() && store.disk_used() == 0,
+              "runtime corrupt .img is unlinked, removed from store, and disk_used reset to 0");
+    }
+    // 3. Repeated disk write failures engage bounded backoff and recover after cool-down.
+    {
+        const auto bdir = root / "chaos-backoff";
+        ContextImageStoreOptions options;
+        options.host_budget           = 8 * kPage;
+        options.host_reserve          = 4 * kPage;
+        options.disk_dir              = bdir;
+        options.disk_budget           = 64 * kPage;
+        options.disk_restore          = true;
+        options.async_eviction        = true;
+        options.disk_write_backoff_ms = 60;
+        Store store;
+        store.configure(options, "test-image3-profile", image_bytes, {});
+        store.pin_reserve();
+        ninfer::reset_storage_io_telemetry();
+
+        // Remove directory to induce repeated write failures on async eviction.
+        std::filesystem::remove_all(bdir);
+        (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1));
+        (void)store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(), save(200, 2));
+        (void)store.put(c, {}, PrefixReusePath::PrivateEndpoint, 300, own(), save(300, 3));
+        store.settle_writes();
+        (void)store.put(prompt(400), {}, PrefixReusePath::PrivateEndpoint, 400, own(), save(400, 4));
+        store.settle_writes();
+        const auto degraded = ninfer::snapshot_storage_io_telemetry();
+        check(degraded.disk_spill_errors >= 2 && degraded.disk_write_backoff_active &&
+                  degraded.storage_io_degraded &&
+                  degraded.storage_io_status == "degraded_disk_write_error",
+              "repeated write failures engage circuit-breaker backoff and report degraded_disk_write_error");
+        // Live RAM-only puts/loads keep working cleanly during backoff.
+        const auto d = prompt(500);
+        check(store.put(d, {}, PrefixReusePath::PrivateEndpoint, 500, own(), save(500, 5)).has_value() &&
+                  loads(store, d, 500, 5),
+              "RAM-only caching continues seamlessly while disk spill backoff is active");
+
+        // Restore directory, wait past cool-down, and verify half-open recovery writes again.
+        std::filesystem::create_directories(bdir);
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        const auto spill = store.spill_to_disk();
+        const auto recovered = ninfer::snapshot_storage_io_telemetry();
+        check(spill.written >= 1 && !recovered.disk_write_backoff_active && on_disk(bdir) >= 1,
+              "disk writes recover automatically after backoff cool-down when disk is writable");
+    }
+}
+
 int main() {
     int count                   = 0;
     const cudaError_t count_err = cudaGetDeviceCount(&count);
@@ -1760,6 +1861,7 @@ int main() {
         check_identity(root);
         check_history(root);
         check_history_fields();
+        check_corrupt_and_backoff(root);
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         ++failures;

@@ -1562,12 +1562,20 @@ void HttpServer::handle_atlas_admin_cache_evict(const httplib::Request& req,
                             ++slots_erased;
                         } catch (...) {}
                     }
+                    if (tier == "ram" || tier == "all") {
+                        try {
+                            lease->service().clear_cache();
+                        } catch (...) {}
+                    }
                 }
             }
         }
         if (tier == "nvme" || tier == "all") {
             files_removed += scrub_atlas_cache_dir("/cache/ephemeral");
             files_removed += scrub_atlas_cache_dir("/cache/persistent");
+            if (!options_.context_cache.disk_kv_path.empty()) {
+                files_removed += scrub_atlas_cache_dir(options_.context_cache.disk_kv_path.string());
+            }
         }
         res.status = 200;
         res.set_content(nlohmann::json{{"ok", true},

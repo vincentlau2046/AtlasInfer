@@ -31,11 +31,12 @@ std::uint64_t scrub_atlas_cache_dir(std::string_view dir) noexcept {
         const std::filesystem::path root{std::string(dir)};
         std::error_code ec;
         if (!std::filesystem::is_directory(root, ec)) { return 0; }
-        for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(root, ec)) {
             if (ec) { break; }
+            std::error_code type_ec;
+            if (!entry.is_regular_file(type_ec) || type_ec) { continue; }
             std::error_code rm_ec;
-            const auto n = std::filesystem::remove_all(entry.path(), rm_ec);
-            if (!rm_ec && n != static_cast<std::uintmax_t>(-1)) { removed += n; }
+            if (std::filesystem::remove(entry.path(), rm_ec) && !rm_ec) { ++removed; }
         }
     } catch (...) {}
     return removed;

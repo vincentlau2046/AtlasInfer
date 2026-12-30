@@ -212,6 +212,9 @@ nlohmann::json build_atlas_status_json(
         {"disk_cache_budget_mib", bytes_to_mib(storage_tel.disk_cache_budget_bytes)},
         {"disk_cache_used_mib", bytes_to_mib(storage_tel.disk_cache_used_bytes)},
         {"disk_cache_evictions", storage_tel.disk_cache_evictions},
+        {"disk_spill_errors", storage_tel.disk_spill_errors},
+        {"corrupt_disk_images_removed", storage_tel.corrupt_disk_images_removed},
+        {"disk_write_backoff_active", storage_tel.disk_write_backoff_active},
         {"restore_read_count", storage_tel.restore_read_count},
         {"restore_read_ms_max", storage_tel.restore_read_ms_max},
         {"restore_write_overlaps", storage_tel.restore_write_overlaps},
@@ -600,6 +603,15 @@ void append_atlas_prometheus_metrics(
     append_prom_gauge(out, "atlas_disk_cache_evictions_total",
                       "Total disk-tier checkpoint files evicted for quota enforcement.",
                       static_cast<double>(storage_tel.disk_cache_evictions));
+    append_prom_gauge(out, "atlas_disk_spill_errors_total",
+                      "Total disk-tier checkpoint spill write errors (e.g. ENOSPC/EIO).",
+                      static_cast<double>(storage_tel.disk_spill_errors));
+    append_prom_gauge(out, "atlas_corrupt_disk_images_removed_total",
+                      "Total corrupt or truncated disk checkpoint images self-healed.",
+                      static_cast<double>(storage_tel.corrupt_disk_images_removed));
+    append_prom_gauge(out, "atlas_disk_write_backoff_active",
+                      "Whether disk-tier spill write circuit-breaker backoff is active (0=off, 1=active).",
+                      storage_tel.disk_write_backoff_active ? 1.0 : 0.0);
     append_prom_gauge(out, "atlas_restore_write_overlaps_total",
                       "Total 4 MiB async spill chunks that overlapped an active disk restore read.",
                       static_cast<double>(storage_tel.restore_write_overlaps));

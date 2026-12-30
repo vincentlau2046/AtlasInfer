@@ -288,11 +288,19 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
     GenerationService* const service = &lease.service();
     PreparedRequest prepared;
     offer_answer_now(resolved.generation);
+    std::string cancel_key = req.get_header_value("X-Request-Id");
+    if (cancel_key.empty()) { cancel_key = id; }
+    const auto cancel_flag  = cancel_registry_.enroll(cancel_key);
+    auto cancel_lease       = std::shared_ptr<void>(
+        nullptr, [this, cancel_key](void*) { cancel_registry_.release(cancel_key); });
+    const auto is_cancelled = [&req, cancel_flag] {
+        return cancel_flag->load(std::memory_order_acquire) || client_disconnected(req);
+    };
     try {
         prepared = service->prepare(
             resolved.generation,
             request.stream ? GenerationConsumerMode::Streaming : GenerationConsumerMode::Aggregate,
-            {}, [&req] { return client_disconnected(req); }, std::move(resolved.cache_hints));
+            {}, is_cancelled, std::move(resolved.cache_hints));
         prepared.model_hold = std::make_shared<ModelRegistry::Lease>(std::move(lease));
         enroll_answer_now(prepared, resolved.generation, res);
     } catch (const ApiException& exception) {
@@ -322,7 +330,7 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
     if (!request.stream) {
         GenerationOutcome outcome;
         try {
-            outcome = service->run(prepared, nullptr, [&req] { return client_disconnected(req); });
+            outcome = service->run(prepared, nullptr, is_cancelled);
         } catch (const ApiException& exception) {
             const ApiError error = responses_error(exception.error());
             lifecycle->failure(make_generation_request_failure(error));
@@ -407,7 +415,8 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
         prepare_sse_response(res);
         res.set_chunked_content_provider(
             kEventStreamType,
-            [this, service, stream, id, lifecycle](std::size_t, httplib::DataSink& sink) -> bool {
+            [this, service, stream, id, lifecycle, cancel_flag,
+             cancel_lease](std::size_t, httplib::DataSink& sink) -> bool {
                 if (stream->started.exchange(true, std::memory_order_acq_rel)) {
                     sink.done();
                     return true;
@@ -454,7 +463,9 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
                             return stream->encoder->content_delta(text, logprobs);
                         });
                     };
-                    output.is_cancelled = [&] { return transport.poll(); };
+                    output.is_cancelled = [&] {
+                        return cancel_flag->load(std::memory_order_acquire) || transport.poll();
+                    };
 
                     outcome = service->run(stream->prepared, &output);
                 } catch (const ClientDisconnected&) {

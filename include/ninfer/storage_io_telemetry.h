@@ -77,6 +77,9 @@ struct StorageIoTelemetry {
     std::uint64_t disk_cache_budget_bytes     = 0;
     std::uint64_t disk_cache_used_bytes       = 0;
     std::uint64_t disk_cache_evictions        = 0;
+    std::uint64_t disk_spill_errors           = 0;
+    std::uint64_t corrupt_disk_images_removed = 0;
+    bool          disk_write_backoff_active   = false;
 
     std::uint64_t restore_read_count          = 0;
     double        restore_read_ms_max         = 0.0;
@@ -109,6 +112,15 @@ void record_storage_disk_cache_usage(std::uint64_t budget_bytes,
 
 // Records one disk-tier checkpoint eviction due to disk quota enforcement.
 void record_disk_cache_eviction() noexcept;
+
+// Records one disk-tier spill write failure (e.g. ENOSPC / EIO / EROFS).
+void record_disk_spill_error(bool enospc = false) noexcept;
+
+// Records one corrupt or truncated disk checkpoint image removed during scan or restore.
+void record_corrupt_disk_image_removed() noexcept;
+
+// Updates whether the disk-tier spill write circuit-breaker backoff is currently active.
+void record_disk_write_backoff_state(bool active) noexcept;
 
 // Records one completed disk checkpoint restore read latency.
 void record_restore_read_ns(std::uint64_t latency_ns) noexcept;

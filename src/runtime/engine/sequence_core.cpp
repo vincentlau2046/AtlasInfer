@@ -272,6 +272,7 @@ struct SequenceCore<Instance>::Request {
     std::uint32_t reused       = 0;
     PrefixReusePath reuse_path = PrefixReusePath::Root;
     std::uint32_t prefilled    = 0;
+    std::uint32_t prefill_skips = 0; // prefill steps other prompts ran since this request's last step
     runtime::LookupIndex lookup_index;
     bool decoding              = false;
     bool penalties             = false;
@@ -447,7 +448,7 @@ struct SequenceCore<Instance>::Impl {
     static constexpr double kPrefillSecondsPerToken  = 2e-4;
     // The fewest tokens of a prompt step cut to the room a shared prompt pass has left.
     static constexpr std::uint32_t kMinSharedPiece = 64;
-    std::uint32_t decode_run                = 0;
+    std::int64_t decode_run                 = 0;
     // Rounds that failed in a row and were recovered from (recover_from_failed_round): as many as
     // the Qwen3.5 core allows.
     RecoveryStreak recoveries{8, std::chrono::seconds(30)};
@@ -1694,11 +1695,13 @@ struct SequenceCore<Instance>::Impl {
         }
     }
 
-    // The shortest remaining prompt first, so a short or cached request is not held behind a
-    // long one; ties go to the earlier request.
+    // A prompt passed over kPrefillMaxSkip times runs first (preventing indefinite cold-prompt
+    // starvation under steady warm multi-turn traffic); otherwise the shortest remaining prompt
+    // runs first, with ties broken by earlier admission ID.
     static bool prefills_before(const Request& a, const Request& b) {
         const auto priority = [](const Request& r) {
-            return PrefillPriority::prompt(r.prompt_tokens.size(), r.prefilled, r.id);
+            return PrefillPriority::prompt(r.prompt_tokens.size(), r.prefilled, r.id,
+                                           r.prefill_skips);
         };
         return priority(a) < priority(b);
     }
@@ -1730,15 +1733,34 @@ struct SequenceCore<Instance>::Impl {
                 }
             }
         }
-        if (prefilling && (!decoding || decode_run >= decode_rounds_before(*prefilling))) {
-            decode_run = 0;
+        if (prefilling &&
+            (!decoding ||
+             decode_run >= static_cast<std::int64_t>(decode_rounds_before(*prefilling)))) {
+            const std::uint32_t lead_tokens = prefill_step_tokens(*prefilling);
+            decode_run                      = 0;
+            for (const Slot& slot : slots) {
+                if (slot.request && !slot.request->decoding && slot.request != prefilling &&
+                    !waiting_for(*slot.request, *prefilling) &&
+                    slot.request->prefill_skips != UINT32_MAX) {
+                    ++slot.request->prefill_skips;
+                }
+            }
+            prefilling->prefill_skips = 0;
+            std::uint32_t computed    = lead_tokens;
             try {
-                shared_prefill_step(prefilling);
+                computed = shared_prefill_step(prefilling);
             } catch (...) { fail(prefilling, std::current_exception()); }
+            if (decoding && computed > lead_tokens) {
+                const std::uint32_t chunk = instance.executor->options().prefill_chunk;
+                const std::uint32_t debt =
+                    prefill_delay(decode_rounds_per_prefill, chunk, computed) -
+                    prefill_delay(decode_rounds_per_prefill, chunk, lead_tokens);
+                decode_run = -static_cast<std::int64_t>(debt);
+            }
             return true;
         }
         if (!decoding) { return false; }
-        decode_run += decode_run != UINT32_MAX;
+        decode_run += decode_run != INT64_MAX;
         decode_step();
         return true;
     }
@@ -2422,14 +2444,16 @@ struct SequenceCore<Instance>::Impl {
     // each first token comes after one pass instead of one pass and its decode rounds a prompt. A
     // step that does not end its prompt may take the room left, at least kMinSharedPiece tokens. A
     // prompt that could start from the prefix a packed prompt is about to store waits for it.
-    void shared_prefill_step(const std::shared_ptr<Request>& lead) {
+    std::uint32_t shared_prefill_step(const std::shared_ptr<Request>& lead) {
         auto& executor = *instance.executor;
         if (!plain_prompt(*lead)) {
-            prefill_step(lead);
-            return;
+            const std::optional<std::uint32_t> n = begin_prefill(lead);
+            if (!n) { return 0; }
+            feed_prompt(lead, *n);
+            return *n;
         }
         const std::optional<std::uint32_t> lead_n = begin_prefill(lead);
-        if (!lead_n) { return; }
+        if (!lead_n) { return 0; }
         const std::uint32_t chunk = executor.options().prefill_chunk;
         // An executor that leaves out rows of a prompt step runs that step alone.
         const auto runs_whole = [&](const Request& r, std::uint32_t n) {
@@ -2443,7 +2467,7 @@ struct SequenceCore<Instance>::Impl {
         // A span of several chunks runs alone.
         if (*lead_n > chunk || !runs_whole(*lead, *lead_n)) {
             feed_prompt(lead, *lead_n);
-            return;
+            return *lead_n;
         }
         struct Packed {
             std::shared_ptr<Request> request;
@@ -2488,12 +2512,13 @@ struct SequenceCore<Instance>::Impl {
                 n = chunk - total;
             }
             if (!runs_whole(*request, *n)) { continue; }
+            request->prefill_skips = 0;
             packed.push_back({request, *n});
             total += *n;
         }
         if (packed.size() == 1) {
             feed_prompt(lead, *lead_n);
-            return;
+            return *lead_n;
         }
         std::vector<typename Instance::Piece> pieces;
         std::vector<std::uint32_t> columns;
@@ -2528,6 +2553,7 @@ struct SequenceCore<Instance>::Impl {
                 end_prefill(packed[i].request, packed[i].tokens, columns[i], std::max(rows, 1U));
             } catch (...) { fail(packed[i].request, std::current_exception()); }
         }
+        return total;
     }
 
     // After the request's next `n` prompt tokens ran (their logits, when they end the prompt, in

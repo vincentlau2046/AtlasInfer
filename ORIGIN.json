@@ -1,6 +1,6 @@
 {
   "project": "AtlasInfer",
-  "version": "0.2.22",
+  "version": "0.2.23",
   "upstream_repo": "https://github.com/iamwavecut/ninfer-all",
   "upstream_commit": "e86a9ad4c9fcd557f01d196f07fb88b11b02d7cd",
   "architectural_reference_repo": "https://github.com/Niko1221/Strata",

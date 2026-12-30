@@ -7,7 +7,7 @@ if (( $# == 0 )); then
   exec "$(dirname -- "$0")/qwen4-35b.sh"
 fi
 
-image="${ATLASINFER_IMAGE:-atlasinfer:0.2.22-sm120a}"
+image="${ATLASINFER_IMAGE:-atlasinfer:0.2.23-sm120a}"
 name="${ATLASINFER_CONTAINER_NAME:-atlasinfer-p0}"
 gpu_id="${ATLASINFER_GPU_ID:-0}"
 model_dir="${ATLASINFER_MODEL_DIR:-$HOME/models/qwen4-35b-a3b-ninfer}"

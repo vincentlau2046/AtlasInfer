@@ -41,12 +41,9 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
     const std::uint64_t req_id = ++request_seq_;
     std::string cancel_key     = req.get_header_value("X-Request-Id");
     if (cancel_key.empty()) { cancel_key = std::to_string(req_id); }
-    const auto cancel_flag = cancel_registry_.enroll(cancel_key);
-    struct CancelGuard {
-        AtlasCancelRegistry* reg;
-        std::string key;
-        ~CancelGuard() { reg->release(key); }
-    } cancel_guard{&cancel_registry_, cancel_key};
+    const auto cancel_flag  = cancel_registry_.enroll(cancel_key);
+    auto cancel_lease       = std::shared_ptr<void>(
+        nullptr, [this, cancel_key](void*) { cancel_registry_.release(cancel_key); });
     const auto is_cancelled = [&req, cancel_flag] {
         return cancel_flag->load(std::memory_order_acquire) || client_disconnected(req);
     };
@@ -140,8 +137,8 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
         prepare_sse_response(res);
         res.set_chunked_content_provider(
             kEventStreamType,
-            [this, service, stream, encoder, lifecycle, return_progress,
-             timings_per_token](std::size_t, httplib::DataSink& sink) -> bool {
+            [this, service, stream, encoder, lifecycle, return_progress, timings_per_token,
+             cancel_flag, cancel_lease](std::size_t, httplib::DataSink& sink) -> bool {
                 if (stream->started.exchange(true, std::memory_order_acq_rel)) {
                     sink.done();
                     return true;
@@ -207,7 +204,9 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
                     output.on_reasoning = [&](const std::string& text) {
                         render_and_write(transport, [&] { return encoder->reasoning_delta(text); });
                     };
-                    output.is_cancelled = [&] { return transport.poll(); };
+                    output.is_cancelled = [&] {
+                        return cancel_flag->load(std::memory_order_acquire) || transport.poll();
+                    };
 
                     outcome = service->run(stream->prepared, &output);
                 } catch (const ClientDisconnected&) {
@@ -262,7 +261,7 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
                     return false;
                 }
             },
-            [stream, lifecycle](bool successful) {
+            [stream, lifecycle, cancel_lease](bool successful) {
                 stream->cancelled.store(true, std::memory_order_release);
                 if (!successful || !stream->started.load(std::memory_order_acquire)) {
                     lifecycle->failure(

@@ -75,6 +75,9 @@ std::atomic<std::uint64_t> g_spill_ple_backoffs{0};
 std::atomic<std::uint64_t> g_disk_cache_budget_bytes{0};
 std::atomic<std::uint64_t> g_disk_cache_used_bytes{0};
 std::atomic<std::uint64_t> g_disk_cache_evictions{0};
+std::atomic<std::uint64_t> g_disk_spill_errors{0};
+std::atomic<std::uint64_t> g_corrupt_disk_images_removed{0};
+std::atomic<bool>          g_disk_write_backoff_active{false};
 
 std::atomic<std::uint64_t> g_restore_read_count{0};
 std::atomic<std::uint64_t> g_restore_read_max_ns{0};
@@ -267,6 +270,18 @@ void record_disk_cache_eviction() noexcept {
     g_disk_cache_evictions.fetch_add(1, std::memory_order_relaxed);
 }
 
+void record_disk_spill_error(bool /*enospc*/) noexcept {
+    g_disk_spill_errors.fetch_add(1, std::memory_order_relaxed);
+}
+
+void record_corrupt_disk_image_removed() noexcept {
+    g_corrupt_disk_images_removed.fetch_add(1, std::memory_order_relaxed);
+}
+
+void record_disk_write_backoff_state(bool active) noexcept {
+    g_disk_write_backoff_active.store(active, std::memory_order_relaxed);
+}
+
 void record_restore_read_ns(std::uint64_t latency_ns) noexcept {
     g_restore_read_count.fetch_add(1, std::memory_order_relaxed);
     atomic_max_u64(g_restore_read_max_ns, latency_ns);
@@ -304,9 +319,12 @@ StorageIoTelemetry snapshot_storage_io_telemetry() noexcept {
     out.spill_read_yields        = g_spill_read_yields.load(std::memory_order_relaxed);
     out.spill_ple_backoffs       = g_spill_ple_backoffs.load(std::memory_order_relaxed);
 
-    out.disk_cache_budget_bytes  = g_disk_cache_budget_bytes.load(std::memory_order_relaxed);
-    out.disk_cache_used_bytes    = g_disk_cache_used_bytes.load(std::memory_order_relaxed);
-    out.disk_cache_evictions     = g_disk_cache_evictions.load(std::memory_order_relaxed);
+    out.disk_cache_budget_bytes     = g_disk_cache_budget_bytes.load(std::memory_order_relaxed);
+    out.disk_cache_used_bytes       = g_disk_cache_used_bytes.load(std::memory_order_relaxed);
+    out.disk_cache_evictions        = g_disk_cache_evictions.load(std::memory_order_relaxed);
+    out.disk_spill_errors           = g_disk_spill_errors.load(std::memory_order_relaxed);
+    out.corrupt_disk_images_removed = g_corrupt_disk_images_removed.load(std::memory_order_relaxed);
+    out.disk_write_backoff_active   = g_disk_write_backoff_active.load(std::memory_order_relaxed);
 
     out.restore_read_count     = g_restore_read_count.load(std::memory_order_relaxed);
     out.restore_read_ms_max    = static_cast<double>(g_restore_read_max_ns.load(std::memory_order_relaxed)) / 1e6;
@@ -314,6 +332,9 @@ StorageIoTelemetry snapshot_storage_io_telemetry() noexcept {
 
     if (out.restore_write_overlaps > 0) {
         out.storage_io_status   = "degraded_rw_overlap";
+        out.storage_io_degraded = true;
+    } else if (out.disk_spill_errors > 0 || out.disk_write_backoff_active) {
+        out.storage_io_status   = "degraded_disk_write_error";
         out.storage_io_degraded = true;
     } else if (out.ple_decode_read_batches >= kPleTailMinBatches &&
                out.ple_read_p99_ms > kPleTailDegradedMs) {
@@ -344,6 +365,7 @@ void reset_storage_io_telemetry() noexcept {
     g_spill_async_count.store(0, std::memory_order_relaxed);
     g_spill_read_yields.store(0, std::memory_order_relaxed);
     g_spill_ple_backoffs.store(0, std::memory_order_relaxed);
+    g_disk_spill_errors.store(0, std::memory_order_relaxed);
 
     g_restore_read_count.store(0, std::memory_order_relaxed);
     g_restore_read_max_ns.store(0, std::memory_order_relaxed);

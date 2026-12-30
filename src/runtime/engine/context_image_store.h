@@ -255,6 +255,8 @@ struct ContextImageStoreOptions {
     bool async_eviction = false;
     // Optional background eviction rate cap in MiB/s (0 = unthrottled).
     std::uint64_t async_write_mib_s = 0;
+    // Cool-down window after ENOSPC / repeated disk spill write failures before probing writes again.
+    std::uint64_t disk_write_backoff_ms = 30000;
 };
 
 // One record: this header, the profile, the family's fields, the tokens, the media units, the
@@ -489,6 +491,7 @@ public:
         bool in_page = false;
         bool over    = false;
         bool written = false;
+        int last_errno = 0;
     };
 
     struct Image {
@@ -499,8 +502,9 @@ public:
         std::vector<Page> pages;    // empty while only on disk
         std::filesystem::path file; // empty unless on disk
         std::shared_ptr<FileWrite> write; // while its file is being written
-        std::uint64_t bytes     = 0;
-        std::uint64_t last_used = 0;
+        std::uint64_t bytes      = 0;
+        std::uint64_t disk_bytes = 0;
+        std::uint64_t last_used  = 0;
         std::uint64_t last_hit  = 0;
         std::uint32_t hits      = 0;
         std::chrono::steady_clock::time_point last_used_time{};
@@ -525,6 +529,10 @@ public:
         tier_planner_      = options.tier_planner;
         async_eviction_    = options.async_eviction;
         async_write_mib_s_ = options.async_write_mib_s;
+        disk_write_backoff_duration_ = std::chrono::milliseconds(options.disk_write_backoff_ms);
+        consecutive_disk_write_errors_ = 0;
+        disk_write_backoff_until_      = {};
+        record_disk_write_backoff_state(false);
         if (async_eviction_ && host_budget_ > 0) {
             detached_budget_ = std::min<std::uint64_t>(
                 std::max<std::uint64_t>(host_budget_ / 2, std::uint64_t(128) << 20),
@@ -804,7 +812,10 @@ public:
                 !(at = index(tokens, media, identity))) {
                 return std::nullopt;
             }
-            if (!read_file(images_[*at])) { return std::nullopt; }
+            if (!read_file(images_[*at])) {
+                drop_dead();
+                return std::nullopt;
+            }
             write_ahead(page_rounded(images_[*at].bytes), ImageAdmission::Required);
             at = index(tokens, media, identity);
         }
@@ -956,6 +967,7 @@ public:
             (!make_room(page_rounded(images_[*at].bytes)) ||
              !(at = index(tokens, media, identity)) ||
              !read_file(images_[*at]))) {
+            drop_dead();
             throw std::invalid_argument("the session's image file is unreadable");
         }
         if (sync_) { sync_(); }
@@ -1689,7 +1701,7 @@ private:
                 give_back(image);
                 continue;
             }
-            if (!image.write && is_redundant_disk_spill(image)) {
+            if (!image.write && (is_redundant_disk_spill(image) || disk_write_backed_off())) {
                 give_back(image);
                 continue;
             }
@@ -1962,6 +1974,7 @@ private:
     // oldest files by filesystem mtime are pruned at startup so disk usage never exceeds quota.
     void scan_disk() {
         std::vector<std::filesystem::path> outdated;
+        std::vector<std::filesystem::path> corrupt;
         std::vector<std::pair<std::filesystem::file_time_type, std::size_t>> scanned;
         std::error_code missing;
         for (const auto& entry : std::filesystem::directory_iterator(disk_dir_, missing)) {
@@ -1973,22 +1986,56 @@ private:
                 continue;
             }
             if (entry.path().extension() != ".img") { continue; }
+            std::error_code stat_ec;
+            if (!entry.is_regular_file(stat_ec) || stat_ec) { continue; }
+            const auto fsize = entry.file_size(stat_ec);
+            if (stat_ec) { continue; }
             std::ifstream in(entry.path(), std::ios::binary);
             Image image;
             ContextImageRecordHeader head;
             std::vector<std::byte> extra;
-            if (!read_record_start(in, head, extra)) { continue; }
+            if (fsize < sizeof(head) ||
+                !in.read(reinterpret_cast<char*>(&head), sizeof(head)) ||
+                std::memcmp(head.magic, ContextImageRecordHeader{}.magic, 8) != 0) {
+                if (disk_write_) {
+                    corrupt.push_back(entry.path());
+                }
+                continue;
+            }
+            if (head.profile_bytes != profile_.size() || head.extra_bytes > (1U << 20)) {
+                continue;
+            }
+            std::string file_profile(head.profile_bytes, '\0');
+            if (!in.read(file_profile.data(), std::streamsize(file_profile.size()))) {
+                if (disk_write_) { corrupt.push_back(entry.path()); }
+                continue;
+            }
+            if (file_profile != profile_) { continue; }
+            extra.resize(head.extra_bytes);
+            if (!in.read(reinterpret_cast<char*>(extra.data()), std::streamsize(extra.size()))) {
+                if (disk_write_) { corrupt.push_back(entry.path()); }
+                continue;
+            }
             if (!read_record_fields(head, extra, image)) {
                 if (disk_write_) { outdated.push_back(entry.path()); }
                 continue;
             }
+            const std::uint64_t min_prompt_bytes =
+                std::uint64_t(4) * head.prompt_tokens +
+                std::uint64_t(sizeof(ContextMediaMark)) * head.media_units;
+            const auto after_extra = in.tellg();
+            const std::uint64_t expected_total =
+                (after_extra >= 0 ? static_cast<std::uint64_t>(after_extra) : 0ULL) +
+                min_prompt_bytes + head.bytes;
+            if (head.shared_pages == 0 && fsize < expected_total) {
+                if (disk_write_) { corrupt.push_back(entry.path()); }
+                continue;
+            }
             if (!read_record_prompt(in, head, image) || head.shared_pages != 0) { continue; }
             if (index(image.tokens, image.media, identity_of(image.header))) { continue; }
-            std::error_code stat_ec;
-            const auto fsize = entry.file_size(stat_ec);
-            if (stat_ec) { continue; }
             const auto mtime = entry.last_write_time(stat_ec);
             image.file       = entry.path();
+            image.disk_bytes = fsize;
             image.last_used  = ++clock_;
             disk_used_ += fsize;
             const std::size_t idx = images_.size();
@@ -1998,6 +2045,12 @@ private:
         for (const auto& file : outdated) {
             std::error_code ignored;
             std::filesystem::remove(file, ignored);
+        }
+        for (const auto& file : corrupt) {
+            std::error_code ignored;
+            if (std::filesystem::remove(file, ignored) && !ignored) {
+                record_corrupt_disk_image_removed();
+            }
         }
         if (disk_write_ && disk_budget_ > 0 && disk_used_ > disk_budget_) {
             std::sort(scanned.begin(), scanned.end(),
@@ -2077,9 +2130,13 @@ private:
                 const ssize_t rc = ::write(write.fd, p + done, n - done);
                 if (rc < 0) {
                     if (errno == EINTR) { continue; }
+                    write.last_errno = errno;
                     return false;
                 }
-                if (rc == 0) { return false; }
+                if (rc == 0) {
+                    write.last_errno = EIO;
+                    return false;
+                }
                 done += static_cast<std::size_t>(rc);
             }
             return true;
@@ -2088,7 +2145,14 @@ private:
         if (write.fd < 0) {
             write.started = Clock::now();
             write.fd = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-            if (write.fd < 0) { return false; }
+            if (write.fd < 0) {
+                write.last_errno = errno;
+                if (!write.cancelled) {
+                    record_disk_spill_error(write.last_errno == ENOSPC ||
+                                            write.last_errno == EDQUOT);
+                }
+                return false;
+            }
             ok = write_all(write.fields.data(), write.fields.size());
         }
         if (const std::uint64_t at = write.done; ok && !write.cancelled && at < write.bytes) {
@@ -2144,6 +2208,7 @@ private:
             (void)::posix_fadvise(write.fd, 0, 0, POSIX_FADV_DONTNEED);
         }
         const bool closed = ::close(write.fd) == 0;
+        if (!closed && write.last_errno == 0) { write.last_errno = errno; }
         write.fd          = -1;
         std::error_code failed;
         if (ok && closed && !write.cancelled) {
@@ -2152,6 +2217,10 @@ private:
                 record_spill_async_completed();
                 return true;
             }
+            if (write.last_errno == 0) { write.last_errno = failed.value(); }
+        }
+        if (!write.cancelled) {
+            record_disk_spill_error(write.last_errno == ENOSPC || write.last_errno == EDQUOT);
         }
         std::filesystem::remove(temporary, failed);
         return false;
@@ -2178,6 +2247,7 @@ private:
                 return true;
             }
         }
+        if (!write.cancelled) { record_disk_spill_error(false); }
         std::filesystem::remove(temporary, failed);
         return false;
 #endif
@@ -2209,6 +2279,17 @@ private:
         return worth_more ? nullptr : first;
     }
 
+    // Returns whether disk-tier spill writes are currently paused due to ENOSPC or repeated
+    // write failures. Automatically clears the backoff once the cool-down window elapses so a
+    // single probe write can verify recovery after the operator frees disk space.
+    [[nodiscard]] bool disk_write_backed_off() {
+        if (disk_write_backoff_until_ == Clock::time_point{}) { return false; }
+        if (Clock::now() < disk_write_backoff_until_) { return true; }
+        disk_write_backoff_until_ = {};
+        record_disk_write_backoff_state(false);
+        return false;
+    }
+
     // Queues the file of an image in host pages, whose copies have completed, one of `leaving`
     // (gives_way). Other files go where the tier has no room; the caller drops images left with
     // neither copy.
@@ -2216,6 +2297,7 @@ private:
     WriteStart begin_write(Image& image, const std::vector<std::size_t>& leaving,
                            std::vector<std::byte> detached_staging = {},
                            bool use_detached_staging = false) {
+        if (disk_write_backed_off()) { return WriteStart::Limited; }
         const std::uint64_t size = record_bytes(image);
         if (size > disk_budget_) { return WriteStart::Limited; }
         while (disk_used_ + size > disk_budget_) {
@@ -2303,7 +2385,9 @@ private:
                 record_spill_sync_wait_ns(wait_ns);
             }
         }
-        const bool written = write.written;
+        const bool written   = write.written;
+        const bool cancelled = write.cancelled.load(std::memory_order_relaxed);
+        const int last_err   = write.last_errno;
         if (write.detached) {
             detached_used_ -= std::min(detached_used_, write.bytes);
             write.staging.clear();
@@ -2311,9 +2395,31 @@ private:
             write.detached = false;
         }
         if (written) {
-            image.file = write.path;
+            image.file       = write.path;
+            image.disk_bytes = write.size;
+            consecutive_disk_write_errors_ = 0;
+            if (disk_write_backoff_until_ != Clock::time_point{}) {
+                disk_write_backoff_until_ = {};
+                record_disk_write_backoff_state(false);
+            }
         } else {
-            disk_used_ -= write.size;
+            disk_used_ -= std::min(disk_used_, write.size);
+            if (!cancelled) {
+                ++consecutive_disk_write_errors_;
+                const bool space_err =
+#if defined(__linux__)
+                    last_err == ENOSPC || last_err == EDQUOT;
+#else
+                    false;
+#endif
+                if (space_err || consecutive_disk_write_errors_ >= 2U) {
+                    disk_write_backoff_until_ = Clock::now() + disk_write_backoff_duration_;
+                    record_disk_write_backoff_state(true);
+                    if (async_eviction_) {
+                        while (evict_coldest_unstarted_detached(/*prune=*/false)) {}
+                    }
+                }
+            }
         }
         record_storage_disk_cache_usage(disk_budget_, disk_used_);
         image.write.reset();
@@ -2326,7 +2432,10 @@ private:
         if (image.file.empty()) { return; }
         std::error_code ignored;
         const auto bytes = std::filesystem::file_size(image.file, ignored);
-        disk_used_ -= std::min<std::uint64_t>(disk_used_, ignored ? 0 : bytes);
+        const std::uint64_t accounted =
+            image.disk_bytes != 0 ? image.disk_bytes : (ignored ? 0ULL : bytes);
+        disk_used_ -= std::min<std::uint64_t>(disk_used_, accounted);
+        image.disk_bytes = 0;
         if (disk_write_) { std::filesystem::remove(image.file, ignored); }
         image.file.clear();
         record_storage_disk_cache_usage(disk_budget_, disk_used_);
@@ -2345,6 +2454,8 @@ private:
         if (!read_record_head(in, head, record) || record.shared_pages != 0 ||
             head.tokens != image.tokens || head.media != image.media || !read_bytes(in, image)) {
             give_back(image);
+            remove_file(image);
+            record_corrupt_disk_image_removed();
             return false;
         }
         const auto read_ns = static_cast<std::uint64_t>(
@@ -2371,6 +2482,9 @@ private:
     std::uint64_t async_write_mib_s_     = 0;
     std::uint64_t detached_budget_       = 0;
     std::uint64_t detached_used_         = 0;
+    std::uint32_t consecutive_disk_write_errors_ = 0;
+    std::chrono::milliseconds disk_write_backoff_duration_{30000};
+    Clock::time_point disk_write_backoff_until_{};
     std::uint64_t publication_ = 0;
     std::uint64_t clock_       = 0;
     std::uint64_t demand_      = 0;
