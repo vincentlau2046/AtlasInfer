@@ -1059,6 +1059,52 @@ void check_background_spill(const std::filesystem::path& root) {
                   loads(store, other_toks, 900, 33),
               "redundant zero-hit PrivateEndpoint skips duplicate NVMe write while anchors persist");
     }
+    {
+        // Startup disk-quota enforcement & orphaned `.tmp` cleanup:
+        // Write 3 images under a generous budget, inject an orphaned `.tmp` file, then restart
+        // with a tight 1-image disk budget -> `.tmp` removed and oldest `.img` files pruned.
+        const auto quota_dir = root / "async-startup-quota";
+        {
+            Store store;
+            configure(store, 12, quota_dir, true, "async-quota", true);
+            (void)store.put(a, {}, PrefixReusePath::PrivateTurnClosure, 100, own(), save(100, 41));
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            (void)store.put(b, {}, PrefixReusePath::PrivateTurnClosure, 200, own(), save(200, 42));
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            (void)store.put(c, {}, PrefixReusePath::PrivateTurnClosure, 300, own(), save(300, 43));
+            (void)store.spill_to_disk();
+            check(on_disk(quota_dir) == 3, "three images persisted before quota shrink");
+        }
+        const auto orphan_tmp = quota_dir / "dead-orphan-100.img.tmp";
+        {
+            std::ofstream out(orphan_tmp, std::ios::binary);
+            out << "partial-uncommitted-spill";
+        }
+        check(std::filesystem::exists(orphan_tmp), "orphan .tmp created");
+        const auto evictions_before = ninfer::snapshot_storage_io_telemetry().disk_cache_evictions;
+        {
+            ContextImageStoreOptions opts;
+            opts.host_budget    = 12 * kPage;
+            opts.host_reserve   = 4 * kPage;
+            opts.disk_dir       = quota_dir;
+            opts.disk_budget    = 5 * kPage; // fits only 1 of the 3 ~3.5-page images
+            opts.disk_restore   = true;
+            opts.disk_write     = true;
+            opts.async_eviction = true;
+            Store store;
+            store.configure(opts, "async-quota", image_bytes, {});
+            store.pin_reserve();
+            const auto tel = ninfer::snapshot_storage_io_telemetry();
+            check(!std::filesystem::exists(orphan_tmp),
+                  "startup scan_disk must remove orphaned .tmp files");
+            check(on_disk(quota_dir) == 1 && store.disk_used() <= opts.disk_budget,
+                  "startup scan_disk must prune oldest .img files to honor shrunk disk_budget");
+            check(tel.disk_cache_evictions == evictions_before + 2 &&
+                      tel.disk_cache_budget_bytes == opts.disk_budget &&
+                      tel.disk_cache_used_bytes == store.disk_used(),
+                  "startup quota pruning must publish disk cache usage and eviction telemetry");
+        }
+    }
 }
 #endif
 

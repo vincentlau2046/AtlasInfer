@@ -537,6 +537,7 @@ public:
         disk_write_   = options.disk_write;
         if (disk_write_) { std::filesystem::create_directories(disk_dir_); }
         if (disk_restore_) { scan_disk(); }
+        record_storage_disk_cache_usage(disk_budget_, disk_used_);
     }
 
     [[nodiscard]] bool enabled() const noexcept { return host_budget_ != 0; }
@@ -1592,6 +1593,7 @@ private:
         Image& victim = images_[*victim_idx];
         detached_used_ -= std::min(detached_used_, victim.write->bytes);
         disk_used_ -= std::min(disk_used_, victim.write->size);
+        record_storage_disk_cache_usage(disk_budget_, disk_used_);
         victim.write->staging.clear();
         victim.write->staging.shrink_to_fit();
         victim.write->detached = false;
@@ -1955,13 +1957,21 @@ private:
     }
 
     // Reads the heads of the images a previous run left in the disk tier. A file of this profile
-    // with fields of another version is removed: nothing would read it or count its bytes again.
-    // Files of other profiles stay, those a run with another context can still read, and every
-    // file of a read-only tier.
+    // with fields of another version or an orphaned `.tmp` artifact from an interrupted write is
+    // removed when the tier is writable. If persisted images exceed a shrunk disk_budget_, the
+    // oldest files by filesystem mtime are pruned at startup so disk usage never exceeds quota.
     void scan_disk() {
         std::vector<std::filesystem::path> outdated;
+        std::vector<std::pair<std::filesystem::file_time_type, std::size_t>> scanned;
         std::error_code missing;
         for (const auto& entry : std::filesystem::directory_iterator(disk_dir_, missing)) {
+            if (entry.path().extension() == ".tmp") {
+                std::error_code type_ec;
+                if (disk_write_ && entry.is_regular_file(type_ec) && !type_ec) {
+                    outdated.push_back(entry.path());
+                }
+                continue;
+            }
             if (entry.path().extension() != ".img") { continue; }
             std::ifstream in(entry.path(), std::ios::binary);
             Image image;
@@ -1974,15 +1984,32 @@ private:
             }
             if (!read_record_prompt(in, head, image) || head.shared_pages != 0) { continue; }
             if (index(image.tokens, image.media, identity_of(image.header))) { continue; }
-            image.file      = entry.path();
-            image.last_used = ++clock_;
-            disk_used_ += entry.file_size();
+            std::error_code stat_ec;
+            const auto fsize = entry.file_size(stat_ec);
+            if (stat_ec) { continue; }
+            const auto mtime = entry.last_write_time(stat_ec);
+            image.file       = entry.path();
+            image.last_used  = ++clock_;
+            disk_used_ += fsize;
+            const std::size_t idx = images_.size();
             images_.push_back(std::move(image));
+            scanned.emplace_back(stat_ec ? std::filesystem::file_time_type::min() : mtime, idx);
         }
         for (const auto& file : outdated) {
             std::error_code ignored;
             std::filesystem::remove(file, ignored);
         }
+        if (disk_write_ && disk_budget_ > 0 && disk_used_ > disk_budget_) {
+            std::sort(scanned.begin(), scanned.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+            for (const auto& [_, idx] : scanned) {
+                if (disk_used_ <= disk_budget_) { break; }
+                remove_file(images_[idx]);
+                record_disk_cache_eviction();
+            }
+            drop_dead();
+        }
+        record_storage_disk_cache_usage(disk_budget_, disk_used_);
     }
 
     // The thread that writes the files and what it shares with the worker. It writes a page of the
@@ -2068,7 +2095,16 @@ private:
             const auto* base        = write.pages[at / kPageBytes];
             const std::uint64_t run = std::min<std::uint64_t>(kPageBytes, write.bytes - at);
             for (std::uint64_t off = 0; ok && !write.cancelled && off < run;) {
-                const auto profile = current_adaptive_spill_write_profile(write.rate_cap_mib_s);
+                auto profile = current_adaptive_spill_write_profile(write.rate_cap_mib_s);
+                if (profile.pause_writes) {
+                    record_spill_ple_backoff();
+                    for (int slice = 0; slice < 25 && !write.cancelled && profile.pause_writes;
+                         ++slice) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                        profile = current_adaptive_spill_write_profile(write.rate_cap_mib_s);
+                    }
+                    if (write.cancelled) { break; }
+                }
                 const std::uint64_t chunk_cap =
                     std::max<std::uint64_t>(profile.chunk_bytes, 65536ULL);
                 const std::uint64_t chunk = std::min<std::uint64_t>(chunk_cap, run - off);
@@ -2187,6 +2223,7 @@ private:
             if (other == nullptr) { return WriteStart::Limited; }
             finish_write(*other, Clock::now());
             remove_file(*other);
+            record_disk_cache_eviction();
         }
         auto write    = std::make_shared<FileWrite>();
         write->fields = record_fields(image);
@@ -2219,6 +2256,7 @@ private:
         }
         image.write = std::move(write);
         disk_used_ += size;
+        record_storage_disk_cache_usage(disk_budget_, disk_used_);
         writer_->changed.notify_all();
         return WriteStart::Queued;
     }
@@ -2277,6 +2315,7 @@ private:
         } else {
             disk_used_ -= write.size;
         }
+        record_storage_disk_cache_usage(disk_budget_, disk_used_);
         image.write.reset();
         return written;
     }
@@ -2290,6 +2329,7 @@ private:
         disk_used_ -= std::min<std::uint64_t>(disk_used_, ignored ? 0 : bytes);
         if (disk_write_) { std::filesystem::remove(image.file, ignored); }
         image.file.clear();
+        record_storage_disk_cache_usage(disk_budget_, disk_used_);
     }
 
     // Reads an image only on disk into host pages, for which the caller has made room.

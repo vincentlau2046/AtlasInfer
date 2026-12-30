@@ -44,7 +44,7 @@ def _restart_container_with_config(
     admin_url: str = "http://127.0.0.1:18091",
     ready_timeout_s: float = 180.0,
 ) -> None:
-    """Applies validated Tier-1 config via docker compose restart and waits for /health/ready."""
+    """Applies validated Tier-1 config via docker compose restart and waits for /readyz."""
     validate_candidate_patch(cfg)
     env = dict(os.environ)
     env_map = {
@@ -58,6 +58,8 @@ def _restart_container_with_config(
         "max_context": "ATLAS_MAX_CONTEXT",
         "host_cache_mib": "ATLAS_HOST_CACHE_MIB",
         "host_weight_policy": "ATLAS_HOST_WEIGHT_POLICY",
+        "disk_kv_write_mib_s": "ATLASINFER_DISK_KV_WRITE_MIB_S",
+        "disk_kv_gib": "ATLASINFER_DISK_KV_GIB",
     }
     for k, env_name in env_map.items():
         if k in cfg:
@@ -69,13 +71,13 @@ def _restart_container_with_config(
     deadline = time.monotonic() + ready_timeout_s
     while time.monotonic() < deadline:
         try:
-            with urllib.request.urlopen(f"{admin_url.rstrip('/')}/health/ready", timeout=3.0) as resp:
+            with urllib.request.urlopen(f"{admin_url.rstrip('/')}/readyz", timeout=3.0) as resp:
                 if resp.status == 200:
                     return
         except Exception:
             pass
         time.sleep(1.0)
-    raise RuntimeError(f"Container did not become ready at {admin_url}/health/ready within {ready_timeout_s}s")
+    raise RuntimeError(f"Container did not become ready at {admin_url}/readyz within {ready_timeout_s}s")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -197,7 +199,11 @@ def main(argv: list[str] | None = None) -> int:
                     snap, objective=args.objective, advisor="local",
                     base_url=args.data_url, recent_history=ledger.read_history(),
                 )
-                changes = validate_candidate_patch(prop.get("changes", {}))
+                tunables_meta = snap.get("config", {}).get("tunables")
+                changes = validate_candidate_patch(
+                    prop.get("changes", {}),
+                    tunables_meta=tunables_meta if isinstance(tunables_meta, dict) else None,
+                )
                 prev_best = ledger.load_best_config()
                 if not prev_best:
                     tunables = snap.get("config", {}).get("tunables", {})

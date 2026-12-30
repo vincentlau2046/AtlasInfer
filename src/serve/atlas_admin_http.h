@@ -13,6 +13,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 
 namespace ninfer::serve {
 
@@ -33,7 +34,8 @@ namespace ninfer::serve {
     std::span<const ninfer::GpuReading> gpus);
 
 // Redacted config + machine-readable RSI Tier-1 tunables map for GET /debug/config.
-[[nodiscard]] nlohmann::json build_atlas_debug_config_json(const ServeOptions& options);
+[[nodiscard]] nlohmann::json build_atlas_debug_config_json(
+    const ServeOptions& options, std::string_view model_id = {});
 
 // Redacted memory breakdown (VRAM slab + smaps_rollup + Cgroup v2 + host weight shadow) for GET /debug/memory.
 [[nodiscard]] nlohmann::json build_atlas_debug_memory_json(

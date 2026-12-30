@@ -2,7 +2,7 @@
 # Foreground OCI launcher for Meta Muse Glimmer 1.5 30B NVFP4 on a single Blackwell GPU.
 # Docker owns shutdown, with a grace period for flushing context images.
 set -euo pipefail
-image=${ATLASINFER_IMAGE:-atlasinfer:0.2.21-sm120a}
+image=${ATLASINFER_IMAGE:-atlasinfer:0.2.22-sm120a}
 models=${ATLASINFER_MODEL_DIR:-$HOME/models/muse-glimmer-1.5-nvfp4}
 cache=${ATLASINFER_CACHE_DIR:-$HOME/.cache/atlasinfer/muse-glimmer-1.5}
 gpu=${ATLASINFER_GPU_ID:-0}
@@ -12,12 +12,17 @@ tier_planner=${ATLASINFER_TIER_PLANNER:-quartet-cost-aware}
 host_cache=${ATLASINFER_HOST_CACHE_MIB:-auto}
 host_cache_max=${ATLASINFER_HOST_CACHE_MAX_MIB:-8192}
 host_cache_reserve=${ATLASINFER_HOST_CACHE_RESERVE_MIB:-8192}
+disk_kv_gib=${ATLASINFER_DISK_KV_GIB:-32}
+disk_write_mib_s=${ATLASINFER_DISK_KV_WRITE_MIB_S:-0}
+admin_token=${ATLASINFER_ADMIN_TOKEN:-}
 model_file=${ATLASINFER_MODEL_FILE:-Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer}
 model_id=${ATLASINFER_MODEL_ID:-muse-glimmer-1.5-30b-nvfp4}
 vision=${ATLASINFER_VISION:-0}
 vision_residency=${ATLASINFER_VISION_RESIDENCY:-overlay}
 
 [[ $gpu =~ ^[0-9]+$ ]] || { echo "Select one numeric GPU ID" >&2; exit 2; }
+[[ $disk_kv_gib =~ ^[1-9][0-9]*$ ]] || { echo "ATLASINFER_DISK_KV_GIB must be a positive integer (GiB)" >&2; exit 2; }
+[[ $disk_write_mib_s =~ ^[0-9]+$ ]] || { echo "ATLASINFER_DISK_KV_WRITE_MIB_S must be a non-negative integer" >&2; exit 2; }
 for port in "$data" "$admin"; do
   [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )) || { echo "Invalid port" >&2; exit 2; }
 done
@@ -38,6 +43,15 @@ elif [[ $host_cache =~ ^[1-9][0-9]*$ ]]; then
 else
   echo "ATLASINFER_HOST_CACHE_MIB must be auto or a positive integer (MiB)" >&2
   exit 2
+fi
+
+disk_rate_args=()
+if (( disk_write_mib_s > 0 )); then
+  disk_rate_args=(--disk-kv-write-mib-s "$disk_write_mib_s")
+fi
+admin_token_args=()
+if [[ -n "$admin_token" ]]; then
+  admin_token_args=(--admin-token "$admin_token")
 fi
 
 vision_args=()
@@ -61,19 +75,22 @@ case "${ATLASINFER_PROFILE:-balanced}" in
     kv_dtype=${ATLASINFER_KV_DTYPE:-int8}
     profile_args=(--kv-dtype "$kv_dtype" --spec dflash2 --draft-tokens 7 --lookup-ngram 8
                   --max-context 65536 --max-concurrency 8
-                  "${host_cache_args[@]}" --disk-kv-path /cache/spill --disk-kv-restore --disk-kv-async)
+                  "${host_cache_args[@]}" --disk-kv-path /cache/spill --disk-kv-gib "$disk_kv_gib"
+                  --disk-kv-restore --disk-kv-async ${disk_rate_args[@]+"${disk_rate_args[@]}"})
     ;;
   desktop)
     kv_dtype=${ATLASINFER_KV_DTYPE:-int8}
     profile_args=(--kv-dtype "$kv_dtype" --spec dflash2 --draft-tokens 7 --lookup-ngram 8
                   --think-stitch tool-gap-spec --max-context 65536 --max-concurrency 8
-                  "${host_cache_args[@]}" --disk-kv-path /cache/spill --disk-kv-restore --disk-kv-async)
+                  "${host_cache_args[@]}" --disk-kv-path /cache/spill --disk-kv-gib "$disk_kv_gib"
+                  --disk-kv-restore --disk-kv-async ${disk_rate_args[@]+"${disk_rate_args[@]}"})
     ;;
   longctx)
     kv_dtype=${ATLASINFER_KV_DTYPE:-k8v4}
     profile_args=(--kv-dtype "$kv_dtype" --spec dflash2 --draft-tokens 7 --lookup-ngram 8
                   --max-context 131072 --max-concurrency 4
-                  "${host_cache_args[@]}" --disk-kv-path /cache/spill --disk-kv-restore --disk-kv-async)
+                  "${host_cache_args[@]}" --disk-kv-path /cache/spill --disk-kv-gib "$disk_kv_gib"
+                  --disk-kv-restore --disk-kv-async ${disk_rate_args[@]+"${disk_rate_args[@]}"})
     ;;
   exact)
     kv_dtype=${ATLASINFER_KV_DTYPE:-bf16}
@@ -88,6 +105,7 @@ case "${ATLASINFER_PROFILE:-balanced}" in
 esac
 
 exec docker run --rm --pull=never --stop-timeout 90 \
+  --read-only --tmpfs /tmp:rw,nosuid,nodev,size=256m --cap-drop=ALL \
   --name "${ATLASINFER_CONTAINER_NAME:-atlasinfer-muse-glimmer}" \
   --user "$(id -u):$(id -g)" --gpus "device=$gpu" --ulimit memlock=-1:-1 \
   --shm-size=1g --memory=24g --memory-swap=24g \
@@ -99,4 +117,5 @@ exec docker run --rm --pull=never --stop-timeout 90 \
   --host-weight-policy evict \
   --tier-planner "$tier_planner" \
   --recover-invariant-failures \
+  ${admin_token_args[@]+"${admin_token_args[@]}"} \
   ${vision_args[@]+"${vision_args[@]}"} "${profile_args[@]}" "$@"

@@ -8,7 +8,9 @@
 #include "serve/tool_loop_guard.h"
 #include "ninfer/tier_planner_policy.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 
@@ -60,6 +62,32 @@ void append_prom_labeled_u64(std::string& out, const char* name, const char* key
     out += line;
 }
 
+std::string infer_atlas_model_family(std::string_view model_id,
+                                     ninfer::KvCacheStorage kv) {
+    std::string lower(model_id);
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (lower.find("muse") != std::string::npos || kv == ninfer::KvCacheStorage::Int8Group64 ||
+        kv == ninfer::KvCacheStorage::Fp8KeyNvfp4Value) {
+        return "muse_glimmer";
+    }
+    if (lower.find("qwen4") != std::string::npos ||
+        kv == ninfer::KvCacheStorage::RotatedInt8KeyInt4ValueGroup64) {
+        return "qwen4_exp";
+    }
+    return "generic";
+}
+
+nlohmann::json allowed_kv_dtypes_for_family(std::string_view family) {
+    if (family == "muse_glimmer") {
+        return nlohmann::json::array({"int8", "k8v4", "bf16", "nvfp4"});
+    }
+    if (family == "qwen4_exp") {
+        return nlohmann::json::array({"rk8v4", "nvfp4", "rk4v4", "fp8", "bf16"});
+    }
+    return nlohmann::json::array({"int8", "k8v4", "rk8v4", "nvfp4", "rk4v4", "fp8", "bf16"});
+}
+
 int model_state_code(std::optional<ModelState> state) noexcept {
     if (!state) { return 0; }
     switch (*state) {
@@ -103,6 +131,16 @@ nlohmann::json build_atlas_status_json(
     const auto host_acc    = ninfer::snapshot_host_residency_accounting();
     const auto cg          = ninfer::artifact::read_cgroup_v2_memory();
     const auto storage_tel = ninfer::snapshot_storage_io_telemetry();
+    const auto stitch_tel  = ninfer::snapshot_specstitch_telemetry();
+    const auto tier_tel    = ninfer::snapshot_tier_planner_telemetry();
+    const std::uint64_t stitch_misses = stitch_tel.miss_prefix_mismatch_total +
+                                        stitch_tel.miss_evicted_total +
+                                        stitch_tel.miss_not_ready_total;
+    const std::uint64_t stitch_lookups = stitch_tel.hits_total + stitch_misses;
+    const double stitch_hit_rate =
+        stitch_lookups > 0
+            ? static_cast<double>(stitch_tel.hits_total) / static_cast<double>(stitch_lookups)
+            : 0.0;
 
     const std::uint32_t kv_total = capacity ? capacity->kv_capacity_tokens : 0U;
     const std::uint32_t active   = sample ? sample->stats.running_requests : 0U;
@@ -127,6 +165,7 @@ nlohmann::json build_atlas_status_json(
     nlohmann::json j = {
         {"state", atlas_residency_state_name(model_state)},
         {"model_id", model_id},
+        {"build_version", options.build_version},
         {"kv_dtype", kv_dtype_str(options.kv_cache)},
         {"kv_policy", std::string(ninfer::kv_policy_name(options.kv_policy))},
         {"kv_anchor_budget_pct", options.kv_anchor_budget_pct},
@@ -169,25 +208,61 @@ nlohmann::json build_atlas_status_json(
         {"spill_sync_wait_ms_max", storage_tel.spill_sync_wait_ms_max},
         {"spill_async_count", storage_tel.spill_async_count},
         {"spill_read_yields", storage_tel.spill_read_yields},
+        {"spill_ple_backoffs", storage_tel.spill_ple_backoffs},
+        {"disk_cache_budget_mib", bytes_to_mib(storage_tel.disk_cache_budget_bytes)},
+        {"disk_cache_used_mib", bytes_to_mib(storage_tel.disk_cache_used_bytes)},
+        {"disk_cache_evictions", storage_tel.disk_cache_evictions},
         {"restore_read_count", storage_tel.restore_read_count},
         {"restore_read_ms_max", storage_tel.restore_read_ms_max},
         {"restore_write_overlaps", storage_tel.restore_write_overlaps},
         {"storage_io_status", std::string(storage_tel.storage_io_status)},
         {"storage_io_degraded", storage_tel.storage_io_degraded},
+        {"specstitch",
+         {
+             {"queued", stitch_tel.queued_total},
+             {"completed", stitch_tel.completed_total},
+             {"preempted", stitch_tel.preempted_total},
+             {"hits", stitch_tel.hits_total},
+             {"miss_prefix_mismatch", stitch_tel.miss_prefix_mismatch_total},
+             {"miss_evicted", stitch_tel.miss_evicted_total},
+             {"miss_not_ready", stitch_tel.miss_not_ready_total},
+             {"skipped_final_turn", stitch_tel.skipped_final_turn_total},
+             {"hit_rate", stitch_hit_rate},
+         }},
+        {"tier_restore",
+         {
+             {"vram", tier_tel.restore_vram_total},
+             {"ram", tier_tel.restore_ram_total},
+             {"nvme", tier_tel.restore_nvme_total},
+             {"recompute_avoided_tokens", tier_tel.recompute_avoided_tokens_total},
+             {"collapse_protected", tier_tel.collapse_protected_total},
+             {"rr_tail_evictions", tier_tel.rr_tail_evictions_total},
+         }},
+        {"tool_loop_guarded", ninfer::serve::snapshot_tool_loop_guarded_total()},
         {"metrics_window_id", current_atlas_metrics_window_id()},
     };
     return j;
 }
 
-nlohmann::json build_atlas_debug_config_json(const ServeOptions& options) {
+nlohmann::json build_atlas_debug_config_json(const ServeOptions& options,
+                                             std::string_view model_id) {
     const std::uint64_t host_cache_mib =
         options.context_cache.host_cache_budget_bytes
             ? static_cast<std::uint64_t>(*options.context_cache.host_cache_budget_bytes >> 20U)
             : 0ULL;
+    const std::uint64_t disk_kv_gib =
+        options.context_cache.disk_kv_path.empty()
+            ? 0ULL
+            : (options.context_cache.disk_kv_capacity_bytes != 0
+                   ? (options.context_cache.disk_kv_capacity_bytes >> 30U)
+                   : 64ULL);
+    const std::string family = infer_atlas_model_family(model_id, options.kv_cache);
 
     return {
         {"build_version", options.build_version},
         {"build_toolchain", options.build_toolchain},
+        {"model_id", std::string(model_id)},
+        {"model_family", family},
         {"host", options.host},
         {"port", options.port},
         {"admin_host", options.admin_host.empty() ? options.host : options.admin_host},
@@ -199,7 +274,7 @@ nlohmann::json build_atlas_debug_config_json(const ServeOptions& options) {
          {
              {"kv_dtype",
               {{"value", kv_dtype_str(options.kv_cache)},
-               {"allowed", {"nvfp4", "rk4v4", "rk8v4", "fp8", "bf16"}},
+               {"allowed", allowed_kv_dtypes_for_family(family)},
                {"requires_restart", true}}},
              {"kv_policy",
               {{"value", std::string(ninfer::kv_policy_name(options.kv_policy))},
@@ -245,6 +320,16 @@ nlohmann::json build_atlas_debug_config_json(const ServeOptions& options) {
               {{"value", options.max_context},
                {"min", 4096},
                {"max", 524288},
+               {"requires_restart", true}}},
+             {"disk_kv_write_mib_s",
+              {{"value", options.context_cache.disk_kv_write_mib_s},
+               {"min", 0},
+               {"max", 2048},
+               {"requires_restart", true}}},
+             {"disk_kv_gib",
+              {{"value", disk_kv_gib},
+               {"min", 1},
+               {"max", 512},
                {"requires_restart", true}}},
          }},
     };
@@ -503,6 +588,18 @@ void append_atlas_prometheus_metrics(
     append_prom_gauge(out, "atlas_spill_read_yields_total",
                       "Total times async checkpoint spill writer yielded to an active restore read.",
                       static_cast<double>(storage_tel.spill_read_yields));
+    append_prom_gauge(out, "atlas_spill_ple_backoffs_total",
+                      "Total times async checkpoint spill writer paused for critical PLE read tail.",
+                      static_cast<double>(storage_tel.spill_ple_backoffs));
+    append_prom_gauge(out, "atlas_disk_cache_budget_bytes",
+                      "Configured disk-tier context cache capacity budget in bytes.",
+                      static_cast<double>(storage_tel.disk_cache_budget_bytes));
+    append_prom_gauge(out, "atlas_disk_cache_used_bytes",
+                      "Current disk-tier context cache bytes occupied on disk.",
+                      static_cast<double>(storage_tel.disk_cache_used_bytes));
+    append_prom_gauge(out, "atlas_disk_cache_evictions_total",
+                      "Total disk-tier checkpoint files evicted for quota enforcement.",
+                      static_cast<double>(storage_tel.disk_cache_evictions));
     append_prom_gauge(out, "atlas_restore_write_overlaps_total",
                       "Total 4 MiB async spill chunks that overlapped an active disk restore read.",
                       static_cast<double>(storage_tel.restore_write_overlaps));

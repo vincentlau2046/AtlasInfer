@@ -32,10 +32,16 @@ def test_container_bridge_ports_reachable_on_loopback_only(serve_container: dict
         assert st["host_weight_policy"] == "evict"
         assert st["host_weight_shadow_mib"] < 64.0
         assert st["swap_delta_mib"] == 0.0
+        assert "build_version" in st and "untagged" not in st["build_version"]
         assert "kv_pool_utilization_pct" in st
         assert "prefill_stall_events" in st
         assert "cache_thrash_evictions" in st
         assert "gpu_pstate_p0_ok" in st
+        assert "specstitch" in st and "hits" in st["specstitch"] and "hit_rate" in st["specstitch"]
+        assert "tier_restore" in st and "vram" in st["tier_restore"]
+        assert "tool_loop_guarded" in st
+        assert "disk_cache_budget_mib" in st and "disk_cache_used_mib" in st
+        assert "spill_ple_backoffs" in st
 
     # 3. Verify Prometheus /metrics includes AtlasInfer series
     code, body, _ = http_get(f"{admin}/metrics")
@@ -46,6 +52,9 @@ def test_container_bridge_ports_reachable_on_loopback_only(serve_container: dict
         "atlas_cgroup_memory_bytes",
         "atlas_host_swap_delta_bytes",
         "atlas_metrics_window_id",
+        "atlas_disk_cache_budget_bytes",
+        "atlas_disk_cache_used_bytes",
+        "atlas_spill_ple_backoffs_total",
     ):
         assert series in body, f"Missing Prometheus series {series}"
 
@@ -63,7 +72,15 @@ def test_container_bridge_ports_reachable_on_loopback_only(serve_container: dict
     assert code == 200
     cfg = json.loads(body)
     assert "tunables" in cfg
-    for key in ("kv_dtype", "max_concurrency", "host_weight_policy", "prefill_stall_budget_ms"):
+    assert cfg.get("model_family") in ("qwen4_exp", "muse_glimmer", "generic")
+    for key in (
+        "kv_dtype",
+        "max_concurrency",
+        "host_weight_policy",
+        "prefill_stall_budget_ms",
+        "disk_kv_write_mib_s",
+        "disk_kv_gib",
+    ):
         assert key in cfg["tunables"], f"Missing RSI tunable {key}"
 
     for route in ("/debug/memory", "/debug/slots", "/debug/cache"):

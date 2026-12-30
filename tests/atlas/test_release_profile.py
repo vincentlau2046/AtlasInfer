@@ -59,11 +59,16 @@ class Release(unittest.TestCase):
                         self.assertNotIn("run", args)
                         continue
                     self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertIn("--read-only", args)
+                    self.assertIn("--cap-drop=ALL", args)
+                    self.assertIn("/tmp:rw,nosuid,nodev,size=256m", args)
                     self.assertEqual(args[args.index("--kv-dtype") + 1], "rk8v4")
                     self.assertEqual(args[args.index("--tier-planner") + 1], "quartet-cost-aware")
                     self.assertEqual("--disk-kv-path" in args, profile in ("persistent", "desktop"))
                     self.assertEqual("--disk-kv-restore" in args, profile in ("persistent", "desktop"))
                     self.assertEqual("--disk-kv-async" in args, profile in ("persistent", "desktop"))
+                    if profile in ("persistent", "desktop"):
+                        self.assertEqual(args[args.index("--disk-kv-gib") + 1], "32")
                     self.assertEqual("--qwen4-fixed-rows" in args, profile == "fixed")
                     if profile == "desktop":
                         self.assertEqual(args[args.index("--spec") + 1], "mtp")
@@ -83,7 +88,10 @@ class Release(unittest.TestCase):
                         self.assertEqual(args[args.index("--host-cache-reserve-mib") + 1], "6144")
             override_env = dict(env, ATLASINFER_PROFILE="persistent", ATLASINFER_KV_DTYPE="nvfp4",
                                 ATLASINFER_TIER_PLANNER="lru-uniform",
-                                ATLASINFER_HOST_CACHE_MIB="1024")
+                                ATLASINFER_HOST_CACHE_MIB="1024",
+                                ATLASINFER_DISK_KV_GIB="16",
+                                ATLASINFER_DISK_KV_WRITE_MIB_S="128",
+                                ATLASINFER_ADMIN_TOKEN="tok-test")
             proc = subprocess.run(["bash", ROOT / "scripts/qwen4-35b.sh"], env=override_env,
                                   text=True, capture_output=True)
             self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -91,13 +99,17 @@ class Release(unittest.TestCase):
             self.assertEqual(override_args[override_args.index("--kv-dtype") + 1], "nvfp4")
             self.assertEqual(override_args[override_args.index("--tier-planner") + 1], "lru-uniform")
             self.assertEqual(override_args[override_args.index("--host-cache-mib") + 1], "1024")
+            self.assertEqual(override_args[override_args.index("--disk-kv-gib") + 1], "16")
+            self.assertEqual(override_args[override_args.index("--disk-kv-write-mib-s") + 1], "128")
+            self.assertEqual(override_args[override_args.index("--admin-token") + 1], "tok-test")
             self.assertNotIn("--host-cache-max-mib", override_args)
-            bad_cache = subprocess.run(
-                ["bash", ROOT / "scripts/qwen4-35b.sh"],
-                env=dict(env, ATLASINFER_PROFILE="persistent", ATLASINFER_HOST_CACHE_MIB="0"),
-                text=True, capture_output=True,
-            )
-            self.assertNotEqual(bad_cache.returncode, 0)
+            for bad_var in ({"ATLASINFER_HOST_CACHE_MIB": "0"}, {"ATLASINFER_DISK_KV_GIB": "0"}):
+                bad_run = subprocess.run(
+                    ["bash", ROOT / "scripts/qwen4-35b.sh"],
+                    env=dict(env, ATLASINFER_PROFILE="persistent", **bad_var),
+                    text=True, capture_output=True,
+                )
+                self.assertNotEqual(bad_run.returncode, 0)
 
     def test_muse_glimmer_launcher_policy(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -121,6 +133,9 @@ class Release(unittest.TestCase):
                         self.assertNotIn("run", args)
                         continue
                     self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertIn("--read-only", args)
+                    self.assertIn("--cap-drop=ALL", args)
+                    self.assertIn("/tmp:rw,nosuid,nodev,size=256m", args)
                     self.assertEqual(args[args.index("--model-id") + 1], "muse-glimmer-1.5-30b-nvfp4")
                     self.assertEqual(args[args.index("--host-weight-policy") + 1], "evict")
                     self.assertEqual(args[args.index("--tier-planner") + 1], "quartet-cost-aware")
@@ -135,18 +150,21 @@ class Release(unittest.TestCase):
                         self.assertEqual(args[args.index("--kv-dtype") + 1], "int8")
                         self.assertEqual(args[args.index("--max-context") + 1], "65536")
                         self.assertEqual(args[args.index("--max-concurrency") + 1], "8")
+                        self.assertEqual(args[args.index("--disk-kv-gib") + 1], "32")
                         self.assertNotIn("--think-stitch", args)
                         self.assertIn("--disk-kv-restore", args)
                         self.assertIn("--disk-kv-async", args)
                     elif profile == "desktop":
                         self.assertEqual(args[args.index("--kv-dtype") + 1], "int8")
                         self.assertEqual(args[args.index("--think-stitch") + 1], "tool-gap-spec")
+                        self.assertEqual(args[args.index("--disk-kv-gib") + 1], "32")
                         self.assertIn("--disk-kv-restore", args)
                         self.assertIn("--disk-kv-async", args)
                     elif profile == "longctx":
                         self.assertEqual(args[args.index("--kv-dtype") + 1], "k8v4")
                         self.assertEqual(args[args.index("--max-context") + 1], "131072")
                         self.assertEqual(args[args.index("--max-concurrency") + 1], "4")
+                        self.assertEqual(args[args.index("--disk-kv-gib") + 1], "32")
                         self.assertIn("--disk-kv-restore", args)
                         self.assertIn("--disk-kv-async", args)
                     elif profile == "exact":

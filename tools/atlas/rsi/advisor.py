@@ -7,9 +7,9 @@ import os
 import urllib.request
 from typing import Any
 
-# Hard Tier-1 whitelist & bounds matching /debug/config tunables.
+# Hard Tier-1 whitelist & bounds matching /debug/config tunables across shipped model families.
 TIER1_WHITELIST: dict[str, dict[str, Any]] = {
-    "kv_dtype": {"type": "enum", "allowed": ("nvfp4", "rk4v4", "rk8v4", "fp8", "bf16")},
+    "kv_dtype": {"type": "enum", "allowed": ("int8", "k8v4", "rk8v4", "nvfp4", "rk4v4", "fp8", "bf16")},
     "kv_policy": {"type": "enum", "allowed": ("nvfp4-vanilla", "nvfp4-anchor-qsa")},
     "kv_anchor_budget_pct": {"type": "int", "min": 0, "max": 25},
     "tier_planner": {"type": "enum", "allowed": ("lru-uniform", "rr-tail", "quartet-cost-aware")},
@@ -19,6 +19,8 @@ TIER1_WHITELIST: dict[str, dict[str, Any]] = {
     "host_cache_mib": {"type": "int", "min": 0, "max": 32768},
     "host_weight_policy": {"type": "enum", "allowed": ("evict", "pagecache", "keep")},
     "max_context": {"type": "int", "min": 4096, "max": 524288},
+    "disk_kv_write_mib_s": {"type": "int", "min": 0, "max": 2048},
+    "disk_kv_gib": {"type": "int", "min": 1, "max": 512},
 }
 
 RSI_DIAGNOSIS_SCHEMA: dict[str, Any] = {
@@ -32,7 +34,7 @@ RSI_DIAGNOSIS_SCHEMA: dict[str, Any] = {
         "changes": {
             "type": "object",
             "properties": {
-                "kv_dtype": {"type": "string", "enum": ["nvfp4", "rk4v4", "rk8v4", "fp8", "bf16"]},
+                "kv_dtype": {"type": "string", "enum": ["int8", "k8v4", "rk8v4", "nvfp4", "rk4v4", "fp8", "bf16"]},
                 "kv_policy": {"type": "string", "enum": ["nvfp4-vanilla", "nvfp4-anchor-qsa"]},
                 "kv_anchor_budget_pct": {"type": "integer", "minimum": 0, "maximum": 25},
                 "tier_planner": {"type": "string", "enum": ["lru-uniform", "rr-tail", "quartet-cost-aware"]},
@@ -42,6 +44,8 @@ RSI_DIAGNOSIS_SCHEMA: dict[str, Any] = {
                 "host_cache_mib": {"type": "integer", "minimum": 0, "maximum": 32768},
                 "host_weight_policy": {"type": "string", "enum": ["evict", "pagecache", "keep"]},
                 "max_context": {"type": "integer", "minimum": 4096, "maximum": 524288},
+                "disk_kv_write_mib_s": {"type": "integer", "minimum": 0, "maximum": 2048},
+                "disk_kv_gib": {"type": "integer", "minimum": 1, "maximum": 512},
             },
             "additionalProperties": False,
         },
@@ -52,8 +56,11 @@ RSI_DIAGNOSIS_SCHEMA: dict[str, Any] = {
 }
 
 
-def validate_candidate_patch(changes: dict[str, Any]) -> dict[str, Any]:
-    """Validates a candidate Tier-1 config patch against strict whitelist & numeric bounds."""
+def validate_candidate_patch(
+    changes: dict[str, Any],
+    tunables_meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Validates a candidate Tier-1 config patch against whitelist & optional runtime /debug/config bounds."""
     if not isinstance(changes, dict):
         raise ValueError("changes must be a JSON object")
     validated: dict[str, Any] = {}
@@ -61,16 +68,29 @@ def validate_candidate_patch(changes: dict[str, Any]) -> dict[str, Any]:
         if key not in TIER1_WHITELIST:
             raise ValueError(f"Disallowed or unknown Tier-1 tunable: {key!r}")
         spec = TIER1_WHITELIST[key]
+        runtime_spec = tunables_meta.get(key) if isinstance(tunables_meta, dict) else None
         if spec["type"] == "enum":
-            if not isinstance(val, str) or val not in spec["allowed"]:
-                raise ValueError(f"Invalid value for {key}: {val!r} (allowed: {spec['allowed']})")
+            allowed = spec["allowed"]
+            if isinstance(runtime_spec, dict) and isinstance(runtime_spec.get("allowed"), list):
+                narrowed = tuple(v for v in runtime_spec["allowed"] if v in allowed)
+                if narrowed:
+                    allowed = narrowed
+            if not isinstance(val, str) or val not in allowed:
+                raise ValueError(f"Invalid value for {key}: {val!r} (allowed: {allowed})")
             validated[key] = val
         elif spec["type"] == "int":
             if isinstance(val, bool) or not isinstance(val, int):
                 raise ValueError(f"Expected integer for {key}, got {type(val).__name__}")
-            if val < spec["min"] or val > spec["max"]:
+            lo = spec["min"]
+            hi = spec["max"]
+            if isinstance(runtime_spec, dict):
+                if isinstance(runtime_spec.get("min"), int) and not isinstance(runtime_spec["min"], bool):
+                    lo = max(lo, runtime_spec["min"])
+                if isinstance(runtime_spec.get("max"), int) and not isinstance(runtime_spec["max"], bool):
+                    hi = min(hi, runtime_spec["max"])
+            if val < lo or val > hi:
                 raise ValueError(
-                    f"Value out of range for {key}: {val} not in [{spec['min']}, {spec['max']}]"
+                    f"Value out of range for {key}: {val} not in [{lo}, {hi}]"
                 )
             validated[key] = val
     return validated
@@ -151,6 +171,10 @@ def diagnose_snapshot(
         text = raw["choices"][0]["message"].get("content") or "{}"
 
     proposal = json.loads(text)
-    proposal["changes"] = validate_candidate_patch(proposal.get("changes", {}))
+    tunables_meta = snapshot.get("config", {}).get("tunables")
+    proposal["changes"] = validate_candidate_patch(
+        proposal.get("changes", {}),
+        tunables_meta=tunables_meta if isinstance(tunables_meta, dict) else None,
+    )
     proposal["advisor"] = advisor
     return proposal

@@ -3,13 +3,18 @@
 # and host loopback-only dual-port bindings (127.0.0.1:18090 -> :8080, 127.0.0.1:18091 -> :8081).
 services:
   atlasinfer:
-    image: ${ATLASINFER_IMAGE:-atlasinfer:0.2.21-sm120a}
+    image: ${ATLASINFER_IMAGE:-atlasinfer:0.2.22-sm120a}
     build:
       context: .
       args:
         ARCHS: "120a"
     container_name: ${ATLASINFER_CONTAINER_NAME:-atlasinfer-qwen4}
     user: "${ATLASINFER_UID:-1000}:${ATLASINFER_GID:-1000}"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=256m
+    cap_drop:
+      - ALL
     shm_size: "1g"
     mem_swappiness: 0
     mem_limit: 24g
@@ -61,6 +66,8 @@ services:
       - "8"
       - --disk-kv-path
       - /cache/spill
+      - --disk-kv-gib
+      - "${ATLASINFER_DISK_KV_GIB:-32}"
       - --disk-kv-restore
       - --disk-kv-async
     logging:

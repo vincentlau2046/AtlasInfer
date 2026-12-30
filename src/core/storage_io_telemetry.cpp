@@ -35,14 +35,17 @@ constexpr std::size_t kDecodeBatchMaxRows      = 256;
 constexpr double      kPleTailDegradedMs       = 25.0;
 constexpr double      kSpillWaitDegradedMs     = 500.0;
 constexpr std::uint64_t kPleTailMinBatches     = 8;
-constexpr std::uint64_t kPleActiveWindowNs      = 250ULL * 1000ULL * 1000ULL; // 250 ms
-constexpr double        kPleElevatedThrottleMs  = 8.0;
-constexpr double        kPleSevereThrottleMs    = 20.0;
-constexpr std::uint64_t kPleHealthySpillCapMiBs = 512ULL;
+constexpr std::uint64_t kPleActiveWindowNs       = 250ULL * 1000ULL * 1000ULL; // 250 ms
+constexpr double        kPleElevatedThrottleMs   = 8.0;
+constexpr double        kPleSevereThrottleMs     = 15.0;
+constexpr double        kPleCriticalPauseMs      = 25.0;
+constexpr std::uint64_t kPleHealthySpillCapMiBs  = 512ULL;
 constexpr std::uint64_t kPleElevatedSpillCapMiBs = 256ULL;
-constexpr std::uint64_t kPleSevereSpillCapMiBs  = 160ULL;
-constexpr std::uint64_t kDefaultSpillChunkBytes = 4ULL << 20;
-constexpr std::uint64_t kPleSpillChunkBytes     = 1ULL << 20;
+constexpr std::uint64_t kPleSevereSpillCapMiBs   = 96ULL;
+constexpr std::uint64_t kPleCriticalSpillCapMiBs = 64ULL;
+constexpr std::uint64_t kDefaultSpillChunkBytes  = 4ULL << 20;
+constexpr std::uint64_t kPleSpillChunkBytes      = 1ULL << 20;
+constexpr std::uint64_t kPleSevereChunkBytes     = 512ULL << 10;
 
 std::atomic<std::uint32_t> g_active_restore_reads{0};
 std::atomic<std::uint64_t> g_last_ple_read_steady_ns{0};
@@ -67,6 +70,11 @@ std::atomic<std::uint64_t> g_spill_sync_wait_ns_total{0};
 std::atomic<std::uint64_t> g_spill_sync_wait_ns_max{0};
 std::atomic<std::uint64_t> g_spill_async_count{0};
 std::atomic<std::uint64_t> g_spill_read_yields{0};
+std::atomic<std::uint64_t> g_spill_ple_backoffs{0};
+
+std::atomic<std::uint64_t> g_disk_cache_budget_bytes{0};
+std::atomic<std::uint64_t> g_disk_cache_used_bytes{0};
+std::atomic<std::uint64_t> g_disk_cache_evictions{0};
 
 std::atomic<std::uint64_t> g_restore_read_count{0};
 std::atomic<std::uint64_t> g_restore_read_max_ns{0};
@@ -173,16 +181,23 @@ AdaptiveSpillWriteProfile compute_adaptive_spill_write_profile(
     AdaptiveSpillWriteProfile out;
     out.rate_cap_mib_s = configured_cap_mib_s;
     out.chunk_bytes    = kDefaultSpillChunkBytes;
+    out.pause_writes   = false;
     if (!ple_active_recently) { return out; }
     std::uint64_t adaptive_cap = kPleHealthySpillCapMiBs;
-    if (recent_ple_max_ms >= kPleSevereThrottleMs) {
+    std::uint64_t chunk_bytes  = kPleSpillChunkBytes;
+    if (recent_ple_max_ms >= kPleCriticalPauseMs) {
+        adaptive_cap     = kPleCriticalSpillCapMiBs;
+        chunk_bytes      = kPleSevereChunkBytes;
+        out.pause_writes = true;
+    } else if (recent_ple_max_ms >= kPleSevereThrottleMs) {
         adaptive_cap = kPleSevereSpillCapMiBs;
+        chunk_bytes  = kPleSevereChunkBytes;
     } else if (recent_ple_max_ms >= kPleElevatedThrottleMs) {
         adaptive_cap = kPleElevatedSpillCapMiBs;
     }
     out.rate_cap_mib_s =
         configured_cap_mib_s > 0 ? std::min(configured_cap_mib_s, adaptive_cap) : adaptive_cap;
-    out.chunk_bytes = kPleSpillChunkBytes;
+    out.chunk_bytes = chunk_bytes;
     return out;
 }
 
@@ -238,6 +253,20 @@ void record_spill_async_completed() noexcept {
     g_spill_async_count.fetch_add(1, std::memory_order_relaxed);
 }
 
+void record_spill_ple_backoff() noexcept {
+    g_spill_ple_backoffs.fetch_add(1, std::memory_order_relaxed);
+}
+
+void record_storage_disk_cache_usage(std::uint64_t budget_bytes,
+                                     std::uint64_t used_bytes) noexcept {
+    g_disk_cache_budget_bytes.store(budget_bytes, std::memory_order_relaxed);
+    g_disk_cache_used_bytes.store(used_bytes, std::memory_order_relaxed);
+}
+
+void record_disk_cache_eviction() noexcept {
+    g_disk_cache_evictions.fetch_add(1, std::memory_order_relaxed);
+}
+
 void record_restore_read_ns(std::uint64_t latency_ns) noexcept {
     g_restore_read_count.fetch_add(1, std::memory_order_relaxed);
     atomic_max_u64(g_restore_read_max_ns, latency_ns);
@@ -273,6 +302,11 @@ StorageIoTelemetry snapshot_storage_io_telemetry() noexcept {
     out.spill_sync_wait_ms_max   = static_cast<double>(g_spill_sync_wait_ns_max.load(std::memory_order_relaxed)) / 1e6;
     out.spill_async_count        = g_spill_async_count.load(std::memory_order_relaxed);
     out.spill_read_yields        = g_spill_read_yields.load(std::memory_order_relaxed);
+    out.spill_ple_backoffs       = g_spill_ple_backoffs.load(std::memory_order_relaxed);
+
+    out.disk_cache_budget_bytes  = g_disk_cache_budget_bytes.load(std::memory_order_relaxed);
+    out.disk_cache_used_bytes    = g_disk_cache_used_bytes.load(std::memory_order_relaxed);
+    out.disk_cache_evictions     = g_disk_cache_evictions.load(std::memory_order_relaxed);
 
     out.restore_read_count     = g_restore_read_count.load(std::memory_order_relaxed);
     out.restore_read_ms_max    = static_cast<double>(g_restore_read_max_ns.load(std::memory_order_relaxed)) / 1e6;
@@ -309,6 +343,7 @@ void reset_storage_io_telemetry() noexcept {
     g_spill_sync_wait_ns_max.store(0, std::memory_order_relaxed);
     g_spill_async_count.store(0, std::memory_order_relaxed);
     g_spill_read_yields.store(0, std::memory_order_relaxed);
+    g_spill_ple_backoffs.store(0, std::memory_order_relaxed);
 
     g_restore_read_count.store(0, std::memory_order_relaxed);
     g_restore_read_max_ns.store(0, std::memory_order_relaxed);

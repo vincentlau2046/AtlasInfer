@@ -3,13 +3,18 @@
 # 24 GiB Cgroup ceiling, and host loopback-only dual-port bindings (127.0.0.1:18090 / :18091).
 services:
   atlasinfer-muse:
-    image: ${ATLASINFER_IMAGE:-atlasinfer:0.2.21-sm120a}
+    image: ${ATLASINFER_IMAGE:-atlasinfer:0.2.22-sm120a}
     build:
       context: .
       args:
         ARCHS: "120a"
     container_name: ${ATLASINFER_CONTAINER_NAME:-atlasinfer-muse-glimmer}
     user: "${ATLASINFER_UID:-1000}:${ATLASINFER_GID:-1000}"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=256m
+    cap_drop:
+      - ALL
     shm_size: "1g"
     mem_swappiness: 0
     mem_limit: 24g
@@ -62,6 +67,8 @@ services:
       - ${ATLASINFER_HOST_CACHE_RESERVE_MIB:-8192}
       - --disk-kv-path
       - /cache/spill
+      - --disk-kv-gib
+      - "${ATLASINFER_DISK_KV_GIB:-32}"
       - --disk-kv-restore
       - --disk-kv-async
     logging:

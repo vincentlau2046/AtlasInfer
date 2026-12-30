@@ -37,12 +37,13 @@ public:
 void yield_spill_writer_for_restore_reads() noexcept;
 void record_spill_write_chunk_overlap_check() noexcept;
 
-// Adaptive background spill write profile that throttles NVMe spill bursts when
-// concurrent PLE direct reads are active on a shared SSD, while running unthrottled
+// Adaptive background spill write profile that throttles or briefly pauses NVMe spill bursts
+// when concurrent PLE direct reads are active on a shared SSD, while running unthrottled
 // (4 MiB chunks) when no PLE reads are active (e.g., Muse Glimmer 1.5 or shutdown).
 struct AdaptiveSpillWriteProfile {
     std::uint64_t rate_cap_mib_s = 0;          // 0 = unthrottled
-    std::uint64_t chunk_bytes    = 4ULL << 20; // 4 MiB idle/non-PLE, 1 MiB under active PLE
+    std::uint64_t chunk_bytes    = 4ULL << 20; // 4 MiB idle/non-PLE, 1 MiB / 512 KiB under active PLE
+    bool          pause_writes   = false;      // true when recent PLE tail crosses critical threshold (>=25ms)
 };
 
 [[nodiscard]] AdaptiveSpillWriteProfile compute_adaptive_spill_write_profile(
@@ -71,6 +72,11 @@ struct StorageIoTelemetry {
     double        spill_sync_wait_ms_max      = 0.0;
     std::uint64_t spill_async_count           = 0;
     std::uint64_t spill_read_yields           = 0;
+    std::uint64_t spill_ple_backoffs          = 0;
+
+    std::uint64_t disk_cache_budget_bytes     = 0;
+    std::uint64_t disk_cache_used_bytes       = 0;
+    std::uint64_t disk_cache_evictions        = 0;
 
     std::uint64_t restore_read_count          = 0;
     double        restore_read_ms_max         = 0.0;
@@ -93,6 +99,16 @@ void record_spill_sync_wait_ns(std::uint64_t wait_ns) noexcept;
 
 // Records completion of one background asynchronous checkpoint spill.
 void record_spill_async_completed() noexcept;
+
+// Records one PLE read-tail backoff pause by the background spill writer.
+void record_spill_ple_backoff() noexcept;
+
+// Records disk-tier cache quota budget and current disk bytes used.
+void record_storage_disk_cache_usage(std::uint64_t budget_bytes,
+                                     std::uint64_t used_bytes) noexcept;
+
+// Records one disk-tier checkpoint eviction due to disk quota enforcement.
+void record_disk_cache_eviction() noexcept;
 
 // Records one completed disk checkpoint restore read latency.
 void record_restore_read_ns(std::uint64_t latency_ns) noexcept;

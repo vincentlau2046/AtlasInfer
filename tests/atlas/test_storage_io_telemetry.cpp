@@ -122,47 +122,63 @@ void test_ple_histogram_and_reset() {
 }
 
 void test_adaptive_ple_spill_throttle() {
-    // Pure policy checks: 3-tier non-starving adaptive pacing.
+    // Pure policy checks: 4-tier PLE read-tail pacing + critical circuit-breaker pause.
     const auto idle = ninfer::compute_adaptive_spill_write_profile(0, false, 0.0);
-    check(idle.rate_cap_mib_s == 0 && idle.chunk_bytes == MiB(4),
+    check(idle.rate_cap_mib_s == 0 && idle.chunk_bytes == MiB(4) && !idle.pause_writes,
           "non-PLE / idle workload must run unthrottled 4 MiB chunks");
 
     const auto healthy = ninfer::compute_adaptive_spill_write_profile(0, true, 1.5);
-    check(healthy.rate_cap_mib_s == 512 && healthy.chunk_bytes == MiB(1),
+    check(healthy.rate_cap_mib_s == 512 && healthy.chunk_bytes == MiB(1) && !healthy.pause_writes,
           "active healthy PLE (<8ms) must pace spill to 512 MiB/s in 1 MiB chunks");
 
     const auto elevated = ninfer::compute_adaptive_spill_write_profile(0, true, 12.0);
-    check(elevated.rate_cap_mib_s == 256 && elevated.chunk_bytes == MiB(1),
-          "elevated PLE (8..20ms) must throttle spill to 256 MiB/s in 1 MiB chunks");
+    check(elevated.rate_cap_mib_s == 256 && elevated.chunk_bytes == MiB(1) &&
+              !elevated.pause_writes,
+          "elevated PLE (8..15ms) must throttle spill to 256 MiB/s in 1 MiB chunks");
 
-    const auto severe = ninfer::compute_adaptive_spill_write_profile(0, true, 25.0);
-    check(severe.rate_cap_mib_s == 160 && severe.chunk_bytes == MiB(1),
-          "severe PLE (>=20ms) must throttle spill to 160 MiB/s in 1 MiB chunks");
+    const auto severe = ninfer::compute_adaptive_spill_write_profile(0, true, 18.0);
+    check(severe.rate_cap_mib_s == 96 && severe.chunk_bytes == (512ULL << 10) &&
+              !severe.pause_writes,
+          "severe PLE (15..25ms) must throttle spill to 96 MiB/s in 512 KiB chunks");
 
-    const auto explicit_low = ninfer::compute_adaptive_spill_write_profile(64, true, 25.0);
-    check(explicit_low.rate_cap_mib_s == 64 && explicit_low.chunk_bytes == MiB(1),
+    const auto critical = ninfer::compute_adaptive_spill_write_profile(0, true, 28.0);
+    check(critical.rate_cap_mib_s == 64 && critical.chunk_bytes == (512ULL << 10) &&
+              critical.pause_writes,
+          "critical PLE (>=25ms) must engage pause_writes circuit-breaker backoff");
+
+    const auto explicit_low = ninfer::compute_adaptive_spill_write_profile(32, true, 28.0);
+    check(explicit_low.rate_cap_mib_s == 32 && explicit_low.chunk_bytes == (512ULL << 10) &&
+              explicit_low.pause_writes,
           "lower explicit user cap must never be exceeded");
 
     // Live telemetry integration checks + 250 ms epoch reset check.
     ninfer::reset_storage_io_telemetry();
     const auto before = ninfer::current_adaptive_spill_write_profile(0);
-    check(before.rate_cap_mib_s == 0 && before.chunk_bytes == MiB(4),
+    check(before.rate_cap_mib_s == 0 && before.chunk_bytes == MiB(4) && !before.pause_writes,
           "after reset without PLE reads, adaptive profile must be unthrottled");
 
     ninfer::record_ple_direct_read_ns(2ULL * 1000ULL * 1000ULL, 32);
     const auto live_healthy = ninfer::current_adaptive_spill_write_profile(0);
-    check(live_healthy.rate_cap_mib_s == 512 && live_healthy.chunk_bytes == MiB(1),
+    check(live_healthy.rate_cap_mib_s == 512 && live_healthy.chunk_bytes == MiB(1) &&
+              !live_healthy.pause_writes,
           "recent 2 ms PLE read must engage 512 MiB/s 1 MiB chunk profile");
 
-    ninfer::record_ple_direct_read_ns(15ULL * 1000ULL * 1000ULL, 32);
+    ninfer::record_ple_direct_read_ns(12ULL * 1000ULL * 1000ULL, 32);
     const auto live_elevated = ninfer::current_adaptive_spill_write_profile(0);
-    check(live_elevated.rate_cap_mib_s == 256 && live_elevated.chunk_bytes == MiB(1),
-          "recent 15 ms PLE read must engage 256 MiB/s 1 MiB chunk profile");
+    check(live_elevated.rate_cap_mib_s == 256 && live_elevated.chunk_bytes == MiB(1) &&
+              !live_elevated.pause_writes,
+          "recent 12 ms PLE read must engage 256 MiB/s 1 MiB chunk profile");
+
+    ninfer::record_ple_direct_read_ns(18ULL * 1000ULL * 1000ULL, 32);
+    const auto live_severe = ninfer::current_adaptive_spill_write_profile(0);
+    check(live_severe.rate_cap_mib_s == 96 && live_severe.chunk_bytes == (512ULL << 10) &&
+              !live_severe.pause_writes,
+          "recent 18 ms PLE read must engage 96 MiB/s 512 KiB chunk profile");
 
     ninfer::record_ple_direct_read_ns(30ULL * 1000ULL * 1000ULL, 32);
-    const auto live_severe = ninfer::current_adaptive_spill_write_profile(0);
-    check(live_severe.rate_cap_mib_s == 160 && live_severe.chunk_bytes == MiB(1),
-          "recent 30 ms PLE read must engage 160 MiB/s 1 MiB chunk profile");
+    const auto live_critical = ninfer::current_adaptive_spill_write_profile(0);
+    check(live_critical.pause_writes && live_critical.rate_cap_mib_s == 64,
+          "recent 30 ms PLE read must engage critical pause_writes backoff");
 
     // Continuous PLE traffic past 250 ms must rotate the epoch window rather than sticking at 30 ms.
     std::this_thread::sleep_for(std::chrono::milliseconds(140));
@@ -170,10 +186,24 @@ void test_adaptive_ple_spill_throttle() {
     std::this_thread::sleep_for(std::chrono::milliseconds(140));
     ninfer::record_ple_direct_read_ns(1ULL * 1000ULL * 1000ULL, 32);
     const auto recovered = ninfer::current_adaptive_spill_write_profile(0);
-    check(recovered.rate_cap_mib_s == 512 && recovered.chunk_bytes == MiB(1),
+    check(recovered.rate_cap_mib_s == 512 && recovered.chunk_bytes == MiB(1) &&
+              !recovered.pause_writes,
           "epoch window must recover from old 30 ms spike under continuous PLE reads");
 
+    // Disk quota & PLE backoff counter accounting + reset persistence check.
+    ninfer::record_storage_disk_cache_usage(MiB(32768), MiB(4096));
+    ninfer::record_disk_cache_eviction();
+    ninfer::record_spill_ple_backoff();
+    auto snap = ninfer::snapshot_storage_io_telemetry();
+    check(snap.disk_cache_budget_bytes == MiB(32768) && snap.disk_cache_used_bytes == MiB(4096) &&
+              snap.disk_cache_evictions == 1 && snap.spill_ple_backoffs == 1,
+          "disk cache usage/evictions and PLE backoff counters must be reported");
+
     ninfer::reset_storage_io_telemetry();
+    snap = ninfer::snapshot_storage_io_telemetry();
+    check(snap.disk_cache_budget_bytes == MiB(32768) && snap.disk_cache_used_bytes == MiB(4096) &&
+              snap.disk_cache_evictions == 1 && snap.spill_ple_backoffs == 0,
+          "reset must clear windowed backoff counters while keeping cumulative disk usage/budget/evictions");
 }
 
 } // namespace

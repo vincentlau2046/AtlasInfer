@@ -52,6 +52,8 @@ FROM ${TOOLCHAIN_BASE} AS unit-test
 ARG ARCHS="120a"
 ARG UNIT_TEST_TARGETS="atlas_host_weight_evictor_test"
 ARG JOBS=""
+ARG NINFER_VERSION=""
+ARG NINFER_BUILD_ID=""
 WORKDIR /src
 COPY . .
 RUN --network=none \
@@ -60,6 +62,8 @@ RUN --network=none \
     export CCACHE_DIR=/ccache CCACHE_MAXSIZE=20G \
            NINFER_TESTS=ON NINFER_MULTICALL=OFF \
            NINFER_MEDIA_SOURCES=/opt/media-sources \
+           NINFER_VERSION="$NINFER_VERSION" \
+           NINFER_BUILD_ID="$NINFER_BUILD_ID" \
     && if [ -n "$JOBS" ]; then export NINFER_JOBS="$JOBS"; fi \
     && first_arch="${ARCHS%% *}" \
     && rsync --recursive --links --checksum --delete /src/ /ut-build/src/ \
@@ -87,6 +91,8 @@ RUN --network=none \
 FROM ${TOOLCHAIN_BASE} AS build
 ARG ARCHS="120a"
 ARG JOBS=""
+ARG NINFER_VERSION=""
+ARG NINFER_BUILD_ID=""
 WORKDIR /src
 COPY . .
 
@@ -96,6 +102,8 @@ RUN --network=none \
     export CCACHE_DIR=/ccache CCACHE_MAXSIZE=20G \
            NINFER_TESTS=OFF NINFER_MULTICALL=ON \
            NINFER_MEDIA_SOURCES=/opt/media-sources \
+           NINFER_VERSION="$NINFER_VERSION" \
+           NINFER_BUILD_ID="$NINFER_BUILD_ID" \
     && if [ -n "$JOBS" ]; then export NINFER_JOBS="$JOBS"; fi \
     && find . -type f \( -path ./Dockerfile -o -path ./scripts/build-native.sh \
         -o -name CMakeLists.txt -o -name '*.cmake' \) -exec sha256sum {} + > /build/configuration \

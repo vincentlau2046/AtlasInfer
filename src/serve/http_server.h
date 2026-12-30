@@ -260,13 +260,15 @@ private:
     [[nodiscard]] const std::string& effective_admin_host() const noexcept {
         return options_.admin_host.empty() ? options_.host : options_.admin_host;
     }
+    [[nodiscard]] bool authorize_admin_write(const httplib::Request& req,
+                                             httplib::Response& res) const;
     void handle_atlas_status(const httplib::Request& req, httplib::Response& res) const;
     void handle_atlas_debug_config(httplib::Response& res) const;
     void handle_atlas_debug_memory(const httplib::Request& req, httplib::Response& res) const;
     void handle_atlas_debug_slots(const httplib::Request& req, httplib::Response& res) const;
     void handle_atlas_debug_cache(const httplib::Request& req, httplib::Response& res) const;
     void handle_atlas_debug_profile(const httplib::Request& req, httplib::Response& res) const;
-    void handle_atlas_metrics_reset(httplib::Response& res) const;
+    void handle_atlas_metrics_reset(const httplib::Request& req, httplib::Response& res) const;
     void handle_atlas_healthz(httplib::Response& res) const;
     void handle_atlas_readyz(httplib::Response& res) const;
     void handle_atlas_v1_tokenize(const httplib::Request& req, httplib::Response& res) const;
@@ -274,8 +276,8 @@ private:
     void handle_atlas_request_cancel(const httplib::Request& req, httplib::Response& res) const;
     void handle_atlas_admin_cache_evict(const httplib::Request& req, httplib::Response& res);
     void handle_atlas_admin_model_sleep(const httplib::Request& req, httplib::Response& res);
-    void handle_atlas_admin_model_unload(httplib::Response& res);
-    void handle_atlas_admin_model_wake(httplib::Response& res);
+    void handle_atlas_admin_model_unload(const httplib::Request& req, httplib::Response& res);
+    void handle_atlas_admin_model_wake(const httplib::Request& req, httplib::Response& res);
 
     void record_request_start(const RequestLogContext& context);
     void record_request_rejected(const RequestRejectionLogContext& context);

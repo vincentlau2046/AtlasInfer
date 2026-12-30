@@ -36,14 +36,34 @@ def _make_report(
 
 
 def test_whitelist_and_bounds_enforcement() -> None:
-    ok = validate_candidate_patch({"kv_dtype": "rk8v4", "prefill_stall_budget_ms": 40})
-    assert ok == {"kv_dtype": "rk8v4", "prefill_stall_budget_ms": 40}
+    ok = validate_candidate_patch({
+        "kv_dtype": "rk8v4",
+        "prefill_stall_budget_ms": 40,
+        "disk_kv_write_mib_s": 256,
+        "disk_kv_gib": 32,
+    })
+    assert ok == {
+        "kv_dtype": "rk8v4",
+        "prefill_stall_budget_ms": 40,
+        "disk_kv_write_mib_s": 256,
+        "disk_kv_gib": 32,
+    }
+
+    # Muse 1.5 kv_dtype values accepted globally and narrowed by runtime /debug/config tunables
+    muse_meta = {"kv_dtype": {"allowed": ["int8", "k8v4", "bf16", "nvfp4"]}}
+    assert validate_candidate_patch({"kv_dtype": "int8"}, tunables_meta=muse_meta) == {"kv_dtype": "int8"}
+    assert validate_candidate_patch({"kv_dtype": "k8v4"}, tunables_meta=muse_meta) == {"kv_dtype": "k8v4"}
+    with pytest.raises(ValueError, match="Invalid value"):
+        validate_candidate_patch({"kv_dtype": "rk8v4"}, tunables_meta=muse_meta)
 
     with pytest.raises(ValueError, match="Disallowed"):
         validate_candidate_patch({"rm_rf_root": 1})
 
     with pytest.raises(ValueError, match="out of range"):
         validate_candidate_patch({"max_concurrency": 64})
+
+    with pytest.raises(ValueError, match="out of range"):
+        validate_candidate_patch({"disk_kv_gib": 0})
 
     with pytest.raises(ValueError, match="Invalid value"):
         validate_candidate_patch({"kv_dtype": "int2_bogus"})
@@ -63,6 +83,19 @@ def test_regression_rollback_guard_and_ledger(tmp_path: Path) -> None:
     code2, verdict2 = evaluate_candidate(base, cand_swap, objective="itl_p95")
     assert code2 == EXIT_REGRESSION_BLOCKED
     assert any("swap" in r for r in verdict2["regression_reasons"])
+
+    # Candidate with non-zero restore_write_overlaps or degraded storage_io_status is blocked (G3)
+    cand_overlap = _make_report(itl_p95=20.0)
+    cand_overlap["status_after"]["restore_write_overlaps"] = 1
+    code_ov, verdict_ov = evaluate_candidate(base, cand_overlap, objective="itl_p95")
+    assert code_ov == EXIT_REGRESSION_BLOCKED
+    assert any("restore_write_overlaps" in r for r in verdict_ov["regression_reasons"])
+
+    cand_io = _make_report(itl_p95=20.0)
+    cand_io["status_after"]["storage_io_status"] = "degraded_ple_read_tail"
+    code_io, verdict_io = evaluate_candidate(base, cand_io, objective="itl_p95")
+    assert code_io == EXIT_REGRESSION_BLOCKED
+    assert any("storage_io_status" in r for r in verdict_io["regression_reasons"])
 
     # Strict Pareto improvement without regression -> EXIT_IMPROVED
     cand_good = _make_report(itl_p95=22.0, needle=1.0, coding=1.0)
@@ -241,3 +274,30 @@ def test_rsi_step_allow_restart_applies_and_rolls_back_tier1_flags(tmp_path: Pat
     assert restart_calls[1]["tier_planner"] == "lru-uniform"
     assert compose_files == ["compose.yaml", "compose.yaml"]
     assert json.loads(best_path.read_text(encoding="utf-8"))["tier_planner"] == "lru-uniform"
+
+
+def test_rsi_restart_polls_readyz_endpoint(monkeypatch) -> None:
+    import tools.atlas.rsi.cli as rsi_cli
+
+    polled_urls: list[str] = []
+
+    class _FakeResp:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    monkeypatch.setattr(rsi_cli.subprocess, "run", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        rsi_cli.urllib.request,
+        "urlopen",
+        lambda url, timeout=3.0: (polled_urls.append(str(url)), _FakeResp())[1],
+    )
+    rsi_cli._restart_container_with_config(
+        {"disk_kv_gib": 32, "disk_kv_write_mib_s": 128},
+        admin_url="http://127.0.0.1:18091",
+    )
+    assert polled_urls == ["http://127.0.0.1:18091/readyz"]

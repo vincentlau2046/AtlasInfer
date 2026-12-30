@@ -7,11 +7,11 @@
 使用已构建镜像做离线交付时，在构建机执行以下命令，并通过可信渠道分别传递归档和校验值。归档不含模型。
 
 ```bash
-docker save -o atlasinfer-0.2.21-sm120a.tar atlasinfer:0.2.21-sm120a
-sha256sum atlasinfer-0.2.21-sm120a.tar > atlasinfer-0.2.21-sm120a.tar.sha256
+docker save -o atlasinfer-0.2.22-sm120a.tar atlasinfer:0.2.22-sm120a
+sha256sum atlasinfer-0.2.22-sm120a.tar > atlasinfer-0.2.22-sm120a.tar.sha256
 # 在目标机执行
-sha256sum -c atlasinfer-0.2.21-sm120a.tar.sha256
-docker load -i atlasinfer-0.2.21-sm120a.tar
+sha256sum -c atlasinfer-0.2.22-sm120a.tar.sha256
+docker load -i atlasinfer-0.2.22-sm120a.tar
 ```
 
 ## 模型准备
@@ -39,7 +39,7 @@ python3.11 tools/atlas/verify_artifact.py --model-dir "$ATLASINFER_MODEL_DIR"
 
 ## 容器与网关
 
-首选 [Docker 启动脚本](../scripts/qwen4-35b.sh)。指定单卡编号 `ATLASINFER_GPU_ID`，可设置 `ATLASINFER_IMAGE` 为本机已加载的完整镜像 ID。通过 `ATLASINFER_DATA_PORT`、`ATLASINFER_ADMIN_PORT`、`ATLASINFER_CACHE_DIR` 更换端口和缓存目录，通过 `ATLASINFER_KV_DTYPE`（默认 `rk8v4`，可显式切回 `nvfp4`）、`ATLASINFER_TIER_PLANNER`（默认 `quartet-cost-aware`）和 `ATLASINFER_HOST_CACHE_MIB`（默认 `auto`，在 24 GiB 容器下按页归属与预留策略安全解析为 4096 MiB，亦可显式填正整数 MiB 或通过 `ATLASINFER_HOST_CACHE_MAX_MIB` 调整上限）覆盖默认配置。把脚本以普通用户运行，缓存与模型目录不得嵌套。缓存存放提示词和模型状态，切勿纳入 Git 或镜像。
+首选 [Docker 启动脚本](../scripts/qwen4-35b.sh)。指定单卡编号 `ATLASINFER_GPU_ID`，可设置 `ATLASINFER_IMAGE` 为本机已加载的完整镜像 ID。通过 `ATLASINFER_DATA_PORT`、`ATLASINFER_ADMIN_PORT`、`ATLASINFER_CACHE_DIR` 更换端口和缓存目录，通过 `ATLASINFER_KV_DTYPE`（默认 `rk8v4`，可显式切回 `nvfp4`）、`ATLASINFER_TIER_PLANNER`（默认 `quartet-cost-aware`）、`ATLASINFER_HOST_CACHE_MIB`（默认 `auto`，在 24 GiB 容器下按页归属与预留策略安全解析为 4096 MiB，亦可显式填正整数 MiB 或通过 `ATLASINFER_HOST_CACHE_MAX_MIB` 调整上限）、`ATLASINFER_DISK_KV_GIB`（默认 `32` GiB 自动磁盘配额，启动时自动清理残留 `.tmp` 并在缩容时裁剪最旧镜像）、`ATLASINFER_DISK_KV_WRITE_MIB_S`（后台写盘硬上限，`0` 为 4 档 PLE 自适应含 `>=25 ms` 暂停退避）与可选 `ATLASINFER_ADMIN_TOKEN`（开启全部 `/admin/*` 写接口鉴权）覆盖默认配置。容器默认启用 `--read-only --tmpfs /tmp:rw,nosuid,nodev,size=256m --cap-drop=ALL` 只读根安全基线。把脚本以普通用户运行，缓存与模型目录不得嵌套。缓存存放提示词和模型状态，切勿纳入 Git 或镜像。
 
 也提供 [Compose 配置](../compose.yaml)。先构建镜像，再在启用 Compose 的主机运行以下命令。两种启动方式只能选一种。
 
@@ -92,7 +92,9 @@ fixed 限定本次单 GPU、无草稿、纯文本服务配置。每四个预填�
 
 - `host_cache_budget_mib` / `host_cache_advisory` / `sync_wait_lower_bound_mib`：当前主机缓存预算及按页归属下界给出的健康度（`healthy` / `tight` / `undersized`）。
 - `ple_read_p50_ms` / `ple_read_p99_ms` / `ple_read_max_ms`：解码路径小批 PLE `O_DIRECT` 直读延迟分位。
-- `spill_sync_wait_ms_max` / `spill_read_yields` / `restore_write_overlaps`：同步写盘等待峰值、异步写盘向恢复读让路次数及读写重叠计数（正常恒为 `0`）。
+- `spill_sync_wait_ms_max` / `spill_read_yields` / `spill_ple_backoffs` / `restore_write_overlaps`：同步写盘等待峰值、异步写盘向恢复读让路次数、PLE 严重读尾暂停退避次数及读写重叠计数（正常恒为 `0`）。
+- `disk_cache_budget_mib` / `disk_cache_used_mib` / `disk_cache_evictions`：磁盘缓存配额上限、当前磁盘占用与配额回收累计次数。
+- `specstitch` / `tier_restore` / `tool_loop_guarded`：Coding Agent 思考缝合命中率、分层恢复与工具环路拦截结构化汇总。
 - `storage_io_status`：正常为 `ok`；当解码 PLE P99 超过 `25 ms` 报 `degraded_ple_read_tail`，同步写盘等待峰值超过 `500 ms` 报 `degraded_spill_wait`。
 
 若宿主机同盘存在备份、构建或其他重写入容器导致 `degraded_ple_read_tail`，建议在宿主机通过 Linux Cgroup v2 `io.max` 限制其他重写入容器的写带宽，或将 `ATLASINFER_CACHE_DIR` 与模型文件拆放到不同 NVMe 设备。

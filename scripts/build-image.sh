@@ -4,12 +4,19 @@ set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
-tag="atlasinfer:0.2.21-sm120a"
+tag="atlasinfer:0.2.22-sm120a"
 archs="120a"
 offline=0
 run_unit_tests=0
 unit_targets="atlas_host_weight_evictor_test"
 jobs=""
+origin_version="$(python3 -c 'import json; print(json.load(open("ORIGIN.json"))["version"])' 2>/dev/null || echo "0.2.22")"
+git_build_id="$(git rev-parse --short=9 HEAD 2>/dev/null || echo "local")"
+if [[ -n "$(git status --porcelain -- src include apps cmake third_party CMakeLists.txt 2>/dev/null || true)" ]]; then
+  git_build_id="${git_build_id}-dirty"
+fi
+ninfer_version="${NINFER_VERSION:-$origin_version}"
+ninfer_build_id="${NINFER_BUILD_ID:-$git_build_id}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -68,6 +75,8 @@ if (( run_unit_tests )); then
     --build-arg ARCHS="$archs" \
     --build-arg UNIT_TEST_TARGETS="$unit_targets" \
     --build-arg JOBS="$jobs" \
+    --build-arg NINFER_VERSION="$ninfer_version" \
+    --build-arg NINFER_BUILD_ID="$ninfer_build_id" \
     -t "${tag}-ut" .
   exit 0
 fi
@@ -78,4 +87,6 @@ DOCKER_BUILDKIT=1 "${build_cmd[@]}" \
   --target runtime \
   --build-arg ARCHS="$archs" \
   --build-arg JOBS="$jobs" \
+  --build-arg NINFER_VERSION="$ninfer_version" \
+  --build-arg NINFER_BUILD_ID="$ninfer_build_id" \
   -t "$tag" .

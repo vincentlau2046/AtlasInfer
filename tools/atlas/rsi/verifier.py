@@ -118,6 +118,11 @@ def evaluate_candidate(
         reasons.append(f"non-zero swap delta: {st.get('swap_delta_mib')} MiB")
     if float(st.get("host_weight_shadow_mib", 0.0)) >= 64.0:
         reasons.append(f"host_weight_shadow_mib exceeded 64 MiB: {st.get('host_weight_shadow_mib')}")
+    if int(st.get("restore_write_overlaps", 0)) > 0:
+        reasons.append(f"non-zero restore_write_overlaps: {st.get('restore_write_overlaps')}")
+    io_status = str(st.get("storage_io_status", "ok"))
+    if io_status != "ok":
+        reasons.append(f"storage_io_status degraded: {io_status}")
 
     ext_verdict: dict[str, Any] | None = None
     if not reasons and verifier_provider and verifier_base_url and verifier_model and samples_path:

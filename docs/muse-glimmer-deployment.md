@@ -1,6 +1,6 @@
 # Meta Muse Glimmer 1.5 30B NVFP4 部署与配置指南
 
-本指南覆盖 `AtlasInfer 0.2.21` 在单卡 32 GB NVIDIA Blackwell（RTX 5090 / 5090 D）与 24 GiB 容器内存上限下运行 **Meta Muse Glimmer 1.5 30B NVFP4** 的模型准备、精度-性能权衡及运行时调优。
+本指南覆盖 `AtlasInfer 0.2.22` 在单卡 32 GB NVIDIA Blackwell（RTX 5090 / 5090 D）与 24 GiB 容器内存上限下运行 **Meta Muse Glimmer 1.5 30B NVFP4** 的模型准备、精度-性能权衡及运行时调优。
 
 ## 1. 架构与硬件预算
 
@@ -63,7 +63,9 @@ ATLASINFER_VISION=1 ./scripts/muse-glimmer-1.5.sh
 ## 5. 运维与遥测
 
 - **就绪探针**：`GET http://127.0.0.1:18090/readyz`
-- **管理状态**：`GET http://127.0.0.1:18091/v1/status`（包含 `kv_dtype`、`tier_planner`、`host_cache_budget_mib`、`host_weight_shadow_mib`、`swap_delta_mib`、`restore_write_overlaps`、`specstitch` 与 `storage_io_status`）
+- **管理状态**：`GET http://127.0.0.1:18091/v1/status`（包含真实 `build_version`、`kv_dtype`、`tier_planner`、`host_cache_budget_mib`、`host_weight_shadow_mib`、`swap_delta_mib`、`disk_cache_{budget,used}_mib`、`disk_cache_evictions`、`spill_ple_backoffs`、`restore_write_overlaps`、`specstitch`、`tier_restore`、`tool_loop_guarded` 与 `storage_io_status`）
+- **RSI 调试配置**：`GET http://127.0.0.1:18091/debug/config`（按 `model_family=muse_glimmer` 返回动态 `kv_dtype` 白名单 `["int8","k8v4","bf16","nvfp4"]` 及 `disk_kv_gib`/`disk_kv_write_mib_s`）
+- **商用安全与磁盘配额**：启动脚本与 Compose 默认启用只读根文件系统（`--read-only --tmpfs /tmp:rw,nosuid,nodev,size=256m --cap-drop=ALL`）与 `ATLASINFER_DISK_KV_GIB=32`（32 GiB 自动磁盘配额，启动时自动清理残留 `.tmp` 并在超配额时按最旧文件裁剪）；设置 `ATLASINFER_ADMIN_TOKEN` 后所有 `/admin/*` 写接口均强制校验 `Bearer` 或 `x-api-key` 令牌。
 - **Prometheus 指标**：`GET http://127.0.0.1:18091/metrics`
 - **优雅停机**：`docker stop -t 90 atlasinfer-muse-glimmer`（保证内存中未刷盘的上下文镜像安全持久化至 `/cache/spill`）
 

@@ -1183,12 +1183,12 @@ void HttpServer::register_stats_routes() {
                            handle_atlas_admin_model_sleep(req, res);
                        });
     stats_server_.Post("/admin/model/unload",
-                       [this](const httplib::Request&, httplib::Response& res) {
-                           handle_atlas_admin_model_unload(res);
+                       [this](const httplib::Request& req, httplib::Response& res) {
+                           handle_atlas_admin_model_unload(req, res);
                        });
     stats_server_.Post("/admin/model/wake",
-                       [this](const httplib::Request&, httplib::Response& res) {
-                           handle_atlas_admin_model_wake(res);
+                       [this](const httplib::Request& req, httplib::Response& res) {
+                           handle_atlas_admin_model_wake(req, res);
                        });
     stats_server_.Get("/stats", [this](const httplib::Request& req, httplib::Response& res) {
         handle_stats(req, res);
@@ -1203,8 +1203,8 @@ void HttpServer::register_stats_routes() {
         handle_metrics(req, res);
     });
     stats_server_.Post("/admin/metrics/reset",
-                       [this](const httplib::Request&, httplib::Response& res) {
-                           handle_atlas_metrics_reset(res);
+                       [this](const httplib::Request& req, httplib::Response& res) {
+                           handle_atlas_metrics_reset(req, res);
                        });
     stats_server_.Get("/debug/config",
                       [this](const httplib::Request&, httplib::Response& res) {
@@ -1251,23 +1251,28 @@ void HttpServer::handle_health(httplib::Response& res) const {
                     kJsonType);
 }
 
+bool HttpServer::authorize_admin_write(const httplib::Request& req,
+                                       httplib::Response& res) const {
+    if (options_.admin_token.empty()) { return true; }
+    const bool bearer_ok =
+        matches_bearer_credential(req.get_header_value("Authorization"), options_.admin_token);
+    const bool x_api_key_ok = req.get_header_value("x-api-key") == options_.admin_token;
+    if (bearer_ok || x_api_key_ok) { return true; }
+    ApiError error;
+    error.status  = 401;
+    error.type    = "invalid_request_error";
+    error.code    = "invalid_api_key";
+    error.message = "missing or invalid admin token";
+    write_openai_error(res, error);
+    return false;
+}
+
 void HttpServer::handle_shutdown(const httplib::Request& req, httplib::Response& res) {
     // The route exists only when --admin-token is set. When an engine API key is configured,
     // pre_route has already required it on this request, so a caller then carries two keys: the
     // engine key as the bearer and this token as x-api-key. Accept the token in either header;
     // without an engine key the caller simply presents the token as the bearer.
-    const bool bearer_ok =
-        matches_bearer_credential(req.get_header_value("Authorization"), options_.admin_token);
-    const bool x_api_key_ok = req.get_header_value("x-api-key") == options_.admin_token;
-    if (!bearer_ok && !x_api_key_ok) {
-        ApiError error;
-        error.status  = 401;
-        error.type    = "invalid_request_error";
-        error.code    = "invalid_api_key";
-        error.message = "missing or invalid admin token";
-        write_openai_error(res, error);
-        return;
-    }
+    if (!authorize_admin_write(req, res)) { return; }
     // Acknowledge, then stop off this thread: the stop closes the listener and tears the server
     // down, and main() can then exit the process before this connection's response is flushed. A
     // detached thread that fires the stop shortly after we return guarantees the 202 reaches the
@@ -1324,7 +1329,8 @@ void HttpServer::handle_atlas_status(const httplib::Request&, httplib::Response&
 void HttpServer::handle_atlas_debug_config(httplib::Response& res) const {
     res.set_header("Cache-Control", "no-store");
     res.status = 200;
-    res.set_content(build_atlas_debug_config_json(options_).dump(), "application/json");
+    res.set_content(build_atlas_debug_config_json(options_, public_model_id_).dump(),
+                    "application/json");
 }
 
 void HttpServer::handle_atlas_debug_memory(const httplib::Request&, httplib::Response& res) const {
@@ -1399,8 +1405,10 @@ void HttpServer::handle_atlas_debug_profile(const httplib::Request&, httplib::Re
                     "application/json");
 }
 
-void HttpServer::handle_atlas_metrics_reset(httplib::Response& res) const {
+void HttpServer::handle_atlas_metrics_reset(const httplib::Request& req,
+                                            httplib::Response& res) const {
     res.set_header("Cache-Control", "no-store");
+    if (!authorize_admin_write(req, res)) { return; }
     const std::uint64_t wid = reset_atlas_metrics_window();
     res.status              = 200;
     res.set_content(nlohmann::json{{"ok", true}, {"window_id", wid}}.dump(), "application/json");
@@ -1537,6 +1545,7 @@ void HttpServer::handle_atlas_request_cancel(const httplib::Request& req,
 
 void HttpServer::handle_atlas_admin_cache_evict(const httplib::Request& req,
                                                 httplib::Response& res) {
+    if (!authorize_admin_write(req, res)) { return; }
     try {
         const nlohmann::json body =
             req.body.empty() ? nlohmann::json::object() : nlohmann::json::parse(req.body);
@@ -1576,6 +1585,7 @@ void HttpServer::handle_atlas_admin_cache_evict(const httplib::Request& req,
 
 void HttpServer::handle_atlas_admin_model_sleep(const httplib::Request& req,
                                                 httplib::Response& res) {
+    if (!authorize_admin_write(req, res)) { return; }
     try {
         const nlohmann::json body =
             req.body.empty() ? nlohmann::json::object() : nlohmann::json::parse(req.body);
@@ -1622,7 +1632,7 @@ void HttpServer::handle_atlas_admin_model_sleep(const httplib::Request& req,
             return;
         }
         if (level == 2) {
-            handle_atlas_admin_model_unload(res);
+            handle_atlas_admin_model_unload(req, res);
             return;
         }
         res.status = 400;
@@ -1639,7 +1649,9 @@ void HttpServer::handle_atlas_admin_model_sleep(const httplib::Request& req,
     }
 }
 
-void HttpServer::handle_atlas_admin_model_unload(httplib::Response& res) {
+void HttpServer::handle_atlas_admin_model_unload(const httplib::Request& req,
+                                                 httplib::Response& res) {
+    if (!authorize_admin_write(req, res)) { return; }
     try {
         if (registry_ == nullptr || public_model_id_.empty()) {
             res.status = 503;
@@ -1665,7 +1677,9 @@ void HttpServer::handle_atlas_admin_model_unload(httplib::Response& res) {
     }
 }
 
-void HttpServer::handle_atlas_admin_model_wake(httplib::Response& res) {
+void HttpServer::handle_atlas_admin_model_wake(const httplib::Request& req,
+                                               httplib::Response& res) {
+    if (!authorize_admin_write(req, res)) { return; }
     try {
         if (registry_ == nullptr || public_model_id_.empty()) {
             res.status = 503;
