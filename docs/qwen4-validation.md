@@ -1,8 +1,28 @@
 # Qwen4-35B 容器验证记录
 
-2026-12-30，Ubuntu 26.04.1 x86_64，一张 RTX 5090 D 32 GB，驱动 615.71.09，Docker 29.1.3，NVIDIA Container Toolkit 1.20.1。使用已有工具链缓存离线构建 `sm_120a` 统一镜像（`./scripts/build-image.sh --offline`）。实测 `nvcc 13.1.115`、`libcudart 13.1.80`、`cuBLAS 13.2.2.2`。自 `v0.2.22` 起，构建期自动注入 `ORIGIN.json` 版本号与提交短 SHA，镜像内二进制、`/healthz`、`X-NInfer-Version` 与 `/v1/status.build_version` 均统一上报真实版本 `0.2.22+496b5aae7`（不再报告 `untagged+unknown`）。模型与表的摘要见[部署说明](qwen4-deployment.md)。仅复核此单卡 Linux 平台，未测 Windows、多 GPU、其他 GPU 架构、长时间压测或客户现场。镜像构建和归档不包含模型权重。
+2026-12-30，Ubuntu 26.04.1 x86_64，一张 RTX 5090 D 32 GB，驱动 615.71.09，Docker 29.1.3，NVIDIA Container Toolkit 1.20.1。使用已有工具链缓存离线构建 `sm_120a` 统一镜像（`./scripts/build-image.sh --offline`）。实测 `nvcc 13.1.115`、`libcudart 13.1.80`、`cuBLAS 13.2.2.2`。当前交付版本构建期自动注入 `ORIGIN.json` 版本号与提交短 SHA，镜像内二进制、`/healthz`、`X-NInfer-Version` 与 `/v1/status.build_version` 均统一上报真实版本 `0.2.23+6bff54d81`。模型与表的摘要见[部署说明](qwen4-deployment.md)。仅复核此单卡 Linux 平台，未测 Windows、多 GPU、其他 GPU 架构、跨夜多小时长烤或客户现场。镜像构建和归档不包含模型权重。
 
-## 交付物、只读容器安全加固与连续 3 轮同盘 PLE 退避实测（v0.2.22）
+## 交付物、多周期商业稳态烤机与 8 路 74 轮回归验收（v0.2.23）
+
+| 交付物 | 值 |
+|---|---|
+| 统一镜像标签 | `atlasinfer:0.2.23-sm120a` |
+| 本地 OCI 镜像摘要（ID） | `sha256:05f8026ddef2bd16545acc0da0b31ee7abbe0455e4380a0fd2861cc433260408` |
+| 容器内真实二进制版本 | `ninfer-serve 0.2.23+6bff54d81 (nvcc 13.1.115, 120a)` |
+| `docker save` 离线归档大小 | `559.3 MiB`（`586,478,592` 字节） |
+| `docker save` 归档 SHA-256 | `78e8e18d1393e754e6b92f56e3ae9c184716bcf9808eeda40ba70776ca4f33f7` |
+
+- **16 周期加速商业稳态烤机（`bench/atlas/soak_commercial.py`，`persistent` 档位，`--cycles 16 --concurrency 4`）**：
+  - 耗时 `47.02 s`，完成 **192 轮**混合 OpenAI+Anthropic 流式推理（`12,287` 输出 tokens），全程 **`stalls_1s = 0`**、**`max_gap_ms = 40.94 ms`**、`ttft_p95_ms = 1,285.06 ms`；
+  - 异常中止与显式取消恢复：**16/16** 中途断链 `SSE abort` 槽位回收（最大 `73.19 ms`），**16/16** `POST /v1/requests/:id/cancel` 显式取消回收（最大 `120.23 ms`）；
+  - 资源平坦度与存储健康（中点第 8 周期 → 第 16 周期，4 GiB 主机缓存已饱和并经 66 次异步落盘写入 **`11,371.33 MiB`** 至 NVMe）：`vram_drift = +6.37 MiB`（`30,852.38 → 30,858.75 MiB`）、`cgroup_anon_drift = -141.18 MiB`（`5,758.95 → 5,617.77 MiB`）、`fd_drift = 0`（`47 → 47`）、`swap = 0.0`、`spill_sync_count = 0`、`spill_ple_backoffs = 8`、`ple_read_p50 / p99 = 0.5 / 10.0 ms`、`restore_write_overlaps = 0`、`disk_spill_errors = 0`、`storage_io_status = ok`，**`pass = true`**，优雅停机 **`1.40 s`**（`1,395 ms`）。
+  - *注：首轮 5 周期（`13.23 s`）因 4 GiB 延迟固定主机缓存尚在爬坡（`disk_cache_used_mib = 0`）未达稳态；扩展至 16 周期后在第 6–7 周期打满 4 GiB 并稳定进入异步落盘平顶阶段。本测试为高周转加速烤机，尚未执行跨夜 4–8 小时无人值守烤机。*
+- **标准 8 路 74 轮 Coding Agent 轨迹回归校验（`--direct`，`cap=64`，独立空缓存）**：
+  - **`74/74`**（`empty=0`）、耗时 **`21.49 s`**、吞吐 **`198.78 tok/s`**、`first50 = 1,067.07 ms`、`first95 = 5,416.38 ms`、`gap99 = 311.38 ms`、`worst = 658.31 ms`、**`stalls_1s = 0`**；
+  - `ple_read_p50 / p99 / max = 0.5 / 5.0 / 7.39 ms`、`spill_async_count = 48`、`spill_sync_count = 0`、`spill_ple_backoffs = 1`、`restore_write_overlaps = 0`、`swap = 0.0`、`host_weight_shadow_mib = 0.0234`、`disk_cache_used_mib = 11,964.60`、`disk_spill_errors = 0`、`storage_io_status = ok`、停机 **`1.74 s`**（`1,737 ms`），相对 `v0.2.22` Run #1（`200.83 tok/s`、`21.52 s`、`ple_p99 5.0 ms`）零回归。
+- **预检工具实测**：`scripts/atlasinfer-doctor.py --model both` 校验 `qwen4-35b-a3b-nvfp4.ninfer`（`20.94 GiB, v3 OK`）与 `Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer`（`38.15 GiB, v3 OK`）通过，并准确识别同盘部署 PLE 表与落盘目录并给出独立 NVMe 告警提示。
+
+## 历史交付物、只读容器安全加固与连续 3 轮同盘 PLE 退避实测（v0.2.22）
 
 | 交付物 | 值 |
 |---|---|

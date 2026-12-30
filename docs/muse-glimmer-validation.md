@@ -1,5 +1,43 @@
 # Meta Muse Glimmer 1.5 30B NVFP4 容器验证记录
 
+## 8. `v0.2.23` 商用可靠性、冷启动卡顿消除、混沌自愈与运维工具链验收
+
+### 8.1 交付物与离线加载演练（`v0.2.23`）
+
+| 交付物 | 值 |
+|---|---|
+| 统一镜像标签 | `atlasinfer:0.2.23-sm120a` |
+| 代码提交 / 容器内真实版本 | `6bff54d81` / `ninfer-serve 0.2.23+6bff54d81 (nvcc 13.1.115, 120a)` |
+| 本地 OCI 镜像摘要（ID） | `sha256:05f8026ddef2bd16545acc0da0b31ee7abbe0455e4380a0fd2861cc433260408` |
+| `docker save` 离线归档大小 | `559.3 MiB`（`586,478,592` 字节） |
+| `docker save` 归档 SHA-256 | `78e8e18d1393e754e6b92f56e3ae9c184716bcf9808eeda40ba70776ca4f33f7` |
+
+- **离线交付闭环与单测**：完成 `docker save → sha256sum → docker rmi → docker load` 字节一致验证；7/7 架构守卫、Include 边界校验、全部 Python 单测（含新增 `tests/atlas/test_doctor_and_bundle.py` 4 项）全绿；RTX 5090 D 8/8 GPU 单测（运行于核心引擎与存储实现完全一致的 `faf00b0d5`，含新增 `atlas_storage_io_telemetry_test` 磁盘写错/退避/坏块自愈单测、`atlas_concurrency_policy_test` 6 组含冷预填防饥饿老化单测，以及 **3/3 连续复跑 `ninfer_context_image_store_test`** 含 `check_corrupt_and_backoff` 坏文件自愈与 `disk_used_` 零幽灵字节验证）全绿。
+
+### 8.2 冷启动突发 A/B 对照（`v0.2.23` vs `v0.2.22`，8 路 74 轮真实 Coding Agent 轨迹）
+
+针对 `v0.2.22` 冷启动首波次 18 次 ≥1 s 卡顿与最差 18.6 s 饥饿问题，`v0.2.23` 在 `MuseGlimmer::Executor::warm_up()` 补全 `draft(b=1..8, k=1..7)` 与 `time_shared_rounds(rows<=64)` 启动期 CUDA Graph 预捕获，并在 `SequenceCore` 落地冷预填防饥饿老化（`kPrefillMaxSkip = 8`）与打包预填 `decode_run` 记账，同时修复 `POST /admin/cache/evict` 真正清空 RAM 主机缓存并保留 `disk_dir_` 子目录（同构核心 `faf00b0d5` 与最终 `6bff54d81` 执行路径一致）：
+
+| 阶段（`C=8` 74 轮，`balanced`） | `v0.2.22` 耗时 / 吞吐 | `v0.2.23` 耗时 / 吞吐 | `Gap P99 / Max (ms)`（旧 → 新） | `≥1s 卡顿`（旧 → 新） | 最差冷 TTFT / 说明 |
+|---|---:|---:|---|---:|---|
+| RUN1 冷图 + 空缓存（`cap=128`） | `28.70 s` / `238.23 tok/s` | **`22.69 s` / `305.10 tok/s` (+28.1%)** | `2,300.7 / 4,150.6` → **`1,144.5 / 1,670.8`**（-50.3% / -59.7%） | `18` → **`8`**（-55.6%） | 最差冷 TTFT 由 `14.9–18.6 s` 降至 **`5.7 s`**（消除冷图捕获与饥饿） |
+| RUN2 热图 + 真·空缓存（`cap=128`） | *(v0.2.22 evict 未清 RAM)* | `18.92 s` / `366.77 tok/s` | `—` → **`883.1 / 1,262.3`** | `—` → **`3`** | 修复 `/admin/cache/evict` 后真实冷缓存基线，最差 TTFT `4.8 s` |
+| RUN3 热图 + 热缓存（`cap=128`） | `13.78 s` / `501.25 tok/s` | **`12.17 s` / `565.82 tok/s` (+12.9%)** | `732.8 / 1,016.6` → `861.6 /` **`976.4`** | `1` → **`0`** | `first50 310.6 → 234.1 ms`、`first95 978.9 → 805.3 ms`（-17.7%） |
+| RUN4 规范热态 74 轮（`cap=64`） | — | **`9.49 s` / `459.02 tok/s`** | **`378.3 / 457.5`** | **`0`** | `first50 244.5 ms`、`first95 610.4 ms`、停机 **`1.03 s`** |
+
+- **诚实披露代价**：全量启动期 CUDA Graph 预捕获使 `CUDA graphs ready` 耗时由 `2.2 s` 增至 `4.7–4.8 s`（+2.6 s，整体就绪由 `16.4 s` 增至 `18.9–19.0 s`），剩余显存不变（`5.19 GiB`）；RUN1 仍余 8 次 ≥1 s 间隔，归因于 8 路 19K-token 首轮冷预填的真实计算量而非延迟图捕获。
+
+### 8.3 混沌自愈（坏 `.img` / `ENOSPC`）、运维诊断与多周期商业稳态烤机
+
+- **预检与脱敏诊断包**：`scripts/atlasinfer-doctor.py --model both` 在实机通过全部 8 项硬检并输出 2 项真实环境告警（`rc=2`：宿主机 shell `memlock` 限额提示与 Qwen4 同盘 PLE 建议），准确校验 Muse v4（`17.98 GiB, v4 OK`）与 Qwen4 v3（`20.94 + 38.15 GiB, v3 OK`）魔数头；`scripts/atlasinfer-support-bundle.py` 对带金丝雀令牌（`CANARY_ADMIN_SECRET_2026_XYZ`）的运行中容器打包 15 个诊断文件，校验 **0 条密钥、宿主机用户名或 GPU UUID 泄漏**。
+- **损坏 `.img` 启动期 + 运行期自愈实测**：在 `POST /admin/cache/evict` 后重新回放并优雅停机（`1.91 s`）落盘 17 个合法 `.img` 文件；注入错误魔数文件 `corrupt-magic-test.img` 并截断 1 个 `.img` 为 1,024 字节后重启，引擎自动删除两文件（`corrupt_disk_images_removed=2`、`storage_io_status=ok`）；随后在服务**运行期**将剩余 15 个 `.img` 截断并执行 36 轮在线回放，全部 **36/36 HTTP 200**、`stalls_1s=0`、`worst=143.89 ms`，在线再自愈 7 个文件（`corrupt_disk_images_removed=9`、`disk_spill_errors=0`、`storage_io_status=ok`）。
+- **实时 `ENOSPC` 满盘退化演练**：将 `/cache` 挂载为 64 MiB `tmpfs`（`--host-cache-mib 512 --disk-kv-async`），连续执行 10 次流式推理：**10/10 HTTP 200** 零崩溃、零死循环；`/v1/status` 与 `/metrics` 准确上报 `disk_spill_errors=1`、`disk_write_backoff_active=true`、`storage_io_status=degraded_disk_write_error`（`atlas_disk_spill_errors_total=1`、`atlas_disk_write_backoff_active=1`、`atlas_storage_io_degraded=1`）。
+- **多周期加速商业稳态烤机（`bench/atlas/soak_commercial.py`，`6bff54d81`）**：执行 6 周期（`18.83 s`、`C=4`、72 轮混合 OpenAI+Anthropic 流式请求、`4,608` 输出 tokens）+ 每周期注入 1 次中途断链 `SSE abort` 与 1 次 `POST /v1/requests/:id/cancel` 显式取消（同步修复三协议流式取消 `cancel_lease` 生命周期，取消槽位回收由原先 404 / `2,421 ms` 降至 **`83.82 ms`**）：
+  - **全部断言通过（`pass=true`）**：`stalls_1s=0`、`max_gap_ms=244.46 ms`、`ttft_p95_ms=1,256.95 ms`、`SSE abort` **6/6** 回收（最大 `79.73 ms`）、显式取消 **6/6** 回收（最大 `83.82 ms`）；8 GiB 主机缓存饱和并落盘 `3,977.51 MiB` 后，中点到终点 `vram_drift=0.0 MiB`（`26,927.94 MiB`）、`cgroup_anon_drift=+194.55 MiB`（`9,669.55 MiB`）、`fd_drift=0`（`45→45`）、`swap=0.0`、`disk_spill_errors=0`、`storage_io_status=ok`，停机 **`1.52 s`**。
+  - **验证边界说明**：本轮为 18.8 s 高周转加速烤机（已覆盖 8 GiB 缓存饱和、3.98 GiB NVMe 落盘与 12 次异常中止/取消），尚未执行跨夜 4–8 小时无人值守长烤（可用 `bench/atlas/soak_commercial.py --duration-s` 按需复跑）。
+
+---
+
 ## 7. `v0.2.22` 商用契约冻结、只读容器安全加固与磁盘配额自清理验收
 
 ### 7.1 交付物与离线加载演练（`v0.2.22`）

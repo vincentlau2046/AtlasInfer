@@ -56,6 +56,19 @@ export ATLASINFER_MODEL_DIR="$HOME/models/qwen4-35b-a3b-ninfer"
 
 客户端使用 `http://127.0.0.1:18090/v1` 和模型 ID `qwen4-35b-a3b-nvfp4`。关闭前台容器用 `docker stop -t 90 atlasinfer-qwen4`。
 
+## 运维诊断、故障包与稳定性自检
+
+```bash
+# 上线前主机/GPU/Docker/磁盘配额/制品魔数一键体检（退出码: 0 通过, 2 告警, 1 阻断）
+python3.11 scripts/atlasinfer-doctor.py --model both
+
+# 采集严格脱敏的排障压缩包（零 Prompt、零令牌、零 GPU UUID、脱敏用户名）
+python3.11 scripts/atlasinfer-support-bundle.py --admin-url http://127.0.0.1:18091 --container atlasinfer-muse-glimmer -o /tmp/atlasinfer-support.tar.gz
+
+# 商业多周期烤机（混合 OpenAI+Anthropic + 中途 SSE 断链 + POST /v1/requests/:id/cancel + 内存/显存/FD 泄漏断言）
+python3.11 bench/atlas/soak_commercial.py --model-id muse-glimmer-1.5-30b-nvfp4 --container atlasinfer-muse-glimmer --cycles 6
+```
+
 ## 服务验收与接入 AtlasFabric
 
 另开终端验收服务，`/readyz` 在加载期间返回 503。`scripts/atlasfabric.py` 默认自动检测 `/v1/models` 中的模型（也可通过 `--model` 显式指定）。
