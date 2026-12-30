@@ -1,5 +1,36 @@
 # Meta Muse Glimmer 1.5 30B NVFP4 容器验证记录
 
+## 10. `v0.2.25` RSI Phase 1：无锁 Class A 运行期热调优与零 Prompt 负载画像验收
+
+### 10.1 交付物与离线交付包闭环（`v0.2.25`）
+
+| 交付物 | 值 |
+|---|---|
+| 统一镜像标签 | `atlasinfer:0.2.25-sm120a` |
+| 代码提交 / 容器内真实版本 | `b617e77fd` / `ninfer-serve 0.2.25+b617e77fd (nvcc 13.1.115, 120a)` |
+| 本地 OCI 镜像摘要（ID） | `sha256:7e3e0a6120877953dc2469dec085bcbe9381bda957fec7f9408b9db61eba0523` |
+| 离线归档大小 / SHA-256 | `559.4 MiB`（`586,526,208` 字节）/ `b2f6586c3c7c7401d56f5bb66a6c1e4f0ace0bb4a0214b857521911e91004d73` |
+| 认证硬件边界 | **单卡 NVIDIA Blackwell（RTX 5090 / RTX 5090 D 32 GB，`sm_120a`，Linux x86_64）** |
+
+- **离线包与单元测试**：`scripts/export-offline-bundle.sh` 导出 20 文件离线包 → `docker rmi` → `./verify-and-load.sh --run-doctor --model both` 全部通过（20/20 `SHA256SUMS` 一致、重载 OCI 摘要一致、`doctor` `8 pass, 2 warn, 0 fail`）。全部 9 项 C++/CUDA GPU 单测（含新增 `atlas_runtime_knobs_and_fingerprint_test` 及连续 3× `ninfer_context_image_store_test`）在核心完全同构的 `653d8c529` 上 9/9 全绿；随后在 `b617e77fd` 上针对 Qwen4 补充的 3 行 `qwen4_exp_core.cpp` 热切修复已完成全量增量重建、离线包闭环及双模型实机活体回归。
+
+### 10.2 零重启 Class A 热调优、零 Prompt 画像与 74 轮回归实测
+
+- **Phase 1 在线热调优专项验证（`tests/atlas/test_phase1_hot_knobs_live.py`，`balanced` + `--admin-token`，8/8 PASS）**：
+  - `GET /admin/runtime-knobs` 暴露 11 项 Class A 参数边界（`draft_tokens_cap.max=7`，初始 `generation=1`）；写接口未授权/错误令牌均严格返回 `401`。
+  - 事务性校验：未知键与越界值均返回 `400` 且原子拒绝，零部分写入、`generation` 不变。
+  - **免重启 `draft_tokens_cap` A/B 实证**：在线热补丁 `draft_tokens_cap=0` 后耗时 **`1,298.45 ms`**（`proposed_delta=0`）；同一进程免重启热补丁至 `draft_tokens_cap=7` 后耗时降至 **`366.58 ms`**（**3.54× 提速**，`proposed_delta=165`）。
+  - **免重启 `think_stitch_enabled` 热开关实证**：`balanced` 档位默认关闭（`think_stitch_enabled=false`），在线热切为 `true` 后单轮思考工具调用立即触发后台 SpecStitch 缝合（`finish_reason=tool_calls`、`queued_delta=1`、`completed=1`）。
+  - **零 Prompt 隐私与信号检测**：请求体注入独有金丝雀串，核实 `/v1/rsi/workload-profile` 输出零金丝雀泄漏（`privacy_policy=zero_prompt_histograms_only`），精准记录 `context_overflow=1` 并触发 `context_overflow_pressure` 瓶颈信号，且实时上报 `idle_seconds=0.252`。
+  - `POST /admin/runtime-knobs/reset` 原子回滚至基线（`overridden_keys=[]`、`final_gen=5`），活体 `/metrics` 输出 `atlas_runtime_knobs_generation`、`atlas_idle_seconds` 与 `atlas_workload_requests_total`。
+- **HTTP 负向边界与 `/metrics` 契约**（`tests/atlas/test_http_negative_boundaries.py` **10/10 PASS**）：全部异常输入返回清晰 `400`，观测告警/看板 **22/22 指标 0 缺失**（共吐出 40 项指标）。
+- **标准 8 路 74 轮回归门禁（`--direct`，`cap=64`，紧接 Qwen4 10.3 GiB 写盘后同盘运行）**：
+  - `74/74`（`empty=0`）、`19.64 s`、**`225.96 tok/s`**、`first50=822.96 ms`、`first95=4,265.00 ms`、`gap99=506.23 ms`、`worst=1,039.60 ms`、`stalls_1s=1`（诚实披露：紧接 Qwen4 同盘写入后出现 1 次擦边 1,039.6 ms 边界卡顿，远低于门禁上限 `<=4` / `<=3,000 ms`；净盘先测 `653d8c529` 录得 `236.59 tok/s`、`worst=994.29 ms`、`stalls_1s=0`）、`spill_async=49`、`spill_sync=0`、`restore_write_overlaps=0`、`disk_cache_used=11,394.95 MiB`、`storage_io_status=ok`、停机 **`1.48 s`**。
+  - **74 轮后实时负载指纹实测**：`/v1/rsi/workload-profile` 精准汇总 `requests_ok=74`、**`prefix_reuse_rate=96.64%`**（`1,525,700 / 1,578,773`）、**`speculation.accept_rate=81.93%`**（`4,490 / 5,480`）、并发分布 `c1=5, c2_3=16, c4_6=29, c7_plus=24`、`signals=[]`。
+  - 自动化发布门禁 `scripts/atlasinfer-release-gate.py` 汇总双模型 74 轮与全部离线守卫/单测 **`5/5 PASS`**。
+
+---
+
 ## 9. `v0.2.24` 商用交付闭环、开箱观测契约、自动化发布门禁与 15 分钟耐力烤机验收
 
 ### 9.1 交付物与离线交付包闭环（`v0.2.24`）

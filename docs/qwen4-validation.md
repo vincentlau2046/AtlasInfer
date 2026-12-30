@@ -1,6 +1,26 @@
 # Qwen4-35B 容器验证记录
 
-2026-12-30，Ubuntu 26.04.1 x86_64，一张 RTX 5090 D 32 GB，驱动 615.71.09，Docker 29.1.3，NVIDIA Container Toolkit 1.20.1。使用已有工具链缓存离线构建 `sm_120a` 统一镜像（`./scripts/build-image.sh --offline`）。实测 `nvcc 13.1.115`、`libcudart 13.1.80`、`cuBLAS 13.2.2.2`。当前交付版本构建期自动注入 `ORIGIN.json` 版本号与提交短 SHA，镜像内二进制、`/healthz`、`X-NInfer-Version` 与 `/v1/status.build_version` 均统一上报真实版本 `0.2.24+95fedd2a9`。模型与表的摘要见[部署说明](qwen4-deployment.md)。**当前认证硬件边界仅限单卡 NVIDIA Blackwell（RTX 5090 / RTX 5090 D 32 GB，`sm_120a`，Linux x86_64）**；未测 Windows、其他代际 GPU、多 GPU、跨夜多小时长烤或客户现场。镜像构建和归档不包含模型权重。
+2026-12-30，Ubuntu 26.04.1 x86_64，一张 RTX 5090 D 32 GB，驱动 615.71.09，Docker 29.1.3，NVIDIA Container Toolkit 1.20.1。使用已有工具链缓存离线构建 `sm_120a` 统一镜像（`./scripts/build-image.sh --offline`）。实测 `nvcc 13.1.115`、`libcudart 13.1.80`、`cuBLAS 13.2.2.2`。当前交付版本构建期自动注入 `ORIGIN.json` 版本号与提交短 SHA，镜像内二进制、`/healthz`、`X-NInfer-Version` 与 `/v1/status.build_version` 均统一上报真实版本 `0.2.25+b617e77fd`。模型与表的摘要见[部署说明](qwen4-deployment.md)。**当前认证硬件边界仅限单卡 NVIDIA Blackwell（RTX 5090 / RTX 5090 D 32 GB，`sm_120a`，Linux x86_64）**；未测 Windows、其他代际 GPU、多 GPU、跨夜多小时长烤或客户现场。镜像构建和归档不包含模型权重。
+
+## RSI Phase 1：无锁 Class A 运行期热调优与零 Prompt 负载画像验收（v0.2.25）
+
+| 交付物 | 值 |
+|---|---|
+| 统一镜像标签 | `atlasinfer:0.2.25-sm120a` |
+| 本地 OCI 镜像摘要（ID） | `sha256:7e3e0a6120877953dc2469dec085bcbe9381bda957fec7f9408b9db61eba0523` |
+| 容器内真实二进制版本 | `ninfer-serve 0.2.25+b617e77fd (nvcc 13.1.115, 120a)` |
+| 离线归档大小 / SHA-256 | `559.4 MiB`（`586,526,208` 字节）/ `b2f6586c3c7c7401d56f5bb66a6c1e4f0ace0bb4a0214b857521911e91004d73` |
+
+- **实机联调捕获并修复的关键缺陷**：初版（`653d8c529`）在 Qwen4 `persistent` 档位（启动参数 `--think-stitch off`）下，`src/runtime/engine/qwen4_exp_core.cpp` 启动阶段未预先 tokenize `<think>`/`</think>`，导致运行期通过 `PATCH /admin/runtime-knobs` 将 `think_stitch_enabled` 热切为 `true` 后 SpecStitch 队列因 `think_close_tokens.empty()` 静默跳过。`b617e77fd` 修复为非 `fixed_rows` 模式始终准备思考边界 token，重测即 100% 生效。
+- **Phase 1 在线热调优专项验证（`tests/atlas/test_phase1_hot_knobs_live.py`，`persistent` + `--admin-token`，8/8 PASS）**：
+  - 管理令牌写接口鉴权 `401/401/401/401` 生效；未知键与越界值事务性整体拒绝 `400` 且 `generation` 不变。
+  - 在线批量热更新 5 项调度与存储参数（`decode_rounds_per_prefill`、`prefill_max_skip`、`disk_kv_write_mib_s`、`ple_backoff_pause_ms`、`disk_redundant_tail_gap`）零重启生效，推理正常完成（`446.75 ms`）。
+  - **免重启 `think_stitch_enabled` 热切实证**：以默认 `--think-stitch off` 启动后热切 `think_stitch_enabled=true`，单轮思考工具调用即成功触发后台 SpecStitch 缝合（`finish_reason=tool_calls`、`has_reasoning=true`、`has_tool_calls=true`、`queued_delta=1`、`completed=1`）。
+  - 零 Prompt 金丝雀泄漏检验通过（`zero_prompt_leak=true`），准确触发 `context_overflow_pressure` 信号并上报 `idle_seconds`；一键回滚 `POST /admin/runtime-knobs/reset` 归零覆盖项（`final_gen=4`），Prometheus 指标新增项齐全。
+- **HTTP 负向边界与 `/metrics` 契约**（`tests/atlas/test_http_negative_boundaries.py` **10/10 PASS**）：畸形 JSON / 空消息 / 负 `max_tokens` / `>32768` 上下文溢出均返回清晰 `400`，观测告警/看板 **22/22 指标 0 缺失**（共 40 项指标）。
+- **标准 8 路 74 轮回归门禁（`--direct`，`cap=64`）**：`74/74`（`empty=0`）、`21.15 s`、**`202.80 tok/s`**、`first50=915.26 ms`、`first95=5,285.98 ms`、`gap99=253.63 ms`、`worst=834.54 ms`、**`stalls_1s=0`**、`ple_read_p50/p99/max = 0.5 / 5.0 / 32.66 ms`、`spill_async=45`、`spill_sync=0`、`spill_ple_backoffs=1`、`restore_write_overlaps=0`、`host_weight_shadow_mib=0.0234`、`disk_cache_used_mib=10,312.49`、`disk_spill_errors=0`、`storage_io_status=ok`、停机 **`1.59 s`**。
+- **74 轮后实时负载指纹与真实瓶颈信号**：`/v1/rsi/workload-profile` 精准记录 `requests_ok=74`、**`prefix_reuse_rate=95.88%`**（`1,516,845 / 1,581,950`）、`requests_produced_tools=59/74`、并发分布 `c1=7, c2_3=22, c4_6=32, c7_plus=13`，并自然触发 **`shared_nvme_ple_contention`**（`warning`，`suggested_knob_class=A_hot_reload`，`ple_p99=5.0 ms, backoffs=1`），验证了 Phase 2 闲时自动调优输入信号的真实灵敏度。
+- **自动化发布门禁**：`scripts/atlasinfer-release-gate.py` 汇总双模型 74 轮回归与全部离线守卫/单测 **`5/5 PASS`**。
 
 ## 交付物、负向边界、15 分钟耐力烤机与总发布门禁验收（v0.2.24）
 

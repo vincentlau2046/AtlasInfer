@@ -63,7 +63,7 @@ export ATLASINFER_MODEL_DIR="$HOME/models/qwen4-35b-a3b-ninfer"
 python3.11 scripts/atlasinfer-doctor.py --model both
 
 # 一键导出自包含离线交付包（OCI tar + manifest.json + SHA256SUMS + verify-and-load.sh + 部署模板）
-./scripts/export-offline-bundle.sh --out-dir dist/atlasinfer-0.2.24-offline-sm120a
+./scripts/export-offline-bundle.sh --out-dir dist/atlasinfer-0.2.25-offline-sm120a
 
 # 采集严格脱敏的排障压缩包（零 Prompt、零令牌、零 GPU UUID、脱敏用户名）
 python3.11 scripts/atlasinfer-support-bundle.py --admin-url http://127.0.0.1:18091 --container atlasinfer-muse-glimmer -o /tmp/atlasinfer-support.tar.gz
@@ -73,6 +73,27 @@ python3.11 bench/atlas/soak_commercial.py --model-id muse-glimmer-1.5-30b-nvfp4 
 
 # 自动化发布门禁（架构守卫 + 离线契约 + 可选活体负向探测、烤机与 74 轮回归阈值）
 python3.11 scripts/atlasinfer-release-gate.py --offline-only
+```
+
+### 运行期无锁热调优与零 Prompt 负载画像（RSI Phase 1）
+
+管理端口（`127.0.0.1:18091`）内置 11 项无锁 Class A 运行期可调参数（调度批次、推测草稿上限、SpecStitch 热开关、工具环路守卫与存储写盘限速/PLE 退避阈值）与零 Prompt 匿名负载指纹，供外部调优器或运维脚本免重启热生效与闲时感知（所有写接口受 `ATLASINFER_ADMIN_TOKEN` 保护）：
+
+```bash
+# 查看当前热调优参数、基线、边界与生效代次（generation）
+curl -fsS http://127.0.0.1:18091/admin/runtime-knobs
+
+# 事务性热更新（任一越界或未知键整体拒绝返回 400，零重启实时生效）
+curl -fsS -X PATCH http://127.0.0.1:18091/admin/runtime-knobs \
+  -H "Content-Type: application/json" -H "Authorization: Bearer $ATLASINFER_ADMIN_TOKEN" \
+  -d '{"changes":{"draft_tokens_cap":4,"think_stitch_enabled":true}}'
+
+# 一键回滚全部热调优覆盖项到启动基线
+curl -fsS -X POST http://127.0.0.1:18091/admin/runtime-knobs/reset \
+  -H "Authorization: Bearer $ATLASINFER_ADMIN_TOKEN"
+
+# 读取零 Prompt 负载分布指纹、实时空闲时长（idle_seconds）与瓶颈信号
+curl -fsS http://127.0.0.1:18091/v1/rsi/workload-profile
 ```
 
 生产级常驻与观测资产位于 [deploy/systemd/](deploy/systemd/README.md)（用户级 systemd 服务模板）与 [deploy/observability/](deploy/observability/README.md)（11 条 Prometheus 告警规则 + 10 面板 Grafana Dashboard JSON）。当前认证硬件范围仅限 **单卡 NVIDIA Blackwell（RTX 5090 / RTX 5090 D 32 GB，`sm_120a`，Linux x86_64）**；其他卡代际与多卡拓扑未经实机验证。
