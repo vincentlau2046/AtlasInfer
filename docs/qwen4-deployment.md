@@ -7,11 +7,11 @@
 使用已构建镜像做离线交付时，在构建机执行以下命令，并通过可信渠道分别传递归档和校验值。归档不含模型。
 
 ```bash
-docker save -o atlasinfer-0.2.19-sm120a.tar atlasinfer:0.2.19-sm120a
-sha256sum atlasinfer-0.2.19-sm120a.tar > atlasinfer-0.2.19-sm120a.tar.sha256
+docker save -o atlasinfer-0.2.20-sm120a.tar atlasinfer:0.2.20-sm120a
+sha256sum atlasinfer-0.2.20-sm120a.tar > atlasinfer-0.2.20-sm120a.tar.sha256
 # 在目标机执行
-sha256sum -c atlasinfer-0.2.19-sm120a.tar.sha256
-docker load -i atlasinfer-0.2.19-sm120a.tar
+sha256sum -c atlasinfer-0.2.20-sm120a.tar.sha256
+docker load -i atlasinfer-0.2.20-sm120a.tar
 ```
 
 ## 模型准备
@@ -58,7 +58,7 @@ docker compose up -d --no-build
 
 | 模式 | 使用场景 | 代价 |
 |---|---|---|
-| persistent（默认） | 跨重启复用提示词，自适配主机缓存（24 GiB 容器上限 4 GiB）加磁盘恢复，默认 `rk8v4` + `quartet-cost-aware` | 写盘采用 4 MiB 分块 `sync_file_range + POSIX_FADV_DONTNEED` 零页缓存污染写入，重压下写盘延迟取决于本地 SSD 带宽 |
+| persistent（默认） | 跨重启复用提示词，自适配主机缓存（24 GiB 容器上限 4 GiB）加脱离页环异步磁盘恢复（`--disk-kv-async`），默认 `rk8v4` + `quartet-cost-aware` | 写盘采用 `1–4 MiB` 分块 `sync_file_range + POSIX_FADV_DONTNEED` 零页缓存写入，并在检测到同盘活跃 PLE 直读时自适应切换为 `1 MiB` 块三档限速（`512/256/160 MiB/s`），优雅停机刷盘封顶 ≤2 GiB |
 | desktop | 单用户低并发桌面 Coding Agent（如 Claude Code）交互加速：在 `persistent` 基础上启用 `--spec mtp --draft-tokens 4 --lookup-ngram 8 --think-stitch tool-gap-spec` | 高并发下推测验证开销高于直解，建议仅用于 1–2 路交互 |
 | memory | 无跨重启需求的低延迟业务，1 GiB 主机缓存及显存前缀树 | 不读写磁盘缓存，重启后冷启动，批形状仍受同伴请求影响 |
 | fixed | Qwen4 文本贪心解码复现检查，使用 `--qwen4-fixed-rows` 和 FP32 循环状态快照 | 不打包不同请求的预填充，逐请求执行解码，每轮仍轮转全部活跃槽。只复用完整分块边界的显存快照，关闭主机和磁盘恢复。完全并发时吞吐下降 |
@@ -75,14 +75,14 @@ fixed 限定本次单 GPU、无草稿、纯文本服务配置。每四个预填�
 
 ## 可选调度策略
 
-下列参数可单独附在 `scripts/qwen4-35b.sh` 后。四项均默认关闭，保留按可用槽位准入、同步无休眠零页缓存写盘的默认行为。
+下列参数可单独附在 `scripts/qwen4-35b.sh` 后。`--disk-kv-async` 已在 `persistent` 与 `desktop` 档位默认开启，其余三项默认关闭。
 
 | 参数 | 适用范围与成本 |
 |---|---|
 | `--prefix-recheck` | Flash-Next 系列的纯文本非草稿请求已部分命中时，在首次预填充前复查更长的可用显存前缀。新增一次查找。 |
 | `--admission-batch 2` | Flash-Next 每轮至多新接收两个请求，取值 1 到 64。保持 FIFO，可能改变批形状、输出和尾延迟。 |
-| `--disk-kv-async` | Linux ContextImageStore 需设置磁盘路径。最多一个后台驱逐写入任务，页仍计入锁页预算。逐块同步后释放已读页，完成后才发布文件；当有磁盘恢复读在途时自动在 4 MiB 块边界让路（`restore_write_overlaps == 0`）。可能竞争 SSD 带宽，恢复和退出仍可能等待。 |
-| `--disk-kv-write-mib-s N` | 仅与 `--disk-kv-async` 组合使用：限制后台写入线程速率（单位 MiB/s，`0` 为不限速），避免后台写盘抢占同期 PLE 直读 NVMe 带宽。不会拖慢同步内联驱逐。 |
+| `--disk-kv-async` | Linux ContextImageStore 脱离页环异步落盘（`persistent`/`desktop` 默认开启）。淘汰时将镜像拷贝至 ≤2 GiB 未锁页暂存环立即归还锁页（`spill_sync_count == 0`），并发恢复读自动让路（`restore_write_overlaps == 0`），同盘活跃 PLE 直读期间自动降为 `1 MiB` 块三档让步限流。 |
+| `--disk-kv-write-mib-s N` | 与 `--disk-kv-async` 组合使用：设置后台写入速率硬上限（单位 MiB/s，`0` 表示交由 PLE 自适应限流控制）。 |
 
 组合仅供显式对照，结果见[验证记录](qwen4-validation.md)。如出现抖动，关闭容器并去掉附加参数重启。
 

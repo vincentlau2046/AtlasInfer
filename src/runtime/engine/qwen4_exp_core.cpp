@@ -2340,7 +2340,8 @@ struct Qwen4ExpCore::Impl {
                     }
                 }
             } else if (anchored > live) {
-                if (slot.fed != slot.anchor && !slot.disposable &&
+                if (atlas::should_store_superseded_endpoint(slot.stitched_clean) &&
+                    slot.fed != slot.anchor && !slot.disposable &&
                     slot.anchor_path != PrefixReusePath::PrivateResponseReplay) {
                     store_image(s, slot.fed, slot.media, nullptr,
                                 slot.stitched_clean ? PrefixReusePath::PrivateTurnClosure

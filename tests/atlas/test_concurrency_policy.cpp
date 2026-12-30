@@ -63,6 +63,27 @@ void test_admission_pacing_limit() {
     CHECK(admission_pacing_limit(1U, 0U) == 1U);
 }
 
+void test_superseded_endpoint_suppression() {
+    using ninfer::runtime::atlas::is_redundant_disk_endpoint;
+    using ninfer::runtime::atlas::should_store_superseded_endpoint;
+    // Raw PrivateEndpoint superseded by anchored > live must not trigger D2H/SSD amplification.
+    CHECK(!should_store_superseded_endpoint(false));
+    // Stitched clean SpecStitch prefix must still be persisted.
+    CHECK(should_store_superseded_endpoint(true));
+
+    // Zero-hit PrivateEndpoint within 1024 tokens and >=90% covered by a persisted anchor is
+    // redundant on the NVMe disk tier.
+    CHECK(is_redundant_disk_endpoint(true, 0U, 0U, 22592U, 22528U));
+    CHECK(is_redundant_disk_endpoint(true, 0U, 0U, 56741U, 56641U));
+    // Non-endpoint (TurnClosure/SharedPrefix), hot/forked endpoints, or uncovered endpoints MUST spill.
+    CHECK(!is_redundant_disk_endpoint(false, 0U, 0U, 22592U, 22528U));
+    CHECK(!is_redundant_disk_endpoint(true, 1U, 0U, 22592U, 22528U));
+    CHECK(!is_redundant_disk_endpoint(true, 0U, 1U, 22592U, 22528U));
+    CHECK(!is_redundant_disk_endpoint(true, 0U, 0U, 22592U, 0U));
+    CHECK(!is_redundant_disk_endpoint(true, 0U, 0U, 22592U, 20000U)); // tail > 1024
+    CHECK(!is_redundant_disk_endpoint(true, 0U, 0U, 500U, 400U));     // <90% covered
+}
+
 } // namespace
 
 int main() {
@@ -70,6 +91,7 @@ int main() {
     test_short_warm_burst_packs_together();
     test_long_lead_preserves_full_packing();
     test_admission_pacing_limit();
-    std::printf("PASS: atlas_concurrency_policy_test (4 groups)\n");
+    test_superseded_endpoint_suppression();
+    std::printf("PASS: atlas_concurrency_policy_test (5 groups)\n");
     return 0;
 }

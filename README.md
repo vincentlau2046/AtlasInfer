@@ -1,6 +1,6 @@
 # AtlasInfer
 
-AtlasInfer 0.2.19 用一张 NVIDIA GPU 为本机应用和 Coding Agent 提供 OpenAI Chat Completions 与 Anthropic Messages 接口。当前统一容器镜像（`atlasinfer:0.2.19-sm120a`）验证于 **Linux x86_64、RTX 5090 D 32 GB**，支持两大 NVFP4 本地主力模型：
+AtlasInfer 0.2.20 用一张 NVIDIA GPU 为本机应用和 Coding Agent 提供 OpenAI Chat Completions 与 Anthropic Messages 接口。当前统一容器镜像（`atlasinfer:0.2.20-sm120a`）验证于 **Linux x86_64、RTX 5090 D 32 GB**，支持两大 NVFP4 本地主力模型：
 
 - **Meta Muse Glimmer 1.5 30B NVFP4**（52 层 Dense SWA/Global-NoPE + 内置 DFlash2 推测草稿器 + ViT-G/14 视觉塔，默认 64K 上下文、8 路并发、INT8 KV + 7-token DFlash2 + Quartet-GDS + 零影子页缓存 + 自适配主机缓存 + Muse ATEM `to=self` SpecStitch）
 - **Qwen4-35B-A3B NVFP4**（MoE + 40 GiB 磁盘直读 PLE 表，默认 32K 上下文、8 路并发、`rk8v4` KV + `quartet-cost-aware` + 自适配主机缓存）
@@ -17,7 +17,7 @@ cd AtlasInfer
 ./scripts/build-image.sh
 ```
 
-统一镜像标签为 `atlasinfer:0.2.19-sm120a`。模型只读挂载，缓存留在宿主机，启动脚本仅使用本地镜像。本版本未发布公共镜像或 pip 包。
+统一镜像标签为 `atlasinfer:0.2.20-sm120a`。模型只读挂载，缓存留在宿主机，启动脚本仅使用本地镜像。本版本未发布公共镜像或 pip 包。
 
 ## 启动 Meta Muse Glimmer 1.5 30B NVFP4
 
@@ -30,7 +30,7 @@ export ATLASINFER_MODEL_DIR="$HOME/models/muse-glimmer-1.5-nvfp4"
 
 提供四个本地精度-性能配置（`ATLASINFER_PROFILE`）：
 
-- `balanced`（默认）：原生 NVFP4 W4A4 + `int8` KV（显存减半、Paired INT8 校验）+ DFlash2 7-token 草稿 + 8-gram + 64K 上下文 + 8 路并发 + 持久化磁盘 KV + `quartet-cost-aware` + 自适配主机缓存（24 GiB 容器默认上限 8 GiB、保留 8 GiB 裕度）+ 多任务预填充/准入并发保护 + `--recover-invariant-failures`。
+- `balanced`（默认）：原生 NVFP4 W4A4 + `int8` KV（显存减半、Paired INT8 校验）+ DFlash2 7-token 草稿 + 8-gram + 64K 上下文 + 8 路并发 + 脱离页环异步持久化磁盘 KV（`--disk-kv-async`）+ `quartet-cost-aware` + 自适配主机缓存（24 GiB 容器默认上限 8 GiB、保留 8 GiB 裕度）+ 多任务预填充/准入并发保护 + `--recover-invariant-failures`。
 - `desktop`：在 `balanced` 基础上开启 Muse ATEM `to=self` 工具间隔思考缝合（`--think-stitch tool-gap-spec`），面向单用户桌面 Coding Agent 交互零重算提速。
 - `longctx`：`k8v4` KV + 128K 上下文 + 4 路并发，面向整仓长上下文分析。
 - `exact`：`--nvfp4-w4a16` + `bf16` KV + `--draft-gemv-order` + 32K 上下文，用于贪心数值对齐与精度回归标定。
@@ -49,7 +49,7 @@ export ATLASINFER_MODEL_DIR="$HOME/models/qwen4-35b-a3b-ninfer"
 
 启动脚本提供四个收敛配置（`ATLASINFER_PROFILE`）：
 
-- `persistent`（默认）：跨重启持久化磁盘 KV 恢复 + 自适配主机缓存（24 GiB 容器默认上限 4 GiB）+ `rk8v4` + `quartet-cost-aware`，面向多路常驻服务。
+- `persistent`（默认）：脱离页环异步磁盘 KV 恢复（`--disk-kv-async`）+ PLE 并发自适应写限流 + 自适配主机缓存（24 GiB 容器默认上限 4 GiB）+ `rk8v4` + `quartet-cost-aware`，面向多路常驻服务。
 - `desktop`：在 `persistent` 基础上开启 MTP 4-token 推测解码、8-gram 上下文草稿与工具间隔思考缝合（`--think-stitch tool-gap-spec`）。
 - `memory`：仅保留自适配主机缓存与显存前缀树，不读写磁盘缓存。
 - `fixed`：纯文本贪心解码复现模式（`--qwen4-fixed-rows` + FP32 循环状态快照）。

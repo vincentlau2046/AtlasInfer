@@ -1619,7 +1619,8 @@ struct SequenceCore<Instance>::Impl {
                     r.reuse_path = path;
                 }
             } else if (anchored > live) {
-                if (slot.fed != slot.anchor && !slot.disposable &&
+                if (atlas::should_store_superseded_endpoint(/*stitched_clean=*/false) &&
+                    slot.fed != slot.anchor && !slot.disposable &&
                     slot.anchor_path != PrefixReusePath::PrivateResponseReplay) {
                     store_image(s, slot.fed, slot.media, nullptr, PrefixReusePath::PrivateEndpoint);
                 }

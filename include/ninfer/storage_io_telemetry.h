@@ -37,6 +37,22 @@ public:
 void yield_spill_writer_for_restore_reads() noexcept;
 void record_spill_write_chunk_overlap_check() noexcept;
 
+// Adaptive background spill write profile that throttles NVMe spill bursts when
+// concurrent PLE direct reads are active on a shared SSD, while running unthrottled
+// (4 MiB chunks) when no PLE reads are active (e.g., Muse Glimmer 1.5 or shutdown).
+struct AdaptiveSpillWriteProfile {
+    std::uint64_t rate_cap_mib_s = 0;          // 0 = unthrottled
+    std::uint64_t chunk_bytes    = 4ULL << 20; // 4 MiB idle/non-PLE, 1 MiB under active PLE
+};
+
+[[nodiscard]] AdaptiveSpillWriteProfile compute_adaptive_spill_write_profile(
+    std::uint64_t configured_cap_mib_s,
+    bool ple_active_recently,
+    double recent_ple_max_ms) noexcept;
+
+[[nodiscard]] AdaptiveSpillWriteProfile current_adaptive_spill_write_profile(
+    std::uint64_t configured_cap_mib_s) noexcept;
+
 struct StorageIoTelemetry {
     std::uint64_t host_cache_budget_bytes     = 0;
     std::uint64_t ref_checkpoint_bytes        = 0;

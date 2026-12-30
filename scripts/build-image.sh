@@ -4,7 +4,7 @@ set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
-tag="atlasinfer:0.2.19-sm120a"
+tag="atlasinfer:0.2.20-sm120a"
 archs="120a"
 offline=0
 run_unit_tests=0

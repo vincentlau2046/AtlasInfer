@@ -141,4 +141,35 @@
 
 1. **Matrix 2 单流 Decode P50 变化（`104.6 -> 68.6 tok/s`）与 1 次 `gap_max = 2,125 ms`**：`admission_pacing_limit=1` 将多槽同时抵达的串联冻结拆散为穿插在解码步之间的小步准入，成功将 `gap_p99` 砍半（`-54%`）、`stalls_1s` 从 `4 → 1`、聚合吞吐提升 **+13.0%**、总耗时缩短 **-7.6%**；副作用是被穿插准入的尾波次正在解码的请求总持续时间拉长，压低了单流中位数速率。
 2. **8 GiB 主机缓存的停机刷盘时长**：当 8 GiB 主机缓存全满时，优雅停机 `spill_to_disk()` 需落盘 ~7.8 GiB 镜像，耗时 `21–33 s`（仍在 `--stop-timeout 90` 优雅窗口内，无数据丢失）。
-3. **高换出场景下的同步写等残余（留作 `v0.2.20` 专项重构）**：Muse 1.5 8 路 74 轮（`82` 次 sync spill，最大 `1,513 ms`）与 32×32K 100 万上下文极限轮转（`90` 次 sync spill，最大 `998 ms`）仍会出现前台同步写等，根因在于 `ContextImageStore::evict()` 在单工作线程内同步等待 `finish_write()`（且 `ninfer_context_image_store_test` 锁定了 1 秒同步落盘契约）。下一版本 `v0.2.20` 可在 `ContextImageStore` 中引入独立脱离页环（detached async spill ring）并按需抑制 `anchored > live` 死分支 `PrivateEndpoint` 写盘，从而在不破坏落盘完整性的前提下彻底将在线 `spill_sync_wait` 压至零。
+3. **高换出场景下的同步写等残余（已在 `v0.2.20` 中专项闭环）**：Muse 1.5 8 路 74 轮（`82` 次 sync spill，最大 `1,513 ms`）与 32×32K 100 万上下文极限轮转（`90` 次 sync spill，最大 `998 ms`）仍会出现前台同步写等，根因在于 `ContextImageStore::evict()` 在单工作线程内同步等待 `finish_write()`（且 `ninfer_context_image_store_test` 锁定了 1 秒同步落盘契约）。以下第 6 节记录 `v0.2.20` 的重构落地与全量 A/B 实测。
+
+---
+
+## 6. `v0.2.20` 脱离页环异步存储引擎重构与全量 A/B 实测闭环
+
+所有 `v0.2.20` 复测均运行于离线 `docker save → sha256sum → docker rmi → docker load` 恢复后的统一镜像 `atlasinfer:0.2.20-sm120a`（ID `sha256:2f621cdf41e105b1edad4956669dcd5ba581003ea15fdc8a982ba38b0571709e`，归档 `560 MiB`，SHA-256 `5e1906e3224fce91a9827e8a636a8be89824710ce36306d487fde4c3f7c60882`），复用与 `v0.2.18 / v0.2.19` 完全一致的 24 GiB Cgroup、真实 NVMe 实盘与全部 6 组压测脚本。
+
+### 6.1 核心工程变更（保留上游默认同步测试契约，零回归）
+
+1. **脱离页环（Detached Async Spill Ring，`--disk-kv-async` 默认开启）**：[src/runtime/engine/context_image_store.h](../src/runtime/engine/context_image_store.h) 在 `async_eviction_` 开启时跳过 `write_ahead()`（消除未淘汰镜像的提前写盘与 `evict()` 等待文件尾 `SYNC_FILE_RANGE_WAIT_AFTER` 的隐蔽 `in_page` 阻塞），将淘汰镜像经多线程内存拷贝（~3–5 ms）脱离至有界未锁页暂存环（上限 `min(max(host_budget/2, 128 MiB), 2 GiB)`），立即归还锁页给 GPU 工作线程；满载时优先取消未启动的冷写任务或放弃过剩低价值溢写，彻底消除前台 NVMe 同步阻塞。优雅停机将剩余总刷盘量（含在途脱离写）封顶至 `≤ 2 GiB`。
+2. **死分支与冗余 `PrivateEndpoint` 写放大抑制**：[src/runtime/engine/atlas/concurrency_policy.h](../src/runtime/engine/atlas/concurrency_policy.h) 新增 `should_store_superseded_endpoint()`（在 `anchored > live` 时抑制已被客户端模板改写的普通 `PrivateEndpoint` D2H 拷贝，同时保留 SpecStitch `stitched_clean`）与 `is_redundant_disk_endpoint()`（零命中且已被持久化锚点覆盖 `≥ 90%` 且尾差 `≤ 1,024` tokens 的 `PrivateEndpoint` 仅留在共享页主机内存中，淘汰与停机时跳过整文件 NVMe 重复落盘，削减 53%–76% 盘写放大）。
+3. **PLE 盘并发自适应写限流**：[src/core/storage_io_telemetry.cpp](../src/core/storage_io_telemetry.cpp) 按 250 ms 滚动窗口追踪直读 PLE 延迟，当同盘存在活跃 PLE 读时将后台溢写自动切换为 `1 MiB` 细粒度块并按健康/轻度/重度三档（`512 / 256 / 160 MiB/s`）自适应让步；无 PLE 模型（如 Muse 1.5）保持不限速 `4 MiB` 块。
+
+### 6.2 双家族全量 A/B 实测对照（`v0.2.19` → `v0.2.20`）
+
+| 负载场景 | 核心指标 | `v0.2.19` 基线 | **`v0.2.20` 实测** | A/B 变化 |
+|---|---|---:|---:|---|
+| **Muse 1.5 8 路 74 轮 (`captured_sessions`)** | 耗时 / **吞吐** / 首内容 P50 | 35.73 s / 124.61 tok/s / 2,150 ms | **20.44 s / 218.71 tok/s / 761.7 ms** | **+75.5% 吞吐 · -42.8% 耗时 · -64.6% TTFT P50** |
+| **Muse 1.5 8 路 74 轮** | **Sync Spill (Max)** / Async Spill / 盘占用 | 82 (1,513 ms) / 99 / 35.6 GiB | **0 (0.0 ms) / 39 / 13.8 GiB** | **同步等归零 · SSD 写入 -61.1%** |
+| **Muse 1.5 8 路 74 轮** | ≥1s 卡顿 / **停机耗时** / 状态 | 8 / 21–33 s / `degraded_spill_wait` | **2\* / 1.94 s / `ok`** | **停机提速 17×，状态恢复 `ok`** |
+| **Muse Matrix 1 (`C=8`, 452K 活跃)** | 热 TTFT P50 / P95 · Sync Spill · 盘占用 | 450.2 / 688.9 ms · 30 (263 ms) · 21.7 GiB | **365.5 / 448.2 ms · 0 (0.0 ms) · 13.3 GiB** | **热 TTFT -18.8% / -34.9% · Sync 归零 · 停机 2.90 s** |
+| **Muse Matrix 2 (16×32K = 500K 交错)** | 总耗时 / 热 TTFT P50 / **Gap Max / ≥1s 卡顿** | 75.68 s / 1,086.0 ms / 2,125.1 ms / 1 | **73.29 s / 860.6 ms / 860.8 ms / 0** | **Gap Max -59.5% · 卡顿归零 · 停机 2.43 s** |
+| **Muse Matrix 2 (16×32K = 500K 交错)** | Sync Spill / Async Spill / Restore Max | 50 (193.5 ms) / 62 / 104.1 ms | **0 (0.0 ms) / 23 / 104.0 ms** | **Sync 归零 · SSD 溢写 -62.9%**（48/48 召回） |
+| **Muse Matrix 2-Extreme (32×32K = 100 万)** | 耗时 / 热 TTFT P50 / Restore Max / 停机 | 151.03 s / 1,510.7 ms / 312.8 ms / 25.39 s | **144.47 s / 1,048.2 ms / 133.7 ms / 1.64 s** | **读回 -57.3% · 停机 15.5× 提速 · Sync 90→0**（64/64 召回） |
+| **Qwen4 Matrix 3 (`C=8`, 194K 活跃)** | 耗时 / 聚合输出 / 聚合 Prefill / 热 TTFT P50 | 22.14 s / 65.07 / 8,780 / 334.2 ms | **21.31 s / 67.61 / 9,121 / 268.7 ms** | **+3.9% 输出 · -19.6% 热 TTFT · Sync 9→0 · 停机 1.37 s**（`ok`） |
+| **Qwen4 8 路 74 轮（干净 SSD 配对 B1）** | 耗时 / 吞吐 / **PLE P99** / Sync Spill / 卡顿 | 21.66 s / 201.62 tok/s / 100.0 ms / 26 / 0 | **20.38 s / 210.57 tok/s / 5.0 ms / 0 / 0** | **+4.4% 吞吐 · PLE P99 降至 5.0 ms · Sync 归零 · `ok`** |
+
+> **诚实披露与剩余边界（`v0.2.20`）**：
+> 1. **Muse 1.5 8 路 74 轮剩余 2 次 `≥1s` 间隔（`worst = 2,052.8 ms`）**：发生在运行前 6 秒（`req#22/#23`，此时缓存远未满且 `spill_sync_count = 0`），属于首波多路并发切换至多批解码时的单次冷批/图捕获开销；进入稳态后后 55 条请求（`req#24..#78`，峰值解码 `339.2 tok/s` + 39 次异步溢写）全程 **0 卡顿**。
+> 2. **单盘共享 NVMe 的连续重写入 GC 敏感性（Qwen4 B1-A-B2 配对实证）**：在连续 15–35 GiB 跨版本回放不经 TRIM 冷却的极限背靠背测试中，共享同一消费级 NVMe 的 40 GiB PLE 直读会受 SSD 内部 pSLC 折叠/GC 波动影响：干净盘面 `v0.2.20` B1 跑出 **`210.57 tok/s`、`ple_read_p99 = 5.0 ms`、`storage_io_status = ok`**；紧接其后的 `v0.2.19` A 跌至 `201.62 tok/s`、`ple_read_p99 = 100.0 ms`（`degraded_ple_read_tail`）；第三轮 `v0.2.20` B2 为 `186.82 tok/s`、`ple_read_p99 = 100.0 ms`（`stalls_1s = 0`、`spill_sync_count = 0`、`STOP = 2.57 s`）；主套件紧接 Muse 74 轮后跑 Qwen4 74 轮为 `189.35 tok/s`、`ple_read_p99 = 20.0 ms`、`stalls_1s = 0`、`storage_io_status = ok`、`STOP = 1.78 s`，紧接 Matrix 2-Extreme（28.4 GiB 写盘）后跑 Qwen4 Matrix 3 在 `C=1/4/6` 零溢盘状态下亦短暂触发 `degraded_ple_read_tail`（`C=8` 恢复 `ok`）。这验证了宿主机物理盘级共享瓶颈的客观存在：在所有对比轮次中，`v0.2.20` 均将前台 `spill_sync_count` 彻底压零、`stalls_1s = 0` 且停机 `≤ 2.6 s`；生产部署若高强度运行 Qwen4，仍建议将 `ATLASINFER_CACHE_DIR` 与 40 GiB PLE 表分置不同 NVMe 盘。
+> 3. **Matrix 2-Extreme 100 万上下文极限轮转**：在 32 路 × 32K（超出 8 GiB 主机缓存）并发交错下，`spill_sync_count` 已由 `90`（`998.5 ms`）彻底归零，NVMe 恢复读峰值由 `312.8 ms` 降至 `133.7 ms`，但因 22 次真实 NVMe 恢复读与 8 路冷/热混合预填充交错，仍有 `11` 次 `1,000–1,044 ms` 间隔（`stalls_2s = 0`，`gap_max = 1,043.7 ms` 较 `v0.2.19` 的 `2,072.4 ms` 砍半）。

@@ -3,7 +3,7 @@
 # and host loopback-only dual-port bindings (127.0.0.1:18090 -> :8080, 127.0.0.1:18091 -> :8081).
 services:
   atlasinfer:
-    image: ${ATLASINFER_IMAGE:-atlasinfer:0.2.19-sm120a}
+    image: ${ATLASINFER_IMAGE:-atlasinfer:0.2.20-sm120a}
     build:
       context: .
       args:
@@ -62,6 +62,7 @@ services:
       - --disk-kv-path
       - /cache/spill
       - --disk-kv-restore
+      - --disk-kv-async
     logging:
       driver: json-file
       options:

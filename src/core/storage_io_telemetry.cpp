@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <limits>
 
@@ -34,8 +35,24 @@ constexpr std::size_t kDecodeBatchMaxRows      = 256;
 constexpr double      kPleTailDegradedMs       = 25.0;
 constexpr double      kSpillWaitDegradedMs     = 500.0;
 constexpr std::uint64_t kPleTailMinBatches     = 8;
+constexpr std::uint64_t kPleActiveWindowNs      = 250ULL * 1000ULL * 1000ULL; // 250 ms
+constexpr double        kPleElevatedThrottleMs  = 8.0;
+constexpr double        kPleSevereThrottleMs    = 20.0;
+constexpr std::uint64_t kPleHealthySpillCapMiBs = 512ULL;
+constexpr std::uint64_t kPleElevatedSpillCapMiBs = 256ULL;
+constexpr std::uint64_t kPleSevereSpillCapMiBs  = 160ULL;
+constexpr std::uint64_t kDefaultSpillChunkBytes = 4ULL << 20;
+constexpr std::uint64_t kPleSpillChunkBytes     = 1ULL << 20;
 
 std::atomic<std::uint32_t> g_active_restore_reads{0};
+std::atomic<std::uint64_t> g_last_ple_read_steady_ns{0};
+std::atomic<std::uint64_t> g_recent_ple_window_start_ns{0};
+std::atomic<std::uint64_t> g_recent_ple_max_ns{0};
+
+std::uint64_t steady_now_ns() noexcept {
+    return static_cast<std::uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+}
 
 std::atomic<std::uint64_t> g_host_cache_budget_bytes{0};
 std::atomic<std::uint64_t> g_ref_checkpoint_bytes{0};
@@ -149,6 +166,40 @@ void record_spill_write_chunk_overlap_check() noexcept {
     }
 }
 
+AdaptiveSpillWriteProfile compute_adaptive_spill_write_profile(
+    std::uint64_t configured_cap_mib_s,
+    bool ple_active_recently,
+    double recent_ple_max_ms) noexcept {
+    AdaptiveSpillWriteProfile out;
+    out.rate_cap_mib_s = configured_cap_mib_s;
+    out.chunk_bytes    = kDefaultSpillChunkBytes;
+    if (!ple_active_recently) { return out; }
+    std::uint64_t adaptive_cap = kPleHealthySpillCapMiBs;
+    if (recent_ple_max_ms >= kPleSevereThrottleMs) {
+        adaptive_cap = kPleSevereSpillCapMiBs;
+    } else if (recent_ple_max_ms >= kPleElevatedThrottleMs) {
+        adaptive_cap = kPleElevatedSpillCapMiBs;
+    }
+    out.rate_cap_mib_s =
+        configured_cap_mib_s > 0 ? std::min(configured_cap_mib_s, adaptive_cap) : adaptive_cap;
+    out.chunk_bytes = kPleSpillChunkBytes;
+    return out;
+}
+
+AdaptiveSpillWriteProfile current_adaptive_spill_write_profile(
+    std::uint64_t configured_cap_mib_s) noexcept {
+    const std::uint64_t last_ns = g_last_ple_read_steady_ns.load(std::memory_order_relaxed);
+    if (last_ns == 0) {
+        return compute_adaptive_spill_write_profile(configured_cap_mib_s, false, 0.0);
+    }
+    const std::uint64_t now_ns = steady_now_ns();
+    const bool active          = now_ns >= last_ns && (now_ns - last_ns) <= kPleActiveWindowNs;
+    const double recent_ms =
+        active ? static_cast<double>(g_recent_ple_max_ns.load(std::memory_order_relaxed)) / 1e6
+               : 0.0;
+    return compute_adaptive_spill_write_profile(configured_cap_mib_s, active, recent_ms);
+}
+
 void record_storage_host_cache_config(std::uint64_t host_budget_bytes,
                                       std::uint64_t ref_checkpoint_bytes) noexcept {
     g_host_cache_budget_bytes.store(host_budget_bytes, std::memory_order_relaxed);
@@ -156,6 +207,19 @@ void record_storage_host_cache_config(std::uint64_t host_budget_bytes,
 }
 
 void record_ple_direct_read_ns(std::uint64_t latency_ns, std::size_t row_count) noexcept {
+    const std::uint64_t now_ns = steady_now_ns();
+    g_last_ple_read_steady_ns.store(now_ns, std::memory_order_relaxed);
+    std::uint64_t win_start = g_recent_ple_window_start_ns.load(std::memory_order_relaxed);
+    if (win_start == 0 || now_ns < win_start || (now_ns - win_start) > kPleActiveWindowNs) {
+        if (g_recent_ple_window_start_ns.compare_exchange_strong(
+                win_start, now_ns, std::memory_order_relaxed)) {
+            g_recent_ple_max_ns.store(latency_ns, std::memory_order_relaxed);
+        } else {
+            atomic_max_u64(g_recent_ple_max_ns, latency_ns);
+        }
+    } else {
+        atomic_max_u64(g_recent_ple_max_ns, latency_ns);
+    }
     g_ple_read_batches.fetch_add(1, std::memory_order_relaxed);
     if (row_count <= kDecodeBatchMaxRows) {
         g_ple_decode_read_batches.fetch_add(1, std::memory_order_relaxed);
@@ -232,6 +296,9 @@ StorageIoTelemetry snapshot_storage_io_telemetry() noexcept {
 }
 
 void reset_storage_io_telemetry() noexcept {
+    g_last_ple_read_steady_ns.store(0, std::memory_order_relaxed);
+    g_recent_ple_window_start_ns.store(0, std::memory_order_relaxed);
+    g_recent_ple_max_ns.store(0, std::memory_order_relaxed);
     g_ple_read_batches.store(0, std::memory_order_relaxed);
     g_ple_decode_read_batches.store(0, std::memory_order_relaxed);
     g_ple_read_max_ns.store(0, std::memory_order_relaxed);

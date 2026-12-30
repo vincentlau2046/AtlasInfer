@@ -103,11 +103,16 @@ def check_atlas_extension_parity() -> list[str]:
             violations.append(f"[G3] {core_rel} missing include for atlas/concurrency_policy.h")
         if "atlas::admission_pacing_limit(" not in txt:
             violations.append(f"[G3] {core_rel} does not call atlas::admission_pacing_limit()")
+        if "atlas::should_store_superseded_endpoint(" not in txt:
+            violations.append(f"[G3] {core_rel} does not call atlas::should_store_superseded_endpoint()")
         if "options.tier_planner" not in txt:
             violations.append(f"[G3] {core_rel} does not wire Quartet-GDS options.tier_planner")
     sc_txt = (ROOT / "src/runtime/engine/sequence_core.cpp").read_text(errors="ignore")
     if "atlas::allow_prefill_peer_pack(" not in sc_txt:
         violations.append("[G3] sequence_core.cpp does not call atlas::allow_prefill_peer_pack()")
+    cis_txt = (ROOT / "src/runtime/engine/context_image_store.h").read_text(errors="ignore")
+    if "current_adaptive_spill_write_profile(" not in cis_txt:
+        violations.append("[G3] context_image_store.h does not call current_adaptive_spill_write_profile()")
     return violations
 
 

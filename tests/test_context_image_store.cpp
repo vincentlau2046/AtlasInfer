@@ -1007,6 +1007,58 @@ void check_background_spill(const std::filesystem::path& root) {
         check(!loads(store, a, 100, 1) && store.disk_used() == 0 && loads(store, b, 200, 2),
               "failure unblocks the producer without exposing an incomplete image");
     }
+    {
+        // Detached Async Spill Ring: evicting a slow-written image copies to transient staging
+        // and returns pinned pages immediately (<0.5s) instead of blocking 1s on SlowFile.
+        const auto detached_dir = root / "async-detached-slow";
+        std::filesystem::create_directories(detached_dir);
+        std::filesystem::path a_name;
+        {
+            Store probe;
+            configure(probe, 6, root / "async-detached-name", false);
+            (void)probe.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 21));
+            (void)probe.spill_to_disk();
+            a_name = probe.images().front().file.filename();
+        }
+        SlowFile slow_a(detached_dir / a_name, 8.0 * double(1U << 20)); // ~3 s write
+        ninfer::reset_storage_io_telemetry();
+        Store store;
+        configure(store, 6, detached_dir, true, "async-detached", true);
+        (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 21));
+        const auto t0 = std::chrono::steady_clock::now();
+        (void)store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(), save(200, 22));
+        const double evict_s =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        const auto tel = ninfer::snapshot_storage_io_telemetry();
+        check(evict_s < 0.5 && tel.spill_sync_count == 0,
+              "detached async eviction must reclaim pinned pages without blocking on slow NVMe");
+        check(store.host_pinned() <= 6 * kPage,
+              "detached async eviction must not exceed pinned host budget");
+        store.settle_writes();
+        check(store.detached_used() == 0, "settle_writes drains detached staging memory to zero");
+    }
+    {
+        // Redundant zero-hit PrivateEndpoint covered >=90% (within 1024 tokens) by a TurnClosure
+        // sibling must stay in RAM while resident but skip duplicate NVMe disk spill on eviction.
+        const auto dedup_dir = root / "async-endpoint-dedup";
+        const auto anchor_toks = prompt(1000, 77);
+        auto endpoint_toks     = anchor_toks;
+        for (int i = 0; i < 32; ++i) { endpoint_toks.push_back(TokenId(9000 + i)); }
+        const auto other_toks = prompt(900, 555);
+        Store store;
+        configure(store, 8, dedup_dir, true, "async-dedup", true);
+        (void)store.put(anchor_toks, {}, PrefixReusePath::PrivateTurnClosure, 1000, own(),
+                        save(1000, 31));
+        (void)store.put(endpoint_toks, {}, PrefixReusePath::PrivateEndpoint, 1032, own(),
+                        save(1032, 32));
+        // Evict oldest/coldest via another image; endpoint_toks is redundant with anchor_toks.
+        (void)store.put(other_toks, {}, PrefixReusePath::PrivateTurnClosure, 900, own(),
+                        save(900, 33), ImageAdmission::Required);
+        (void)store.spill_to_disk();
+        check(on_disk(dedup_dir) == 2 && loads(store, anchor_toks, 1000, 31) &&
+                  loads(store, other_toks, 900, 33),
+              "redundant zero-hit PrivateEndpoint skips duplicate NVMe write while anchors persist");
+    }
 }
 #endif
 

@@ -63,6 +63,7 @@ class Release(unittest.TestCase):
                     self.assertEqual(args[args.index("--tier-planner") + 1], "quartet-cost-aware")
                     self.assertEqual("--disk-kv-path" in args, profile in ("persistent", "desktop"))
                     self.assertEqual("--disk-kv-restore" in args, profile in ("persistent", "desktop"))
+                    self.assertEqual("--disk-kv-async" in args, profile in ("persistent", "desktop"))
                     self.assertEqual("--qwen4-fixed-rows" in args, profile == "fixed")
                     if profile == "desktop":
                         self.assertEqual(args[args.index("--spec") + 1], "mtp")
@@ -136,21 +137,25 @@ class Release(unittest.TestCase):
                         self.assertEqual(args[args.index("--max-concurrency") + 1], "8")
                         self.assertNotIn("--think-stitch", args)
                         self.assertIn("--disk-kv-restore", args)
+                        self.assertIn("--disk-kv-async", args)
                     elif profile == "desktop":
                         self.assertEqual(args[args.index("--kv-dtype") + 1], "int8")
                         self.assertEqual(args[args.index("--think-stitch") + 1], "tool-gap-spec")
                         self.assertIn("--disk-kv-restore", args)
+                        self.assertIn("--disk-kv-async", args)
                     elif profile == "longctx":
                         self.assertEqual(args[args.index("--kv-dtype") + 1], "k8v4")
                         self.assertEqual(args[args.index("--max-context") + 1], "131072")
                         self.assertEqual(args[args.index("--max-concurrency") + 1], "4")
                         self.assertIn("--disk-kv-restore", args)
+                        self.assertIn("--disk-kv-async", args)
                     elif profile == "exact":
                         self.assertEqual(args[args.index("--kv-dtype") + 1], "bf16")
                         self.assertEqual(args[args.index("--max-concurrency") + 1], "1")
                         self.assertIn("--nvfp4-w4a16", args)
                         self.assertIn("--draft-gemv-order", args)
                         self.assertNotIn("--disk-kv-restore", args)
+                        self.assertNotIn("--disk-kv-async", args)
             vis_env = dict(env, ATLASINFER_PROFILE="balanced", ATLASINFER_VISION="1",
                            ATLASINFER_VISION_RESIDENCY="resident")
             vis_proc = subprocess.run(["bash", ROOT / "scripts/muse-glimmer-1.5.sh"], env=vis_env,

@@ -2,7 +2,7 @@
 # Foreground OCI launcher for Meta Muse Glimmer 1.5 30B NVFP4 on a single Blackwell GPU.
 # Docker owns shutdown, with a grace period for flushing context images.
 set -euo pipefail
-image=${ATLASINFER_IMAGE:-atlasinfer:0.2.19-sm120a}
+image=${ATLASINFER_IMAGE:-atlasinfer:0.2.20-sm120a}
 models=${ATLASINFER_MODEL_DIR:-$HOME/models/muse-glimmer-1.5-nvfp4}
 cache=${ATLASINFER_CACHE_DIR:-$HOME/.cache/atlasinfer/muse-glimmer-1.5}
 gpu=${ATLASINFER_GPU_ID:-0}
@@ -61,19 +61,19 @@ case "${ATLASINFER_PROFILE:-balanced}" in
     kv_dtype=${ATLASINFER_KV_DTYPE:-int8}
     profile_args=(--kv-dtype "$kv_dtype" --spec dflash2 --draft-tokens 7 --lookup-ngram 8
                   --max-context 65536 --max-concurrency 8
-                  "${host_cache_args[@]}" --disk-kv-path /cache/spill --disk-kv-restore)
+                  "${host_cache_args[@]}" --disk-kv-path /cache/spill --disk-kv-restore --disk-kv-async)
     ;;
   desktop)
     kv_dtype=${ATLASINFER_KV_DTYPE:-int8}
     profile_args=(--kv-dtype "$kv_dtype" --spec dflash2 --draft-tokens 7 --lookup-ngram 8
                   --think-stitch tool-gap-spec --max-context 65536 --max-concurrency 8
-                  "${host_cache_args[@]}" --disk-kv-path /cache/spill --disk-kv-restore)
+                  "${host_cache_args[@]}" --disk-kv-path /cache/spill --disk-kv-restore --disk-kv-async)
     ;;
   longctx)
     kv_dtype=${ATLASINFER_KV_DTYPE:-k8v4}
     profile_args=(--kv-dtype "$kv_dtype" --spec dflash2 --draft-tokens 7 --lookup-ngram 8
                   --max-context 131072 --max-concurrency 4
-                  "${host_cache_args[@]}" --disk-kv-path /cache/spill --disk-kv-restore)
+                  "${host_cache_args[@]}" --disk-kv-path /cache/spill --disk-kv-restore --disk-kv-async)
     ;;
   exact)
     kv_dtype=${ATLASINFER_KV_DTYPE:-bf16}

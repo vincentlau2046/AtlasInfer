@@ -36,6 +36,7 @@
 #include "ninfer/request.h"
 #include "ninfer/storage_io_telemetry.h"
 #include "ninfer/tier_planner_policy.h"
+#include "runtime/engine/atlas/concurrency_policy.h"
 #include "runtime/engine/diagnostics.h"
 #include "runtime/prefix_cache/tap_planner.h"
 
@@ -465,11 +466,14 @@ public:
     struct FileWrite {
         std::vector<std::uint8_t> fields; // the record up to the image's bytes
         std::vector<const std::byte*> pages;
+        std::vector<std::byte> staging; // detached unpinned copy when evicted asynchronously
         std::filesystem::path path;
         std::uint64_t bytes = 0; // the image's
         std::uint64_t size  = 0; // the record's, part of disk_used_ from the start
         std::atomic<std::uint64_t> done{0};
         std::atomic<bool> cancelled{false};
+        std::atomic<bool> finished{false};
+        std::atomic<bool> succeeded{false};
         // The writer's thread's alone.
         std::ofstream out;
 #if defined(__linux__)
@@ -478,8 +482,11 @@ public:
         std::uint64_t rate_cap_mib_s = 0;
 #endif
         double spent = 0; // seconds
+        // Worker-thread-only accounting for detached async spill ring.
+        bool detached = false;
         // Under Writer::mutex.
         bool begun   = false;
+        bool in_page = false;
         bool over    = false;
         bool written = false;
     };
@@ -516,7 +523,13 @@ public:
         copy_refused_      = options.copy_refused;
         stable_bytes_      = options.stable_bytes;
         tier_planner_      = options.tier_planner;
+        async_eviction_    = options.async_eviction;
         async_write_mib_s_ = options.async_write_mib_s;
+        if (async_eviction_ && host_budget_ > 0) {
+            detached_budget_ = std::min<std::uint64_t>(
+                std::max<std::uint64_t>(host_budget_ / 2, std::uint64_t(128) << 20),
+                std::uint64_t(2) << 30);
+        }
         if (host_budget_ == 0 || options.disk_dir.empty()) { return; }
         disk_dir_     = options.disk_dir;
         disk_budget_  = options.disk_budget;
@@ -660,11 +673,17 @@ public:
     [[nodiscard]] std::pair<std::size_t, std::uint32_t> best(Length&& length) const {
         std::pair<std::size_t, std::uint32_t> out{0, 0};
         for (std::size_t i = 0; i < images_.size(); ++i) {
-            if (images_[i].pages.empty() &&
-                (!disk_restore_ || page_rounded(images_[i].bytes) > host_budget_)) {
-                continue;
+            const Image& img = images_[i];
+            if (img.pages.empty()) {
+                if (!disk_restore_ || page_rounded(img.bytes) > host_budget_) { continue; }
+                if (img.file.empty()) {
+                    if (!img.write || (img.write->finished.load(std::memory_order_acquire) &&
+                                       !img.write->succeeded.load(std::memory_order_relaxed))) {
+                        continue;
+                    }
+                }
             }
-            const std::uint32_t served = length(images_[i]);
+            const std::uint32_t served = length(img);
             if (served > out.second) { out = {i, served}; }
         }
         return out;
@@ -700,6 +719,7 @@ public:
                                      ImageAdmission admission = ImageAdmission::BestEffort,
                                      const ContextImageIdentity& identity = {}) {
         if (!enabled()) { return std::nullopt; }
+        collect_detached();
         if (const auto known = index(tokens, media, identity)) {
             images_[*known].last_used = ++clock_;
             return std::nullopt;
@@ -765,8 +785,17 @@ public:
     std::optional<std::uint64_t> load(std::span<const TokenId> tokens,
                                       std::span<const ContextMediaMark> media, Lineage& lineage,
                                       Load&& load, const ContextImageIdentity& identity = {}) {
+        collect_detached();
         auto at = index(tokens, media, identity);
         if (!at) { return std::nullopt; }
+        if (images_[*at].pages.empty() && images_[*at].file.empty() && images_[*at].write) {
+            if (!finish_write(images_[*at])) {
+                drop_dead();
+                return std::nullopt;
+            }
+            at = index(tokens, media, identity);
+            if (!at) { return std::nullopt; }
+        }
         const bool from_disk = images_[*at].pages.empty();
         if (from_disk) {
             const auto guard = protect(*at);
@@ -814,6 +843,7 @@ public:
     // Drops the images `drop(image)` names, and their files where the tier is written.
     template <class Drop>
     void drop_if(Drop&& drop) {
+        collect_detached();
         for (std::size_t i = images_.size(); i-- > 0;) {
             Image& image = images_[i];
             if (!drop(static_cast<const Image&>(image))) { continue; }
@@ -826,10 +856,12 @@ public:
 
     [[nodiscard]] bool writes_to_disk() const noexcept { return disk_write_; }
     [[nodiscard]] bool has_disk_tier() const noexcept { return !disk_dir_.empty(); }
+    [[nodiscard]] std::uint64_t detached_used() const noexcept { return detached_used_; }
 
     // Waits for the files being written.
     void settle_writes() {
         for (Image& image : images_) { finish_write(image); }
+        drop_dead();
     }
 
     struct Spill {
@@ -842,22 +874,46 @@ public:
     Spill spill_to_disk() {
         Spill result;
         if (!disk_write_) { return result; }
+        collect_detached();
+        // Cap clean-shutdown flush so large 8+ GiB host caches shut down cleanly in <=10 s
+        // without exhausting SSD pSLC cache. In async mode, cap total remaining shutdown I/O
+        // (pending detached + new host-only) to <=2 GiB (~6-8 hottest sessions) and skip
+        // redundant zero-hit PrivateEndpoint duplicates covered by a persisted anchor.
+        const std::uint64_t async_io_cap = std::uint64_t(2) << 30;
+        const std::uint64_t shutdown_cap =
+            std::min<std::uint64_t>(host_budget_, async_eviction_ ? async_io_cap
+                                                                  : (std::uint64_t(4) << 30));
+        if (async_eviction_ && detached_used_ > async_io_cap / 2) {
+            while (detached_used_ > async_io_cap / 2 &&
+                   evict_coldest_unstarted_detached(/*prune=*/false)) {}
+        }
+        const std::uint64_t pending_detached = detached_used_;
         settle_writes();
         std::vector<std::size_t> order;
         for (std::size_t i = 0; i < images_.size(); ++i) {
-            if (!images_[i].pages.empty() && images_[i].file.empty()) { order.push_back(i); }
+            if (!images_[i].pages.empty() && images_[i].file.empty()) {
+                if (async_eviction_ && is_redundant_disk_spill(images_[i])) {
+                    ++result.limited;
+                    continue;
+                }
+                order.push_back(i);
+            }
         }
         std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
             return colder(images_[b], images_[a]);
         });
+        const std::uint64_t remaining_io =
+            pending_detached < async_io_cap ? (async_io_cap - pending_detached) : std::uint64_t(0);
+        const std::uint64_t new_cap =
+            async_eviction_ ? std::min<std::uint64_t>(shutdown_cap, remaining_io) : shutdown_cap;
         std::uint64_t apart = 0;
         const auto past     = std::ranges::find_if(order, [&](std::size_t i) {
             apart += page_rounded(images_[i].bytes);
-            return apart > host_budget_;
+            return apart > new_cap;
         });
-        // Each file needs a full copy of any shared pages. Keep as many images as the host
+        // Each file needs a full copy of any shared pages. Keep as many images as the shutdown
         // budget would hold apart.
-        result.limited = static_cast<std::uint32_t>(order.end() - past);
+        result.limited += static_cast<std::uint32_t>(order.end() - past);
         order.erase(past, order.end());
         std::ranges::reverse(order);
         if (sync_) { sync_(); }
@@ -883,8 +939,17 @@ public:
     // thread.
     SnapshotBytes record(std::span<const TokenId> tokens, std::span<const ContextMediaMark> media,
                          const ContextImageIdentity& identity = {}) {
+        collect_detached();
         auto at = index(tokens, media, identity);
         if (!at) { throw std::invalid_argument("the host cache cannot hold the session"); }
+        if (images_[*at].pages.empty() && images_[*at].file.empty() && images_[*at].write) {
+            if (!finish_write(images_[*at])) {
+                drop_dead();
+                throw std::invalid_argument("the session's image file is unreadable");
+            }
+            at = index(tokens, media, identity);
+            if (!at) { throw std::invalid_argument("the host cache cannot hold the session"); }
+        }
         const auto guard = protect(*at);
         if (images_[*at].pages.empty() &&
             (!make_room(page_rounded(images_[*at].bytes)) ||
@@ -1487,30 +1552,216 @@ private:
         return order;
     }
 
-    // Takes images out of host memory. With a disk tier each keeps its file, which write_ahead()
-    // has usually written. One whose file is not ready is waited for a second, or a second a GiB,
-    // which a write into the system's file cache keeps to; past that the drive holds the write
-    // back, and the image goes without a file rather than hold the worker.
-    void evict(const std::vector<std::size_t>& order) {
-        std::uint64_t left = 0;
-        for (const std::size_t i : order) {
-            if (disk_write_ && images_[i].file.empty()) { left += record_bytes(images_[i]); }
+    // Harvests completed detached async spill writes without blocking the engine worker.
+    void collect_detached(bool prune = true) {
+        if (detached_used_ == 0) { return; }
+        bool any = false;
+        for (Image& image : images_) {
+            if (image.write && image.write->detached &&
+                image.write->finished.load(std::memory_order_acquire)) {
+                finish_write(image);
+                any = true;
+            }
         }
-        const std::chrono::duration<double> wait(std::max(1.0, double(left) / double(1U << 30)));
-        const auto deadline = Clock::now() + std::chrono::duration_cast<Clock::duration>(wait);
-        begin_writes(order, wait.count());
-        hurry(order);
-        for (const std::size_t i : order) {
-            finish_write(images_[i], deadline);
-            give_back(images_[i]);
+        if (any && prune) { drop_dead(); }
+    }
+
+    // Cancels the coldest unstarted detached spill write in `writer_->queue` to reclaim staging
+    // ring bytes immediately without blocking the engine worker on NVMe I/O.
+    bool evict_coldest_unstarted_detached(bool prune = true) {
+        if (!writer_ || detached_used_ == 0) { return false; }
+        std::optional<std::size_t> victim_idx;
+        {
+            std::lock_guard lock(writer_->mutex);
+            for (std::size_t i = 0; i < images_.size(); ++i) {
+                const Image& img = images_[i];
+                if (!img.write || !img.write->detached || img.write->begun || img.write->over) {
+                    continue;
+                }
+                if (!victim_idx || colder(img, images_[*victim_idx])) { victim_idx = i; }
+            }
+            if (!victim_idx) { return false; }
+            Image& victim = images_[*victim_idx];
+            auto& queue   = writer_->queue;
+            const auto at = std::ranges::find(queue, victim.write);
+            if (at != queue.end()) { queue.erase(at); }
+            victim.write->cancelled = true;
+            victim.write->over      = true;
+            victim.write->finished.store(true, std::memory_order_release);
+        }
+        Image& victim = images_[*victim_idx];
+        detached_used_ -= std::min(detached_used_, victim.write->bytes);
+        disk_used_ -= std::min(disk_used_, victim.write->size);
+        victim.write->staging.clear();
+        victim.write->staging.shrink_to_fit();
+        victim.write->detached = false;
+        victim.write.reset();
+        if (prune) { drop_dead(); }
+        return true;
+    }
+
+    // Returns whether an evicted zero-hit PrivateEndpoint already has a live/persisted
+    // non-endpoint sibling prefix covering >=90% and within 1024 tokens.
+    [[nodiscard]] bool is_redundant_disk_spill(const Image& image) const {
+        if (image.path != PrefixReusePath::PrivateEndpoint || heat(image) != 0 ||
+            forks(image) != 0) {
+            return false;
+        }
+        const auto id = identity_of(image.header);
+        std::size_t best_covered = 0;
+        for (const Image& other : images_) {
+            if (&other == &image || other.path == PrefixReusePath::PrivateEndpoint) { continue; }
+            if (other.pages.empty() && other.file.empty() && !other.write) { continue; }
+            if (other.tokens.size() > image.tokens.size() ||
+                other.tokens.size() <= best_covered) {
+                continue;
+            }
+            if (image.tokens.size() - other.tokens.size() > 1024U) { continue; }
+            if (identity_of(other.header) != id) { continue; }
+            if (other.media.size() > image.media.size() ||
+                !std::equal(other.media.begin(), other.media.end(), image.media.begin())) {
+                continue;
+            }
+            if (std::equal(other.tokens.begin(), other.tokens.end(), image.tokens.begin())) {
+                best_covered = other.tokens.size();
+            }
+        }
+        return atlas::is_redundant_disk_endpoint(
+            image.path == PrefixReusePath::PrivateEndpoint, heat(image), forks(image),
+            image.tokens.size(), best_covered);
+    }
+
+    [[nodiscard]] static std::vector<std::byte> copy_image_to_staging(const Image& image) {
+        std::vector<std::byte> staging(static_cast<std::size_t>(image.bytes));
+        if (image.bytes == 0) { return staging; }
+        for_each_block(image.pages.size(),
+                       host_copy_threads(static_cast<std::size_t>(image.bytes)),
+                       [&](std::size_t k) {
+            const std::size_t at = k * kPageBytes;
+            const std::size_t n =
+                std::min<std::size_t>(kPageBytes, static_cast<std::size_t>(image.bytes) - at);
+            std::memcpy(staging.data() + at, image.pages[k].get(), n);
+        });
+        return staging;
+    }
+
+    // Takes images out of host memory. With async_eviction_ (--disk-kv-async), evicted images
+    // are copied into the bounded detached staging ring (RAM->RAM ~3-5 ms) so pinned host pages
+    // are reclaimed immediately without blocking the engine worker on NVMe I/O. Redundant
+    // zero-hit PrivateEndpoints covered by a persisted anchor skip disk spill, and saturated
+    // staging ring capacity reclaims unstarted cold writes or drops excess spills rather than
+    // freezing live GPU decode. Without async_eviction_, preserves upstream's 1 s bounded sync
+    // wait contract.
+    void evict(const std::vector<std::size_t>& order) {
+        if (!async_eviction_ || !disk_write_) {
+            std::uint64_t left = 0;
+            for (const std::size_t i : order) {
+                if (disk_write_ && images_[i].file.empty()) { left += record_bytes(images_[i]); }
+            }
+            const std::chrono::duration<double> wait(std::max(1.0, double(left) / double(1U << 30)));
+            const auto deadline = Clock::now() + std::chrono::duration_cast<Clock::duration>(wait);
+            begin_writes(order, wait.count());
+            hurry(order);
+            for (const std::size_t i : order) {
+                finish_write(images_[i], deadline);
+                give_back(images_[i]);
+            }
+            drop_dead();
+            return;
+        }
+        collect_detached(/*prune=*/false);
+        bool synced = false;
+        // Process non-PrivateEndpoint anchors first so sibling checks see their queued writes.
+        std::vector<std::size_t> ordered = order;
+        std::stable_partition(ordered.begin(), ordered.end(), [&](std::size_t idx) {
+            return images_[idx].path != PrefixReusePath::PrivateEndpoint;
+        });
+        for (const std::size_t i : ordered) {
+            Image& image = images_[i];
+            if (!image.file.empty()) {
+                give_back(image);
+                continue;
+            }
+            if (image.write && image.write->finished.load(std::memory_order_acquire)) {
+                finish_write(image);
+                give_back(image);
+                continue;
+            }
+            if (!image.write && is_redundant_disk_spill(image)) {
+                give_back(image);
+                continue;
+            }
+            if (image.bytes > detached_budget_ || record_bytes(image) > disk_budget_) {
+                give_back(image);
+                continue;
+            }
+            if (detached_used_ + image.bytes > detached_budget_) {
+                collect_detached(/*prune=*/false);
+                // Under extreme write bursts, never freeze live GPU decode streams for NVMe:
+                // reclaim unstarted cold detached writes first, or skip spilling this image.
+                if (image.path == PrefixReusePath::PrivateEndpoint && heat(image) == 0 &&
+                    forks(image) == 0 && detached_used_ + image.bytes > detached_budget_) {
+                    give_back(image);
+                    continue;
+                }
+                while (detached_used_ + image.bytes > detached_budget_ &&
+                       evict_coldest_unstarted_detached(/*prune=*/false)) {}
+                if (detached_used_ + image.bytes > detached_budget_) {
+                    give_back(image);
+                    continue;
+                }
+            }
+            if (!image.write && !std::exchange(synced, true) && sync_) { sync_(); }
+            std::vector<std::byte> staging = copy_image_to_staging(image);
+            if (!image.write) {
+                const auto started = begin_write(image, ordered, std::move(staging), true);
+                if (started == WriteStart::Queued) {
+                    image.write->detached = true;
+                    detached_used_ += image.bytes;
+                }
+                give_back(image);
+                continue;
+            }
+            // Fallback if a write was somehow already started: time any page-boundary wait
+            // transparently into storage telemetry before swapping backing pointers.
+            bool already_over = false;
+            {
+                std::unique_lock lock(writer_->mutex);
+                const bool waited  = image.write->in_page && !image.write->over;
+                const auto wait_t0 = waited ? Clock::now() : Clock::time_point{};
+                writer_->changed.wait(lock, [&] { return !image.write->in_page || image.write->over; });
+                if (waited) {
+                    record_spill_sync_wait_ns(static_cast<std::uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - wait_t0)
+                            .count()));
+                }
+                already_over = image.write->over;
+                if (!already_over) {
+                    image.write->staging = std::move(staging);
+                    const std::size_t pc = image.write->pages.size();
+                    for (std::size_t k = 0; k < pc; ++k) {
+                        image.write->pages[k] = image.write->staging.data() + k * kPageBytes;
+                    }
+                }
+            }
+            if (already_over) {
+                finish_write(image);
+                give_back(image);
+            } else {
+                image.write->detached = true;
+                detached_used_ += image.bytes;
+                give_back(image);
+            }
         }
         drop_dead();
     }
 
     // Starts the files of the images that `bytes` more would evict now, so that the next image of
-    // that size only frees their pages.
+    // that size only frees their pages. Skipped under async_eviction_ (--disk-kv-async) because
+    // detached staging already reclaims pinned pages in ~3-5 ms without premature SSD writes or
+    // in_page contention on SYNC_FILE_RANGE_WAIT_AFTER.
     void write_ahead(std::uint64_t bytes, ImageAdmission admission) {
-        if (!disk_write_) { return; }
+        if (!disk_write_ || async_eviction_) { return; }
         if (const auto order = victims(bytes, admission)) {
             begin_writes(*order);
             drop_dead();
@@ -1553,8 +1804,9 @@ private:
     }
 
     void drop_dead() {
-        std::erase_if(images_,
-                      [](const Image& image) { return image.pages.empty() && image.file.empty(); });
+        std::erase_if(images_, [](const Image& image) {
+            return image.pages.empty() && image.file.empty() && !image.write;
+        });
     }
 
     [[nodiscard]] std::uint64_t record_bytes(const Image& image) const {
@@ -1752,6 +2004,7 @@ private:
             if (writer.stop) { break; }
             const std::shared_ptr<FileWrite> write = writer.queue.front();
             write->begun                           = true;
+            write->in_page                         = true;
             lock.unlock();
             const auto began = Clock::now();
             std::optional<bool> written;
@@ -1760,13 +2013,19 @@ private:
             } catch (const std::exception&) { written = false; }
             write->spent += std::chrono::duration<double>(Clock::now() - began).count();
             lock.lock();
-            if (!written) { continue; }
+            write->in_page = false;
+            if (!written) {
+                writer.changed.notify_all();
+                continue;
+            }
             std::erase(writer.queue, write);
             if (write->done != 0 && write->spent > 0) {
                 writer.rate = double(write->done) / write->spent;
             }
             write->written = *written;
             write->over    = true;
+            write->succeeded.store(*written, std::memory_order_relaxed);
+            write->finished.store(true, std::memory_order_release);
             writer.changed.notify_all();
         }
         for (const auto& write : writer.queue) {
@@ -1805,17 +2064,17 @@ private:
             if (write.fd < 0) { return false; }
             ok = write_all(write.fields.data(), write.fields.size());
         }
-        constexpr std::uint64_t kChunkBytes = 4ULL << 20;
-        const double target_bps =
-            write.rate_cap_mib_s > 0 ? static_cast<double>(write.rate_cap_mib_s) * 1024.0 * 1024.0
-                                     : 0.0;
         if (const std::uint64_t at = write.done; ok && !write.cancelled && at < write.bytes) {
             const auto* base        = write.pages[at / kPageBytes];
             const std::uint64_t run = std::min<std::uint64_t>(kPageBytes, write.bytes - at);
-            for (std::uint64_t off = 0; ok && !write.cancelled && off < run; off += kChunkBytes) {
+            for (std::uint64_t off = 0; ok && !write.cancelled && off < run;) {
+                const auto profile = current_adaptive_spill_write_profile(write.rate_cap_mib_s);
+                const std::uint64_t chunk_cap =
+                    std::max<std::uint64_t>(profile.chunk_bytes, 65536ULL);
+                const std::uint64_t chunk = std::min<std::uint64_t>(chunk_cap, run - off);
                 yield_spill_writer_for_restore_reads();
                 record_spill_write_chunk_overlap_check();
-                const std::uint64_t chunk = std::min<std::uint64_t>(kChunkBytes, run - off);
+                const auto chunk_t0 = Clock::now();
                 if (!write_all(base + off, static_cast<std::size_t>(chunk))) {
                     ok = false;
                     break;
@@ -1827,10 +2086,13 @@ private:
                     (void)::posix_fadvise(write.fd, 0, file_off, POSIX_FADV_DONTNEED);
                 }
                 write.done += chunk;
-                if (target_bps > 0.0) {
-                    const double expected_s = static_cast<double>(write.done.load()) / target_bps;
+                off += chunk;
+                if (profile.rate_cap_mib_s > 0 && !write.cancelled) {
+                    const double target_bps =
+                        static_cast<double>(profile.rate_cap_mib_s) * 1024.0 * 1024.0;
+                    const double expected_s = static_cast<double>(chunk) / target_bps;
                     const double elapsed_s =
-                        std::chrono::duration<double>(Clock::now() - write.started).count();
+                        std::chrono::duration<double>(Clock::now() - chunk_t0).count();
                     const double sleep_s = expected_s - elapsed_s;
                     if (sleep_s > 0.0005) {
                         std::this_thread::sleep_for(std::chrono::duration<double>(sleep_s));
@@ -1915,7 +2177,9 @@ private:
     // (gives_way). Other files go where the tier has no room; the caller drops images left with
     // neither copy.
     enum class WriteStart { Queued, Limited, Failed };
-    WriteStart begin_write(Image& image, const std::vector<std::size_t>& leaving) {
+    WriteStart begin_write(Image& image, const std::vector<std::size_t>& leaving,
+                           std::vector<std::byte> detached_staging = {},
+                           bool use_detached_staging = false) {
         const std::uint64_t size = record_bytes(image);
         if (size > disk_budget_) { return WriteStart::Limited; }
         while (disk_used_ + size > disk_budget_) {
@@ -1932,7 +2196,16 @@ private:
 #if defined(__linux__)
         write->rate_cap_mib_s = async_write_mib_s_;
 #endif
-        for (const Page& page : image.pages) { write->pages.push_back(page.get()); }
+        if (use_detached_staging) {
+            write->staging       = std::move(detached_staging);
+            const std::size_t pc = image.pages.size();
+            write->pages.reserve(pc);
+            for (std::size_t k = 0; k < pc; ++k) {
+                write->pages.push_back(write->staging.data() + k * kPageBytes);
+            }
+        } else {
+            for (const Page& page : image.pages) { write->pages.push_back(page.get()); }
+        }
         if (!writer_) {
             auto writer = std::make_unique<Writer>();
             try {
@@ -1981,6 +2254,7 @@ private:
                 } else {
                     queue.erase(at);
                     write.over = true;
+                    write.finished.store(true, std::memory_order_release);
                 }
             }
             writer_->changed.wait(lock, over);
@@ -1992,6 +2266,12 @@ private:
             }
         }
         const bool written = write.written;
+        if (write.detached) {
+            detached_used_ -= std::min(detached_used_, write.bytes);
+            write.staging.clear();
+            write.staging.shrink_to_fit();
+            write.detached = false;
+        }
         if (written) {
             image.file = write.path;
         } else {
@@ -2046,8 +2326,11 @@ private:
     bool disk_restore_         = false;
     bool disk_write_           = false; // set with a disk tier
     bool pinning_stopped_      = false;
+    bool async_eviction_       = false;
     TierPlannerPolicy tier_planner_      = TierPlannerPolicy::LruUniform;
     std::uint64_t async_write_mib_s_     = 0;
+    std::uint64_t detached_budget_       = 0;
+    std::uint64_t detached_used_         = 0;
     std::uint64_t publication_ = 0;
     std::uint64_t clock_       = 0;
     std::uint64_t demand_      = 0;
