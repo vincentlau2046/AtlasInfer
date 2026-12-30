@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ninfer/workload_fingerprint.h"
 #include "serve/answer_now.h"
 #include "serve/atlas_agent_http.h"
 #include "serve/console_stats.h"
@@ -262,6 +263,9 @@ private:
     }
     [[nodiscard]] bool authorize_admin_write(const httplib::Request& req,
                                              httplib::Response& res) const;
+    [[nodiscard]] bool is_authorized_rsi_probe(const httplib::Request& req) const;
+    [[nodiscard]] std::string effective_rsi_control_endpoint() const;
+    void notify_foreground_arrival_if_needed(bool is_rsi_probe);
     void handle_atlas_status(const httplib::Request& req, httplib::Response& res) const;
     void handle_atlas_debug_config(httplib::Response& res) const;
     void handle_atlas_debug_memory(const httplib::Request& req, httplib::Response& res) const;
@@ -283,6 +287,9 @@ private:
     void handle_atlas_runtime_knobs_reset(const httplib::Request& req, httplib::Response& res);
     void handle_atlas_workload_profile_get(httplib::Response& res) const;
     void handle_atlas_workload_profile_reset(const httplib::Request& req, httplib::Response& res);
+    void handle_atlas_rsi_preempt_watch(const httplib::Request& req, httplib::Response& res);
+    void proxy_atlas_rsi_control(const httplib::Request& req, httplib::Response& res,
+                                 bool require_admin_auth);
 
     void record_request_start(const RequestLogContext& context);
     void record_request_rejected(const RequestRejectionLogContext& context);
@@ -327,6 +334,8 @@ private:
     std::thread stats_listener_;
     std::atomic<std::uint64_t> request_seq_{0};
     std::atomic<std::uint32_t> active_http_requests_{0};
+    std::atomic<std::uint32_t> foreground_active_requests_{0};
+    ninfer::ForegroundPreemptLatch foreground_preempt_;
     std::mutex stats_mutex_;
     std::condition_variable stats_cv_;
     std::thread stats_thread_;

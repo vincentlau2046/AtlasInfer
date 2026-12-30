@@ -1,0 +1,19 @@
+[Unit]
+Description=AtlasInfer RSI — Idle-Window Self-Optimization Orchestrator & Approval Control Plane
+Documentation=https://github.com/vincentlau2046/AtlasInfer
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/AtlasInfer
+Environment=ATLASINFER_DATA_URL=http://127.0.0.1:18090
+Environment=ATLASINFER_ADMIN_URL=http://127.0.0.1:18091
+Environment=ATLASINFER_CACHE_DIR=%h/.cache/atlasinfer/muse-glimmer-1.5
+EnvironmentFile=-%h/.config/atlasinfer/rsi.env
+ExecStart=/usr/bin/env bash -c 'exec %h/AtlasInfer/scripts/atlasinfer-rsi daemon --data-url "$ATLASINFER_DATA_URL" --admin-url "$ATLASINFER_ADMIN_URL" --state-dir "$ATLASINFER_CACHE_DIR/rsi" --cache-dir "$ATLASINFER_CACHE_DIR"'
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

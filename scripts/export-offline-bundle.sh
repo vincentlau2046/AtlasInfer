@@ -59,11 +59,17 @@ docker save -o "$OUT_DIR/$TAR_NAME" "$IMAGE"
 for f in ORIGIN.json NOTICE LICENSE compose.yaml compose.muse-glimmer.yaml; do
   cp -a "$REPO_ROOT/$f" "$OUT_DIR/$f"
 done
-for s in muse-glimmer-1.5.sh qwen4-35b.sh atlasinfer-doctor.py atlasinfer-support-bundle.py atlasfabric.py atlasinfer-release-gate.py; do
+for s in muse-glimmer-1.5.sh qwen4-35b.sh atlasinfer-doctor.py atlasinfer-support-bundle.py atlasfabric.py atlasinfer-release-gate.py atlasinfer-rsi; do
   if [[ -f "$REPO_ROOT/scripts/$s" ]]; then
     cp -a "$REPO_ROOT/scripts/$s" "$OUT_DIR/scripts/$s"
   fi
 done
+if [[ -d "$REPO_ROOT/tools/atlas/rsi" ]]; then
+  mkdir -p "$OUT_DIR/tools/atlas/rsi"
+  cp -a "$REPO_ROOT/tools/atlas/__init__.py" "$OUT_DIR/tools/atlas/__init__.py" 2>/dev/null || true
+  cp -a "$REPO_ROOT/tools/__init__.py" "$OUT_DIR/tools/__init__.py" 2>/dev/null || true
+  cp -a "$REPO_ROOT/tools/atlas/rsi/"*.py "$OUT_DIR/tools/atlas/rsi/"
+fi
 if [[ -d "$REPO_ROOT/deploy" ]]; then
   cp -a "$REPO_ROOT/deploy" "$OUT_DIR/deploy"
 fi

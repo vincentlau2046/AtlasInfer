@@ -59,6 +59,10 @@ struct ServeOptions {
     // exit) -- is the first. A request must carry the token as a bearer or x-api-key.
     // Empty => no admin route is registered.
     std::string admin_token;
+    // --rsi-control-endpoint: optional RSI orchestrator bridge target for :8081 /v1/rsi/*
+    // ("unix:///cache/rsi/control.sock" or "http://127.0.0.1:18092"). Empty auto-selects
+    // unix://<disk_kv_parent>/rsi/control.sock (or unix:///cache/rsi/control.sock).
+    std::string rsi_control_endpoint;
     std::optional<std::string> model_id_override; // unset => artifact metadata.name
     std::string request_log_jsonl;                // empty => structured request logging disabled
     // --request-log-max-mib: rotate the request log at this size (0 keeps one unbounded file),

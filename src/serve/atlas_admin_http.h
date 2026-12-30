@@ -32,7 +32,9 @@ namespace ninfer::serve {
     std::optional<ModelState> model_state,
     const LoadCapacity* capacity,
     const LoadSample* sample,
-    std::span<const ninfer::GpuReading> gpus);
+    std::span<const ninfer::GpuReading> gpus,
+    std::optional<std::uint32_t> foreground_active_requests = std::nullopt,
+    std::uint64_t foreground_request_seq                    = 0);
 
 // Redacted config + machine-readable RSI Tier-1 tunables map for GET /debug/config.
 [[nodiscard]] nlohmann::json build_atlas_debug_config_json(
@@ -88,6 +90,8 @@ void initialize_atlas_runtime_knobs(const ServeOptions& options) noexcept;
     const ServeOptions& options,
     std::string_view model_id,
     std::optional<ModelState> model_state,
-    std::uint32_t active_requests);
+    std::uint32_t active_requests,
+    std::optional<std::uint32_t> foreground_active_requests = std::nullopt,
+    std::uint64_t foreground_request_seq                    = 0);
 
 } // namespace ninfer::serve

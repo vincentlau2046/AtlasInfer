@@ -33,6 +33,7 @@ struct RequestLogContext {
     ninfer::ResolvedSamplingParameters sampling;
     double acquisition_seconds = 0.0;
     ninfer::PromptPreparationStats preparation;
+    bool is_rsi_probe = false;
 };
 
 struct RequestLogMetadata {
@@ -40,6 +41,7 @@ struct RequestLogMetadata {
     bool stream                            = false;
     bool output_tokens_explicit            = false;
     bool preserve_thinking_semantic_change = false;
+    bool is_rsi_probe                      = false;
 };
 
 // A parsed generation request that failed during synchronous preparation. It intentionally has a
@@ -58,6 +60,7 @@ struct RequestRejectionLogContext {
     bool has_tool_history = false;
     std::optional<RequestedReasoningEffort> requested_reasoning_effort;
     ApiError error;
+    bool is_rsi_probe = false;
 };
 
 enum class RequestFailurePhase : std::uint8_t {

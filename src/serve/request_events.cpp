@@ -46,6 +46,7 @@ RequestLogContext make_request_log_context(std::uint64_t id, std::string protoco
     context.sampling                          = prepared.sampling;
     context.acquisition_seconds               = prepared.acquisition_seconds;
     context.preparation                       = prepared.preparation;
+    context.is_rsi_probe                      = metadata.is_rsi_probe;
     return context;
 }
 
@@ -68,6 +69,7 @@ RequestRejectionLogContext make_request_rejection_log_context(std::uint64_t id,
     context.has_tool_history                   = request.has_tool_history();
     context.requested_reasoning_effort         = request.reasoning_effort;
     context.error                              = std::move(error);
+    context.is_rsi_probe                       = metadata.is_rsi_probe;
     return context;
 }
 

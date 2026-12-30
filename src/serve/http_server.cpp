@@ -21,8 +21,10 @@
 #include <nlohmann/json.hpp>
 #include <spdlog/logger.h>
 
+#include <algorithm>
 #include <chrono>
 #include <exception>
+#include <filesystem>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -34,8 +36,8 @@ namespace ninfer::serve {
 namespace {
 
 constexpr std::string_view kCorsAllowedHeaders =
-    "Authorization, Content-Type, X-API-Key, anthropic-version, anthropic-beta, "
-    "anthropic-user-profile-id";
+    "Authorization, Content-Type, X-API-Key, X-Atlas-Admin-Token, X-Atlas-Rsi-Probe, "
+    "anthropic-version, anthropic-beta, anthropic-user-profile-id";
 
 // API routes keep their own 404s. Every other GET path belongs to the WebUI, whose client-side
 // router owns paths the server has no file for.
@@ -435,8 +437,13 @@ std::shared_ptr<HttpServer::RequestLifecycle> HttpServer::begin_request(RequestL
 void HttpServer::record_request_start(const RequestLogContext& context) {
     request_jsonl_.write_request_start(context);
     operational_log_.request_start(context);
-    const std::uint32_t conc = active_http_requests_.fetch_add(1, std::memory_order_relaxed) + 1U;
-    ninfer::record_workload_request_admitted(conc);
+    active_http_requests_.fetch_add(1, std::memory_order_relaxed);
+    if (!context.is_rsi_probe) {
+        const std::uint32_t fg_conc =
+            foreground_active_requests_.fetch_add(1, std::memory_order_relaxed) + 1U;
+        ninfer::record_workload_request_admitted(fg_conc);
+        foreground_preempt_.notify();
+    }
 }
 
 void HttpServer::record_request_rejected(const RequestRejectionLogContext& context) {
@@ -447,7 +454,9 @@ void HttpServer::record_request_rejected(const RequestRejectionLogContext& conte
         console_stats_->request_rejected(
             make_request_failure(RequestFailurePhase::Prepare, context.error));
     }
-    ninfer::record_workload_request_rejected(context.error.code == "context_length_exceeded");
+    if (!context.is_rsi_probe) {
+        ninfer::record_workload_request_rejected(context.error.code == "context_length_exceeded");
+    }
 }
 
 void HttpServer::record_request_done(const RequestLogContext& context,
@@ -460,22 +469,28 @@ void HttpServer::record_request_done(const RequestLogContext& context,
     while (prev > 0U &&
            !active_http_requests_.compare_exchange_weak(prev, prev - 1U,
                                                         std::memory_order_relaxed)) {}
-    ninfer::WorkloadRequestSample sample;
-    sample.prompt_tokens = static_cast<std::uint32_t>(std::max(0, outcome.prompt_tokens));
-    sample.reused_prompt_tokens = outcome.metrics.prefix_cache_hit_tokens;
-    sample.output_tokens     = static_cast<std::uint32_t>(std::max(0, outcome.completion_tokens));
-    sample.reasoning_tokens  = static_cast<std::uint32_t>(std::max(0, outcome.reasoning_tokens));
-    sample.concurrent_active = std::max<std::uint32_t>(1U, prev);
-    sample.ttft_ms           = outcome.metrics.ttft_seconds * 1000.0;
-    sample.total_ms          = outcome.metrics.total_seconds * 1000.0;
-    sample.has_tools         = (context.tool_count > 0 || context.has_tool_history);
-    sample.produced_tool_calls = !outcome.tool_calls.empty();
-    sample.cancelled           = (outcome.finish_reason == ninfer::FinishReason::Cancelled);
-    sample.spec_proposed_tokens =
-        outcome.metrics.speculative_draft_tokens + outcome.metrics.ngram_drafted_tokens;
-    sample.spec_accepted_tokens =
-        outcome.metrics.speculative_accepted_tokens + outcome.metrics.ngram_accepted_tokens;
-    ninfer::record_workload_request_completed(sample);
+    if (!context.is_rsi_probe) {
+        std::uint32_t fg_prev = foreground_active_requests_.load(std::memory_order_relaxed);
+        while (fg_prev > 0U &&
+               !foreground_active_requests_.compare_exchange_weak(fg_prev, fg_prev - 1U,
+                                                                  std::memory_order_relaxed)) {}
+        ninfer::WorkloadRequestSample sample;
+        sample.prompt_tokens        = static_cast<std::uint32_t>(std::max(0, outcome.prompt_tokens));
+        sample.reused_prompt_tokens = outcome.metrics.prefix_cache_hit_tokens;
+        sample.output_tokens     = static_cast<std::uint32_t>(std::max(0, outcome.completion_tokens));
+        sample.reasoning_tokens  = static_cast<std::uint32_t>(std::max(0, outcome.reasoning_tokens));
+        sample.concurrent_active = std::max<std::uint32_t>(1U, fg_prev);
+        sample.ttft_ms           = outcome.metrics.ttft_seconds * 1000.0;
+        sample.total_ms          = outcome.metrics.total_seconds * 1000.0;
+        sample.has_tools         = (context.tool_count > 0 || context.has_tool_history);
+        sample.produced_tool_calls = !outcome.tool_calls.empty();
+        sample.cancelled           = (outcome.finish_reason == ninfer::FinishReason::Cancelled);
+        sample.spec_proposed_tokens =
+            outcome.metrics.speculative_draft_tokens + outcome.metrics.ngram_drafted_tokens;
+        sample.spec_accepted_tokens =
+            outcome.metrics.speculative_accepted_tokens + outcome.metrics.ngram_accepted_tokens;
+        ninfer::record_workload_request_completed(sample);
+    }
 }
 
 void HttpServer::record_request_failure(const RequestLogContext& context,
@@ -488,7 +503,13 @@ void HttpServer::record_request_failure(const RequestLogContext& context,
     while (prev > 0U &&
            !active_http_requests_.compare_exchange_weak(prev, prev - 1U,
                                                         std::memory_order_relaxed)) {}
-    ninfer::record_workload_request_failed();
+    if (!context.is_rsi_probe) {
+        std::uint32_t fg_prev = foreground_active_requests_.load(std::memory_order_relaxed);
+        while (fg_prev > 0U &&
+               !foreground_active_requests_.compare_exchange_weak(fg_prev, fg_prev - 1U,
+                                                                  std::memory_order_relaxed)) {}
+        ninfer::record_workload_request_failed();
+    }
 }
 
 void HttpServer::record_response_failure(std::uint64_t request_id, const RequestFailure& failure) {
@@ -1256,6 +1277,54 @@ void HttpServer::register_stats_routes() {
                        [this](const httplib::Request& req, httplib::Response& res) {
                            handle_atlas_workload_profile_reset(req, res);
                        });
+    stats_server_.Get("/v1/rsi/preempt-watch",
+                      [this](const httplib::Request& req, httplib::Response& res) {
+                          handle_atlas_rsi_preempt_watch(req, res);
+                      });
+    stats_server_.Get("/v1/rsi/status",
+                      [this](const httplib::Request& req, httplib::Response& res) {
+                          proxy_atlas_rsi_control(req, res, /*require_admin_auth=*/false);
+                      });
+    stats_server_.Get("/v1/rsi/policy",
+                      [this](const httplib::Request& req, httplib::Response& res) {
+                          proxy_atlas_rsi_control(req, res, /*require_admin_auth=*/false);
+                      });
+    stats_server_.Put("/v1/rsi/policy",
+                      [this](const httplib::Request& req, httplib::Response& res) {
+                          proxy_atlas_rsi_control(req, res, /*require_admin_auth=*/true);
+                      });
+    stats_server_.Get("/v1/rsi/proposals",
+                      [this](const httplib::Request& req, httplib::Response& res) {
+                          proxy_atlas_rsi_control(req, res, /*require_admin_auth=*/false);
+                      });
+    stats_server_.Get(R"(/v1/rsi/proposals/([^/]+))",
+                      [this](const httplib::Request& req, httplib::Response& res) {
+                          proxy_atlas_rsi_control(req, res, /*require_admin_auth=*/false);
+                      });
+    stats_server_.Post(R"(/v1/rsi/proposals/([^/]+)/approve)",
+                       [this](const httplib::Request& req, httplib::Response& res) {
+                           proxy_atlas_rsi_control(req, res, /*require_admin_auth=*/true);
+                       });
+    stats_server_.Post(R"(/v1/rsi/proposals/([^/]+)/reject)",
+                       [this](const httplib::Request& req, httplib::Response& res) {
+                           proxy_atlas_rsi_control(req, res, /*require_admin_auth=*/true);
+                       });
+    stats_server_.Post(R"(/v1/rsi/proposals/([^/]+)/rollback)",
+                       [this](const httplib::Request& req, httplib::Response& res) {
+                           proxy_atlas_rsi_control(req, res, /*require_admin_auth=*/true);
+                       });
+    stats_server_.Post("/v1/rsi/trigger",
+                       [this](const httplib::Request& req, httplib::Response& res) {
+                           proxy_atlas_rsi_control(req, res, /*require_admin_auth=*/true);
+                       });
+    stats_server_.Post("/v1/rsi/calibrate-nvme",
+                       [this](const httplib::Request& req, httplib::Response& res) {
+                           proxy_atlas_rsi_control(req, res, /*require_admin_auth=*/true);
+                       });
+    stats_server_.Get("/v1/rsi/ledger",
+                      [this](const httplib::Request& req, httplib::Response& res) {
+                          proxy_atlas_rsi_control(req, res, /*require_admin_auth=*/false);
+                      });
     stats_server_.Get("/debug/config",
                       [this](const httplib::Request&, httplib::Response& res) {
                           handle_atlas_debug_config(res);
@@ -1307,7 +1376,8 @@ bool HttpServer::authorize_admin_write(const httplib::Request& req,
     const bool bearer_ok =
         matches_bearer_credential(req.get_header_value("Authorization"), options_.admin_token);
     const bool x_api_key_ok = req.get_header_value("x-api-key") == options_.admin_token;
-    if (bearer_ok || x_api_key_ok) { return true; }
+    const bool x_admin_ok = req.get_header_value("X-Atlas-Admin-Token") == options_.admin_token;
+    if (bearer_ok || x_api_key_ok || x_admin_ok) { return true; }
     ApiError error;
     error.status  = 401;
     error.type    = "invalid_request_error";
@@ -1315,6 +1385,30 @@ bool HttpServer::authorize_admin_write(const httplib::Request& req,
     error.message = "missing or invalid admin token";
     write_openai_error(res, error);
     return false;
+}
+
+bool HttpServer::is_authorized_rsi_probe(const httplib::Request& req) const {
+    if (req.get_header_value("X-Atlas-Rsi-Probe") != "1") { return false; }
+    if (options_.admin_token.empty()) { return true; }
+    return matches_bearer_credential(req.get_header_value("Authorization"), options_.admin_token) ||
+           req.get_header_value("x-api-key") == options_.admin_token ||
+           req.get_header_value("X-Atlas-Admin-Token") == options_.admin_token;
+}
+
+void HttpServer::notify_foreground_arrival_if_needed(bool is_rsi_probe) {
+    if (!is_rsi_probe) { foreground_preempt_.notify(); }
+}
+
+std::string HttpServer::effective_rsi_control_endpoint() const {
+    if (!options_.rsi_control_endpoint.empty()) { return options_.rsi_control_endpoint; }
+    if (!options_.context_cache.disk_kv_path.empty()) {
+        std::filesystem::path p(options_.context_cache.disk_kv_path);
+        const auto parent = p.parent_path();
+        if (!parent.empty()) {
+            return "unix://" + (parent / "rsi" / "control.sock").string();
+        }
+    }
+    return "unix:///cache/rsi/control.sock";
 }
 
 void HttpServer::handle_shutdown(const httplib::Request& req, httplib::Response& res) {
@@ -1370,8 +1464,11 @@ void HttpServer::handle_atlas_status(const httplib::Request&, httplib::Response&
         }
     }
     const std::vector<ninfer::GpuReading> gpus = ninfer::read_gpu_telemetry();
+    const std::uint32_t fg_active = foreground_active_requests_.load(std::memory_order_relaxed);
+    const std::uint64_t fg_seq    = foreground_preempt_.seq();
     const auto json = build_atlas_status_json(
-        options_, public_model_id_, st, cap ? &*cap : nullptr, sample ? &*sample : nullptr, gpus);
+        options_, public_model_id_, st, cap ? &*cap : nullptr, sample ? &*sample : nullptr, gpus,
+        fg_active, fg_seq);
     res.status = 200;
     res.set_content(json.dump(), "application/json");
 }
@@ -1524,9 +1621,12 @@ void HttpServer::handle_atlas_workload_profile_get(httplib::Response& res) const
             active            = std::max(active, sample.stats.running_requests);
         }
     }
+    const std::uint32_t fg_active = foreground_active_requests_.load(std::memory_order_relaxed);
+    const std::uint64_t fg_seq    = foreground_preempt_.seq();
     res.status = 200;
     res.set_content(
-        build_atlas_workload_profile_json(options_, public_model_id_, st, active).dump(),
+        build_atlas_workload_profile_json(options_, public_model_id_, st, active, fg_active, fg_seq)
+            .dump(),
         "application/json");
 }
 
@@ -1537,6 +1637,150 @@ void HttpServer::handle_atlas_workload_profile_reset(const httplib::Request& req
     ninfer::reset_workload_fingerprint();
     res.status = 200;
     res.set_content(nlohmann::json{{"ok", true}, {"reset", true}}.dump(), "application/json");
+}
+
+void HttpServer::handle_atlas_rsi_preempt_watch(const httplib::Request& req,
+                                                httplib::Response& res) {
+    res.set_header("Cache-Control", "no-store");
+    std::uint64_t since_seq = foreground_preempt_.seq();
+    if (req.has_param("since_seq")) {
+        try {
+            since_seq = std::stoull(req.get_param_value("since_seq"));
+        } catch (const std::exception&) {
+            res.status = 400;
+            res.set_content(R"({"ok":false,"error":"since_seq must be an unsigned integer"})",
+                            "application/json");
+            return;
+        }
+    }
+    std::uint32_t timeout_ms = 5000U;
+    if (req.has_param("timeout_ms")) {
+        try {
+            const auto raw = std::stoull(req.get_param_value("timeout_ms"));
+            timeout_ms = static_cast<std::uint32_t>(std::clamp<unsigned long long>(raw, 10ULL, 15000ULL));
+        } catch (const std::exception&) {
+            res.status = 400;
+            res.set_content(R"({"ok":false,"error":"timeout_ms must be an unsigned integer"})",
+                            "application/json");
+            return;
+        }
+    }
+    std::uint64_t observed_seq = foreground_preempt_.seq();
+    const bool already_active  = foreground_active_requests_.load(std::memory_order_acquire) > 0U;
+    const bool preempted       =
+        already_active || foreground_preempt_.wait_after(since_seq, timeout_ms, &observed_seq);
+    const std::uint32_t fg_active = foreground_active_requests_.load(std::memory_order_relaxed);
+    res.status = 200;
+    res.set_content(nlohmann::json{
+                        {"preempted", preempted},
+                        {"foreground_request_seq", observed_seq},
+                        {"foreground_active_requests", fg_active},
+                        {"idle_seconds", ninfer::current_workload_idle_seconds(fg_active)},
+                    }
+                        .dump(),
+                    "application/json");
+}
+
+void HttpServer::proxy_atlas_rsi_control(const httplib::Request& req, httplib::Response& res,
+                                         bool require_admin_auth) {
+    res.set_header("Cache-Control", "no-store");
+    if (require_admin_auth && !authorize_admin_write(req, res)) { return; }
+
+    const std::string endpoint = effective_rsi_control_endpoint();
+    const std::string target   = req.target.empty() ? req.path : req.target;
+    const auto respond_detached = [&]() {
+        const std::uint32_t fg_active =
+            foreground_active_requests_.load(std::memory_order_relaxed);
+        if (req.method == "GET" && req.path == "/v1/rsi/status") {
+            res.status = 200;
+            res.set_content(
+                nlohmann::json{
+                    {"schema_version", 1},
+                    {"attached", false},
+                    {"state", "DETACHED"},
+                    {"control_endpoint", endpoint},
+                    {"model_id", public_model_id_},
+                    {"foreground_active_requests", fg_active},
+                    {"foreground_request_seq", foreground_preempt_.seq()},
+                    {"idle_seconds", ninfer::current_workload_idle_seconds(fg_active)},
+                    {"message", "RSI sidecar daemon not running; launch scripts/atlasinfer-rsi daemon"},
+                }
+                    .dump(),
+                "application/json");
+            return;
+        }
+        res.status = 503;
+        res.set_content(
+            nlohmann::json{
+                {"error",
+                 {{"type", "server_error"},
+                  {"code", "rsi_daemon_unavailable"},
+                  {"message", "RSI orchestrator daemon is not reachable at " + endpoint}}}}
+                .dump(),
+            "application/json");
+    };
+
+    try {
+        std::unique_ptr<httplib::Client> client;
+        if (endpoint.starts_with("unix://")) {
+#ifndef _WIN32
+            const std::string sock_path = endpoint.substr(std::string_view("unix://").size());
+            if (sock_path.empty() || !std::filesystem::exists(sock_path)) {
+                respond_detached();
+                return;
+            }
+            client = std::make_unique<httplib::Client>(sock_path);
+            client->set_address_family(AF_UNIX);
+#else
+            respond_detached();
+            return;
+#endif
+        } else if (endpoint.starts_with("http://")) {
+            client = std::make_unique<httplib::Client>(endpoint);
+        } else {
+            respond_detached();
+            return;
+        }
+        client->set_connection_timeout(2, 0);
+        const bool long_op = (req.path == "/v1/rsi/trigger" || req.path == "/v1/rsi/calibrate-nvme");
+        client->set_read_timeout(long_op ? 300 : 30, 0);
+        client->set_write_timeout(15, 0);
+
+        httplib::Headers fwd_headers;
+        if (const auto auth = req.get_header_value("Authorization"); !auth.empty()) {
+            fwd_headers.emplace("Authorization", auth);
+        }
+        if (const auto key = req.get_header_value("x-api-key"); !key.empty()) {
+            fwd_headers.emplace("x-api-key", key);
+        }
+        if (const auto adm = req.get_header_value("X-Atlas-Admin-Token"); !adm.empty()) {
+            fwd_headers.emplace("X-Atlas-Admin-Token", adm);
+        }
+
+        httplib::Result result;
+        if (req.method == "GET") {
+            result = client->Get(target, fwd_headers);
+        } else if (req.method == "POST") {
+            result = client->Post(target, fwd_headers, req.body, "application/json");
+        } else if (req.method == "PUT") {
+            result = client->Put(target, fwd_headers, req.body, "application/json");
+        } else {
+            res.status = 405;
+            res.set_content(R"({"error":{"code":"method_not_allowed"}})", "application/json");
+            return;
+        }
+        if (!result) {
+            respond_detached();
+            return;
+        }
+        res.status = result->status;
+        res.set_content(result->body,
+                        result->get_header_value("Content-Type").empty()
+                            ? "application/json"
+                            : result->get_header_value("Content-Type"));
+    } catch (const std::exception&) {
+        respond_detached();
+    }
 }
 
 void HttpServer::handle_atlas_healthz(httplib::Response& res) const {
@@ -2472,6 +2716,7 @@ bool HttpServer::listen() {
 }
 
 void HttpServer::stop() {
+    foreground_preempt_.stop();
     stats_server_.stop();
     server_.stop();
     if (registry_ != nullptr) {

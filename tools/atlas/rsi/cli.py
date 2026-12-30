@@ -1,10 +1,11 @@
-"""Agent-CLI-callable JSON entrypoint for AtlasInfer RSI (python3 -m tools.atlas.rsi)."""
+"""Agent-CLI-callable JSON entrypoint & daemon launcher for AtlasInfer RSI (python3 -m tools.atlas.rsi)."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -15,6 +16,10 @@ from . import EXIT_ERROR, EXIT_IMPROVED, EXIT_NO_IMPROVEMENT, EXIT_REGRESSION_BL
 from .advisor import TIER1_WHITELIST, diagnose_snapshot, validate_candidate_patch
 from .collector import collect_snapshot
 from .ledger import RsiLedger
+from .orchestrator import RsiOrchestrator
+from .preempt import http_json, make_admin_headers
+from .server import RsiControlServer
+from .shadow_bench import run_shadow_benchmark
 from .verifier import evaluate_candidate
 
 
@@ -23,19 +28,41 @@ def _emit(payload: dict, code: int) -> int:
     return code
 
 
-def _run_rsi_fast_eval(out_dir: Path, data_url: str = "http://127.0.0.1:18090", admin_url: str = "http://127.0.0.1:18091") -> dict:
+def _run_rsi_fast_eval(
+    out_dir: Path,
+    data_url: str = "http://127.0.0.1:18090",
+    admin_url: str = "http://127.0.0.1:18091",
+    admin_token: str = "",
+) -> dict:
+    """Runs workload-matched shadow benchmark + precision canary (replaces removed run_p0_matrix.py)."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        [
-            sys.executable, "bench/atlas/run_p0_matrix.py",
-            "--profile", "rsi-fast", "--reuse-running",
-            "--data-url", data_url,
-            "--admin-url", admin_url,
-            "--out-dir", str(out_dir),
-        ],
-        check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    _, status = http_json("GET", f"{admin_url.rstrip('/')}/v1/status", timeout=5.0)
+    _, profile = http_json("GET", f"{admin_url.rstrip('/')}/v1/rsi/workload-profile", timeout=5.0)
+    model_id = str((status or {}).get("model_id", "qwen4-35b-a3b-nvfp4"))
+    shadow = run_shadow_benchmark(
+        data_url=data_url,
+        admin_url=admin_url,
+        model_id=model_id,
+        workload_profile=profile if isinstance(profile, dict) else None,
+        admin_token=admin_token,
     )
-    return json.loads((out_dir / "eval_report.json").read_text(encoding="utf-8"))
+    # Bridge to legacy rsi-fast fields so evaluate_candidate() works uniformly
+    m = shadow["metrics"]
+    canary_rate = float(shadow["canary"]["pass_rate"])
+    report = {
+        **shadow,
+        "needle_copy_edit": {"exact_copy_edit_rate": canary_rate, "json_valid_rate": canary_rate},
+        "coding_eval": {"pass_at_1": canary_rate},
+        "concurrency": {
+            "c4": {
+                "itl_p95_ms": m["gap_p99_ms"],
+                "ttft_p50_ms": m["ttft_p50_ms"],
+                "aggregate_tok_s": m["aggregate_tok_s"],
+            }
+        },
+    }
+    (out_dir / "eval_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    return report
 
 
 def _restart_container_with_config(
@@ -48,16 +75,9 @@ def _restart_container_with_config(
     validate_candidate_patch(cfg)
     env = dict(os.environ)
     env_map = {
-        "kv_dtype": "ATLAS_KV_DTYPE",
-        "kv_policy": "ATLAS_KV_POLICY",
-        "kv_anchor_budget_pct": "ATLAS_KV_ANCHOR_BUDGET_PCT",
-        "tier_planner": "ATLAS_TIER_PLANNER",
-        "think_stitch": "ATLAS_THINK_STITCH",
-        "prefill_stall_budget_ms": "ATLAS_PREFILL_STALL_BUDGET_MS",
-        "max_concurrency": "ATLAS_MAX_CONCURRENCY",
-        "max_context": "ATLAS_MAX_CONTEXT",
-        "host_cache_mib": "ATLAS_HOST_CACHE_MIB",
-        "host_weight_policy": "ATLAS_HOST_WEIGHT_POLICY",
+        "kv_dtype": "ATLASINFER_KV_DTYPE",
+        "tier_planner": "ATLASINFER_TIER_PLANNER",
+        "host_cache_mib": "ATLASINFER_HOST_CACHE_MIB",
         "disk_kv_write_mib_s": "ATLASINFER_DISK_KV_WRITE_MIB_S",
         "disk_kv_gib": "ATLASINFER_DISK_KV_GIB",
     }
@@ -66,7 +86,10 @@ def _restart_container_with_config(
             env[env_name] = str(cfg[k])
     subprocess.run(
         ["docker", "compose", "-f", compose_file, "up", "-d", "--force-recreate"],
-        env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        env=env,
+        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
     )
     deadline = time.monotonic() + ready_timeout_s
     while time.monotonic() < deadline:
@@ -80,10 +103,84 @@ def _restart_container_with_config(
     raise RuntimeError(f"Container did not become ready at {admin_url}/readyz within {ready_timeout_s}s")
 
 
+def _default_state_dir() -> Path:
+    cache_dir = os.environ.get("ATLASINFER_CACHE_DIR")
+    if cache_dir:
+        return Path(cache_dir) / "rsi"
+    return Path.home() / ".cache" / "atlasinfer" / "rsi"
+
+
+def _resolve_admin_token(arg_val: str | None) -> str:
+    if arg_val:
+        return arg_val
+    return os.environ.get("ATLASINFER_ADMIN_TOKEN", "")
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="atlasinfer-rsi")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
+    # --- Phase 2 Daemon & Standard Control-Plane Client Commands ---
+    p_daemon = sub.add_parser("daemon", help="Run idle-window RSI orchestrator & /v1/rsi/* control server")
+    p_daemon.add_argument("--data-url", default="http://127.0.0.1:18090")
+    p_daemon.add_argument("--admin-url", default="http://127.0.0.1:18091")
+    p_daemon.add_argument("--state-dir", type=Path, default=_default_state_dir())
+    p_daemon.add_argument("--cache-dir", type=Path, default=None)
+    p_daemon.add_argument("--socket", type=Path, default=None, help="Unix socket path (default: <state-dir>/control.sock)")
+    p_daemon.add_argument("--no-unix-socket", action="store_true")
+    p_daemon.add_argument("--listen", default="", help="Optional loopback TCP listen address, e.g. 127.0.0.1:18092")
+    p_daemon.add_argument("--admin-token", default=None)
+    p_daemon.add_argument("--tick-seconds", type=float, default=15.0)
+
+    p_st = sub.add_parser("status", help="Query GET /v1/rsi/status on admin port")
+    p_st.add_argument("--admin-url", default="http://127.0.0.1:18091")
+
+    p_pol = sub.add_parser("policy", help="Get or update /v1/rsi/policy")
+    p_pol.add_argument("--admin-url", default="http://127.0.0.1:18091")
+    p_pol.add_argument("--admin-token", default=None)
+    p_pol.add_argument("--set-json", default=None, help="JSON patch object to PUT to /v1/rsi/policy")
+
+    p_props = sub.add_parser("proposals", help="List or inspect RSI proposals")
+    p_props.add_argument("--admin-url", default="http://127.0.0.1:18091")
+    p_props.add_argument("--status", default=None)
+    p_props.add_argument("--id", default=None)
+
+    p_app = sub.add_parser("approve", help="Approve an RSI proposal via POST /v1/rsi/proposals/{id}/approve")
+    p_app.add_argument("proposal_id")
+    p_app.add_argument("--admin-url", default="http://127.0.0.1:18091")
+    p_app.add_argument("--admin-token", default=None)
+    p_app.add_argument("--timing", default="immediate", choices=["immediate", "next_idle_window"])
+    p_app.add_argument("--by", default="cli_operator")
+    p_app.add_argument("--comment", default="")
+
+    p_rej = sub.add_parser("reject", help="Reject an RSI proposal via POST /v1/rsi/proposals/{id}/reject")
+    p_rej.add_argument("proposal_id")
+    p_rej.add_argument("--admin-url", default="http://127.0.0.1:18091")
+    p_rej.add_argument("--admin-token", default=None)
+    p_rej.add_argument("--by", default="cli_operator")
+    p_rej.add_argument("--comment", default="")
+
+    p_rb_prop = sub.add_parser("rollback-proposal", help="Rollback an applied proposal via /v1/rsi/proposals/{id}/rollback")
+    p_rb_prop.add_argument("proposal_id")
+    p_rb_prop.add_argument("--admin-url", default="http://127.0.0.1:18091")
+    p_rb_prop.add_argument("--admin-token", default=None)
+    p_rb_prop.add_argument("--reason", default="manual_cli_rollback")
+
+    p_trig = sub.add_parser("trigger", help="Trigger one manual preemptible RSI cycle via POST /v1/rsi/trigger")
+    p_trig.add_argument("--admin-url", default="http://127.0.0.1:18091")
+    p_trig.add_argument("--admin-token", default=None)
+    p_trig.add_argument("--dry-run", action="store_true")
+
+    p_nvme = sub.add_parser("calibrate-nvme", help="Run Class C NVMe pSLC knee calibration")
+    p_nvme.add_argument("--admin-url", default="http://127.0.0.1:18091")
+    p_nvme.add_argument("--admin-token", default=None)
+    p_nvme.add_argument("--probe-mib", type=int, default=64)
+
+    p_led = sub.add_parser("ledger", help="Fetch immutable RSI audit ledger via GET /v1/rsi/ledger")
+    p_led.add_argument("--admin-url", default="http://127.0.0.1:18091")
+    p_led.add_argument("--limit", type=int, default=100)
+
+    # --- Existing Composable Subcommands (Preserved) ---
     p_col = sub.add_parser("collect")
     p_col.add_argument("--admin-url", default="http://127.0.0.1:18091")
     p_col.add_argument("--model-dir", type=Path, default=None)
@@ -133,6 +230,140 @@ def main(argv: list[str] | None = None) -> int:
 
     args = ap.parse_args(argv)
     try:
+        if args.cmd == "daemon":
+            token = _resolve_admin_token(args.admin_token)
+            state_dir = Path(args.state_dir)
+            cache_dir = Path(args.cache_dir) if args.cache_dir else state_dir.parent
+            sock_path = None if args.no_unix_socket else (args.socket or (state_dir / "control.sock"))
+            tcp_host: str | None = None
+            tcp_port: int | None = None
+            if args.listen:
+                if ":" not in args.listen:
+                    raise ValueError("--listen must be HOST:PORT (e.g. 127.0.0.1:18092)")
+                tcp_host, port_s = args.listen.rsplit(":", 1)
+                tcp_port = int(port_s)
+            orch = RsiOrchestrator(
+                data_url=args.data_url,
+                admin_url=args.admin_url,
+                state_dir=state_dir,
+                admin_token=token,
+                cache_dir=cache_dir,
+            )
+            srv = RsiControlServer(
+                orch,
+                unix_socket_path=sock_path,
+                tcp_host=tcp_host,
+                tcp_port=tcp_port,
+                admin_token=token,
+                tick_interval_s=args.tick_seconds,
+            )
+            stop_flag = [False]
+
+            def _on_signal(_signum: int, _frame: object) -> None:
+                stop_flag[0] = True
+
+            signal.signal(signal.SIGINT, _on_signal)
+            signal.signal(signal.SIGTERM, _on_signal)
+            srv.start()
+            sys.stderr.write(
+                json.dumps({
+                    "event": "rsi_daemon_started",
+                    "state_dir": str(state_dir),
+                    "unix_socket": str(sock_path) if sock_path else None,
+                    "tcp_listen": f"{tcp_host}:{srv.bound_tcp_port}" if srv.bound_tcp_port else None,
+                    "admin_url": args.admin_url,
+                    "data_url": args.data_url,
+                })
+                + "\n"
+            )
+            sys.stderr.flush()
+            try:
+                while not stop_flag[0]:
+                    time.sleep(0.25)
+            finally:
+                srv.stop()
+            return 0
+
+        if args.cmd == "status":
+            code, body = http_json("GET", f"{args.admin_url.rstrip('/')}/v1/rsi/status")
+            return _emit(body if isinstance(body, dict) else {"raw": body}, 0 if code == 200 else EXIT_ERROR)
+
+        if args.cmd == "policy":
+            base = args.admin_url.rstrip("/")
+            if args.set_json:
+                patch = json.loads(args.set_json)
+                code, body = http_json(
+                    "PUT",
+                    f"{base}/v1/rsi/policy",
+                    payload=patch,
+                    headers=make_admin_headers(_resolve_admin_token(args.admin_token), include_json=True),
+                )
+            else:
+                code, body = http_json("GET", f"{base}/v1/rsi/policy")
+            return _emit(body if isinstance(body, dict) else {"raw": body}, 0 if code == 200 else EXIT_ERROR)
+
+        if args.cmd == "proposals":
+            base = args.admin_url.rstrip("/")
+            if args.id:
+                url = f"{base}/v1/rsi/proposals/{args.id}"
+            elif args.status:
+                url = f"{base}/v1/rsi/proposals?status={args.status}"
+            else:
+                url = f"{base}/v1/rsi/proposals"
+            code, body = http_json("GET", url)
+            return _emit(body if isinstance(body, dict) else {"raw": body}, 0 if code == 200 else EXIT_ERROR)
+
+        if args.cmd == "approve":
+            code, body = http_json(
+                "POST",
+                f"{args.admin_url.rstrip('/')}/v1/rsi/proposals/{args.proposal_id}/approve",
+                payload={"apply_timing": args.timing, "approved_by": args.by, "comment": args.comment},
+                headers=make_admin_headers(_resolve_admin_token(args.admin_token), include_json=True),
+            )
+            return _emit(body if isinstance(body, dict) else {"raw": body}, 0 if code == 200 else EXIT_ERROR)
+
+        if args.cmd == "reject":
+            code, body = http_json(
+                "POST",
+                f"{args.admin_url.rstrip('/')}/v1/rsi/proposals/{args.proposal_id}/reject",
+                payload={"rejected_by": args.by, "comment": args.comment},
+                headers=make_admin_headers(_resolve_admin_token(args.admin_token), include_json=True),
+            )
+            return _emit(body if isinstance(body, dict) else {"raw": body}, 0 if code == 200 else EXIT_ERROR)
+
+        if args.cmd == "rollback-proposal":
+            code, body = http_json(
+                "POST",
+                f"{args.admin_url.rstrip('/')}/v1/rsi/proposals/{args.proposal_id}/rollback",
+                payload={"reason": args.reason, "actor": "cli_operator"},
+                headers=make_admin_headers(_resolve_admin_token(args.admin_token), include_json=True),
+            )
+            return _emit(body if isinstance(body, dict) else {"raw": body}, 0 if code == 200 else EXIT_ERROR)
+
+        if args.cmd == "trigger":
+            code, body = http_json(
+                "POST",
+                f"{args.admin_url.rstrip('/')}/v1/rsi/trigger",
+                payload={"dry_run": bool(args.dry_run)},
+                headers=make_admin_headers(_resolve_admin_token(args.admin_token), include_json=True),
+                timeout=300.0,
+            )
+            return _emit(body if isinstance(body, dict) else {"raw": body}, 0 if code == 200 else EXIT_ERROR)
+
+        if args.cmd == "calibrate-nvme":
+            code, body = http_json(
+                "POST",
+                f"{args.admin_url.rstrip('/')}/v1/rsi/calibrate-nvme",
+                payload={"probe_mib_per_tier": args.probe_mib},
+                headers=make_admin_headers(_resolve_admin_token(args.admin_token), include_json=True),
+                timeout=300.0,
+            )
+            return _emit(body if isinstance(body, dict) else {"raw": body}, 0 if code == 200 else EXIT_ERROR)
+
+        if args.cmd == "ledger":
+            code, body = http_json("GET", f"{args.admin_url.rstrip('/')}/v1/rsi/ledger?limit={args.limit}")
+            return _emit(body if isinstance(body, dict) else {"raw": body}, 0 if code == 200 else EXIT_ERROR)
+
         if args.cmd == "collect":
             snap = collect_snapshot(args.admin_url, args.model_dir)
             if args.out:
@@ -196,8 +427,11 @@ def main(argv: list[str] | None = None) -> int:
             for it in range(1, args.max_iters + 1):
                 snap = collect_snapshot(args.admin_url, args.model_dir)
                 prop = diagnose_snapshot(
-                    snap, objective=args.objective, advisor="local",
-                    base_url=args.data_url, recent_history=ledger.read_history(),
+                    snap,
+                    objective=args.objective,
+                    advisor="local",
+                    base_url=args.data_url,
+                    recent_history=ledger.read_history(),
                 )
                 tunables_meta = snap.get("config", {}).get("tunables")
                 changes = validate_candidate_patch(

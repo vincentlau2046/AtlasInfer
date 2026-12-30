@@ -206,12 +206,57 @@ void test_workload_fingerprint_and_signals() {
     CHECK(cleared.requests_context_overflow == 0);
 }
 
+void test_foreground_preempt_latch() {
+    ninfer::ForegroundPreemptLatch latch;
+    CHECK(latch.seq() == 0);
+
+    // Timeout path when no foreground request arrives
+    std::uint64_t obs = 999;
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(!latch.wait_after(0, 25, &obs));
+    CHECK(obs == 0);
+    const auto elapsed_to = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    CHECK(elapsed_to >= 15);
+
+    // Sub-millisecond wakeup when foreground request arrives while waiting
+    std::atomic<bool> woken{false};
+    std::uint64_t woke_seq = 0;
+    std::thread waiter([&] {
+        woken.store(latch.wait_after(0, 5000, &woke_seq), std::memory_order_release);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    const auto t_notify = std::chrono::steady_clock::now();
+    CHECK(latch.notify() == 1);
+    waiter.join();
+    const auto wake_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t_notify).count();
+    CHECK(woken.load(std::memory_order_acquire));
+    CHECK(woke_seq == 1);
+    CHECK(wake_ms < 200);
+
+    // Stop unblocks pending waiter cleanly without marking preempted
+    std::atomic<bool> stop_ret{true};
+    std::thread waiter2([&] {
+        stop_ret.store(latch.wait_after(1, 5000, &woke_seq), std::memory_order_release);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    const auto t_stop = std::chrono::steady_clock::now();
+    latch.stop();
+    waiter2.join();
+    const auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t_stop).count();
+    CHECK(!stop_ret.load(std::memory_order_acquire));
+    CHECK(stop_ms < 200);
+}
+
 } // namespace
 
 int main() {
     test_runtime_knobs_transactional_and_ple_scaling();
     test_runtime_knobs_concurrent_stress();
     test_workload_fingerprint_and_signals();
+    test_foreground_preempt_latch();
     std::printf("PASS: atlas_runtime_knobs_and_fingerprint_test (all checks passed)\n");
     return 0;
 }

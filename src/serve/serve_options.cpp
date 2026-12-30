@@ -1093,6 +1093,13 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             }
             continue;
         }
+        if (arg == "--rsi-control-endpoint") {
+            options.rsi_control_endpoint = require_value("--rsi-control-endpoint");
+            if (options.rsi_control_endpoint.empty()) {
+                throw std::invalid_argument("--rsi-control-endpoint must not be empty");
+            }
+            continue;
+        }
         if (arg == "--model-id") {
             options.model_id_override = require_value("--model-id");
             if (options.model_id_override->empty()) {

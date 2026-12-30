@@ -1,6 +1,6 @@
 # AtlasInfer
 
-AtlasInfer 0.2.25 用一张 NVIDIA GPU 为本机应用和 Coding Agent 提供 OpenAI Chat Completions 与 Anthropic Messages 接口。当前统一容器镜像（`atlasinfer:0.2.25-sm120a`）验证于 **Linux x86_64、RTX 5090 D 32 GB**，支持两大 NVFP4 本地主力模型：
+AtlasInfer 0.2.26 用一张 NVIDIA GPU 为本机应用和 Coding Agent 提供 OpenAI Chat Completions 与 Anthropic Messages 接口。当前统一容器镜像（`atlasinfer:0.2.26-sm120a`）验证于 **Linux x86_64、RTX 5090 D 32 GB**，支持两大 NVFP4 本地主力模型：
 
 - **Meta Muse Glimmer 1.5 30B NVFP4**（52 层 Dense SWA/Global-NoPE + 内置 DFlash2 推测草稿器 + ViT-G/14 视觉塔，默认 64K 上下文、8 路并发、INT8 KV + 7-token DFlash2 + Quartet-GDS + 零影子页缓存 + 自适配主机缓存 + Muse ATEM `to=self` SpecStitch）
 - **Qwen4-35B-A3B NVFP4**（MoE + 40 GiB 磁盘直读 PLE 表，默认 32K 上下文、8 路并发、`rk8v4` KV + `quartet-cost-aware` + 自适配主机缓存）
@@ -17,7 +17,7 @@ cd AtlasInfer
 ./scripts/build-image.sh
 ```
 
-统一镜像标签为 `atlasinfer:0.2.25-sm120a`。容器默认启用只读根文件系统（`--read-only --cap-drop=ALL`）、32 GiB 磁盘缓存自动配额（`ATLASINFER_DISK_KV_GIB`）与可选管理写鉴权（`ATLASINFER_ADMIN_TOKEN`）；模型只读挂载，缓存留在宿主机，启动脚本仅使用本地镜像。本版本未发布公共镜像或 pip 包。
+统一镜像标签为 `atlasinfer:0.2.26-sm120a`。容器默认启用只读根文件系统（`--read-only --cap-drop=ALL`）、32 GiB 磁盘缓存自动配额（`ATLASINFER_DISK_KV_GIB`）与可选管理写鉴权（`ATLASINFER_ADMIN_TOKEN`）；模型只读挂载，缓存留在宿主机，启动脚本仅使用本地镜像。本版本未发布公共镜像或 pip 包。
 
 ## 启动 Meta Muse Glimmer 1.5 30B NVFP4
 
@@ -63,7 +63,7 @@ export ATLASINFER_MODEL_DIR="$HOME/models/qwen4-35b-a3b-ninfer"
 python3.11 scripts/atlasinfer-doctor.py --model both
 
 # 一键导出自包含离线交付包（OCI tar + manifest.json + SHA256SUMS + verify-and-load.sh + 部署模板）
-./scripts/export-offline-bundle.sh --out-dir dist/atlasinfer-0.2.25-offline-sm120a
+./scripts/export-offline-bundle.sh --out-dir dist/atlasinfer-0.2.26-offline-sm120a
 
 # 采集严格脱敏的排障压缩包（零 Prompt、零令牌、零 GPU UUID、脱敏用户名）
 python3.11 scripts/atlasinfer-support-bundle.py --admin-url http://127.0.0.1:18091 --container atlasinfer-muse-glimmer -o /tmp/atlasinfer-support.tar.gz

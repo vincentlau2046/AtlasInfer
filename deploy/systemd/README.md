@@ -37,3 +37,19 @@ systemctl --user stop atlasinfer-muse-glimmer.service
 ```
 
 > 切勿同时在单张 32 GB GPU 上启用 `atlasinfer-muse-glimmer.service` 与 `atlasinfer-qwen4.service`（两者各自占用约 26–31 GiB 显存）。
+
+## 可选：启用 RSI 闲时自优化编排器（`atlasinfer-rsi.service`）
+
+`deploy/systemd/atlasinfer-rsi.service` 运行轻量级宿主机 Python 守护进程，通过共享缓存目录中的 `control.sock`（权限 `0600`）自动接入容器管理面 `:18091/v1/rsi/*`，无需开放任何额外端口：
+
+```bash
+cp deploy/systemd/atlasinfer-rsi.service ~/.config/systemd/user/
+cat > ~/.config/atlasinfer/rsi.env <<'EOF'
+ATLASINFER_CACHE_DIR=/path/to/cache/muse-glimmer-1.5
+ATLASINFER_ADMIN_TOKEN=same-token-as-engine
+EOF
+chmod 600 ~/.config/atlasinfer/rsi.env
+systemctl --user daemon-reload
+systemctl --user enable --now atlasinfer-rsi.service
+curl -fsS http://127.0.0.1:18091/v1/rsi/status
+```

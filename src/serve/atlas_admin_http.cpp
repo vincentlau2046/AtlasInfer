@@ -129,7 +129,9 @@ nlohmann::json build_atlas_status_json(
     std::optional<ModelState> model_state,
     const LoadCapacity* capacity,
     const LoadSample* sample,
-    std::span<const ninfer::GpuReading> gpus) {
+    std::span<const ninfer::GpuReading> gpus,
+    std::optional<std::uint32_t> foreground_active_requests,
+    std::uint64_t foreground_request_seq) {
     const auto host_acc    = ninfer::snapshot_host_residency_accounting();
     const auto cg          = ninfer::artifact::read_cgroup_v2_memory();
     const auto storage_tel = ninfer::snapshot_storage_io_telemetry();
@@ -246,7 +248,10 @@ nlohmann::json build_atlas_status_json(
         {"tool_loop_guarded", ninfer::serve::snapshot_tool_loop_guarded_total()},
         {"runtime_knobs_generation", ninfer::runtime_knobs_generation()},
         {"runtime_knobs_overridden", ninfer::runtime_knobs_overridden_keys()},
-        {"idle_seconds", ninfer::current_workload_idle_seconds(active)},
+        {"foreground_active_requests", foreground_active_requests.value_or(active)},
+        {"foreground_request_seq", foreground_request_seq},
+        {"idle_seconds",
+         ninfer::current_workload_idle_seconds(foreground_active_requests.value_or(active))},
         {"metrics_window_id", current_atlas_metrics_window_id()},
     };
     return j;
@@ -858,11 +863,15 @@ ninfer::RuntimeKnobsPatchResult apply_atlas_runtime_knobs_patch_json(const nlohm
     return ninfer::apply_runtime_knobs_patch(patch);
 }
 
-nlohmann::json build_atlas_workload_profile_json(const ServeOptions& options,
-                                                 std::string_view model_id,
-                                                 std::optional<ModelState> model_state,
-                                                 std::uint32_t active_requests) {
-    const auto fp      = ninfer::snapshot_workload_fingerprint(active_requests);
+nlohmann::json build_atlas_workload_profile_json(
+    const ServeOptions& options,
+    std::string_view model_id,
+    std::optional<ModelState> model_state,
+    std::uint32_t active_requests,
+    std::optional<std::uint32_t> foreground_active_requests,
+    std::uint64_t foreground_request_seq) {
+    const std::uint32_t fg_active = foreground_active_requests.value_or(active_requests);
+    const auto fp      = ninfer::snapshot_workload_fingerprint(fg_active);
     const auto storage = ninfer::snapshot_storage_io_telemetry();
     const auto knobs   = ninfer::snapshot_runtime_knobs();
     const auto signals = ninfer::classify_workload_signals(fp, storage, knobs);
@@ -897,6 +906,8 @@ nlohmann::json build_atlas_workload_profile_json(const ServeOptions& options,
         {"build_version", options.build_version},
         {"state", atlas_residency_state_name(model_state)},
         {"active_requests", active_requests},
+        {"foreground_active_requests", fg_active},
+        {"foreground_request_seq", foreground_request_seq},
         {"idle_seconds", fp.idle_seconds},
         {"window_started_unix_s", fp.window_started_unix_s},
         {"last_activity_unix_s", fp.last_activity_unix_s},

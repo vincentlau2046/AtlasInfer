@@ -2,6 +2,12 @@
 # Composable Agent-CLI wrapper for AtlasInfer RSI (strict JSON stdout, deterministic exit codes).
 set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-PYTHON="${ATLASINFER_PYTHON:-python3.11}"
+if [[ -n "${ATLASINFER_PYTHON:-}" ]]; then
+  PYTHON="$ATLASINFER_PYTHON"
+elif command -v python3.11 >/dev/null 2>&1; then
+  PYTHON="python3.11"
+else
+  PYTHON="python3"
+fi
 export PYTHONPATH="${ROOT}${PYTHONPATH:+:$PYTHONPATH}"
 exec "$PYTHON" -m tools.atlas.rsi.cli "$@"

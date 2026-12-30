@@ -322,4 +322,36 @@ std::vector<WorkloadSignal> classify_workload_signals(const WorkloadFingerprintS
     return signals;
 }
 
+std::uint64_t ForegroundPreemptLatch::notify() noexcept {
+    std::uint64_t next = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        next = seq_.fetch_add(1, std::memory_order_acq_rel) + 1ULL;
+    }
+    cv_.notify_all();
+    return next;
+}
+
+void ForegroundPreemptLatch::stop() noexcept {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stopping_ = true;
+    }
+    cv_.notify_all();
+}
+
+bool ForegroundPreemptLatch::wait_after(std::uint64_t since_seq, std::uint32_t timeout_ms,
+                                        std::uint64_t* observed_seq) noexcept {
+    std::unique_lock<std::mutex> lock(mutex_);
+    const auto pred = [this, since_seq]() noexcept {
+        return stopping_ || seq_.load(std::memory_order_acquire) > since_seq;
+    };
+    if (!pred() && timeout_ms > 0U) {
+        cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms), pred);
+    }
+    const std::uint64_t cur = seq_.load(std::memory_order_acquire);
+    if (observed_seq != nullptr) { *observed_seq = cur; }
+    return cur > since_seq;
+}
+
 } // namespace ninfer

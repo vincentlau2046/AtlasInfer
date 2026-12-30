@@ -78,9 +78,12 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
     const auto is_cancelled = [&req, cancel_flag] {
         return cancel_flag->load(std::memory_order_acquire) || client_disconnected(req);
     };
+    const bool is_rsi_probe = is_authorized_rsi_probe(req);
+    notify_foreground_arrival_if_needed(is_rsi_probe);
     const RequestLogMetadata metadata{.model                  = request.model,
                                       .stream                 = request.stream,
-                                      .output_tokens_explicit = request.output_tokens_explicit};
+                                      .output_tokens_explicit = request.output_tokens_explicit,
+                                      .is_rsi_probe           = is_rsi_probe};
     PreparedRequest prepared;
     offer_answer_now(request.generation);
     try {

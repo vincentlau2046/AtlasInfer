@@ -4,7 +4,10 @@
 #include "ninfer/storage_io_telemetry.h"
 
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -82,5 +85,36 @@ void reset_workload_fingerprint() noexcept;
 classify_workload_signals(const WorkloadFingerprintSnapshot& fp,
                           const StorageIoTelemetry& storage,
                           const RuntimeKnobsSnapshot& knobs);
+
+// Sub-millisecond foreground-request preemption latch for idle RSI trials.
+// Real (non-probe) user requests call notify(); idle RSI sidecars long-poll wait_after().
+class ForegroundPreemptLatch {
+public:
+    ForegroundPreemptLatch() = default;
+    ForegroundPreemptLatch(const ForegroundPreemptLatch&) = delete;
+    ForegroundPreemptLatch& operator=(const ForegroundPreemptLatch&) = delete;
+
+    // Atomically increments the foreground request sequence and wakes all waiters.
+    std::uint64_t notify() noexcept;
+
+    // Marks the latch stopping and wakes all waiters immediately (called on server stop).
+    void stop() noexcept;
+
+    // Current monotonic foreground request sequence number.
+    [[nodiscard]] std::uint64_t seq() const noexcept {
+        return seq_.load(std::memory_order_acquire);
+    }
+
+    // Blocks until seq() > since_seq, stop() is called, or timeout_ms elapses.
+    // Returns true iff seq() > since_seq (a real foreground request arrived).
+    bool wait_after(std::uint64_t since_seq, std::uint32_t timeout_ms,
+                    std::uint64_t* observed_seq = nullptr) noexcept;
+
+private:
+    mutable std::mutex mutex_;
+    std::condition_variable cv_;
+    std::atomic<std::uint64_t> seq_{0};
+    bool stopping_ = false;
+};
 
 } // namespace ninfer
