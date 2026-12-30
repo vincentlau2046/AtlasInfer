@@ -1,8 +1,29 @@
 # Qwen4-35B 容器验证记录
 
-2026-12-30，Ubuntu 26.04.1 x86_64，一张 RTX 5090 D 32 GB，驱动 615.71.09，Docker 29.1.3，NVIDIA Container Toolkit 1.20.1。使用已有工具链缓存离线构建 `sm_120a` 统一镜像（`./scripts/build-image.sh --offline`）。实测 `nvcc 13.1.115`、`libcudart 13.1.80`、`cuBLAS 13.2.2.2`。产品版本以 [ORIGIN.json](../ORIGIN.json)（`0.2.21`）为准，镜像内原生程序报告 `ninfer-serve untagged+unknown`，需用镜像摘要核对具体构建。模型与表的摘要见[部署说明](qwen4-deployment.md)。仅复核此单卡 Linux 平台，未测 Windows、多 GPU、其他 GPU 架构、长时间压测或客户现场。镜像构建和归档不包含模型权重。
+2026-12-30，Ubuntu 26.04.1 x86_64，一张 RTX 5090 D 32 GB，驱动 615.71.09，Docker 29.1.3，NVIDIA Container Toolkit 1.20.1。使用已有工具链缓存离线构建 `sm_120a` 统一镜像（`./scripts/build-image.sh --offline`）。实测 `nvcc 13.1.115`、`libcudart 13.1.80`、`cuBLAS 13.2.2.2`。自 `v0.2.22` 起，构建期自动注入 `ORIGIN.json` 版本号与提交短 SHA，镜像内二进制、`/healthz`、`X-NInfer-Version` 与 `/v1/status.build_version` 均统一上报真实版本 `0.2.22+496b5aae7`（不再报告 `untagged+unknown`）。模型与表的摘要见[部署说明](qwen4-deployment.md)。仅复核此单卡 Linux 平台，未测 Windows、多 GPU、其他 GPU 架构、长时间压测或客户现场。镜像构建和归档不包含模型权重。
 
-## 交付物与真实 AtlasFabric 网关闭环（v0.2.21）
+## 交付物、只读容器安全加固与连续 3 轮同盘 PLE 退避实测（v0.2.22）
+
+| 交付物 | 值 |
+|---|---|
+| 统一镜像标签 | `atlasinfer:0.2.22-sm120a` |
+| 本地 OCI 镜像摘要（ID） | `sha256:b6998be0fdef78137bdf037e884c2465a0b9bc2dfe83243f539f871f841dc364` |
+| 容器内真实二进制版本 | `ninfer-serve 0.2.22+496b5aae7 (nvcc 13.1.115, 120a)` |
+| `docker save` 离线归档大小 | `560 MiB` |
+| `docker save` 归档 SHA-256 | `abee0f883374092b9c1fa225820f262dd0f6631691493d05d6e4e11a70ee68ca` |
+
+- **只读容器与动态配置核验**：`scripts/qwen4-35b.sh` 默认以 `--read-only --tmpfs /tmp:rw,nosuid,nodev,size=256m --cap-drop=ALL --disk-kv-gib 32` 启动 `persistent` 档位；`/debug/config` 返回 `model_family=qwen4_exp`、`kv_dtype.allowed=["rk8v4","nvfp4","rk4v4","fp8","bf16"]`、`disk_kv_gib=32`；`scripts/atlasfabric.py direct` 5/5 全过。
+- **共享单块 NVMe 连续 3 轮背靠背 8 路 74 轮压力实测（紧接 Muse 14 GiB 写入后零冷却，累计连续写入 ~41 GiB）**：
+
+| 连续轮次 | 耗时（s） | token/s | 首内容 P50 | 首内容 P95 | Gap P99 / Max (ms) | ≥1s 卡顿 | Sync Spill | PLE P50/P99/Max (ms) | 读让路 / 退避 | 磁盘缓存 (MiB) | 状态 |
+|---|---:|---:|---:|---:|---|---:|---:|---|---|---:|---|
+| Run #1（+11 GiB） | 21.52 | **200.83** | 1065.4 | 5316.1 | 338.1 / **447.0** | **0** | **0** | **0.5 / 5.0 / 19.6** | 0 / 1 | 10,967 | **`ok`** |
+| Run #2（累计 ~40 GiB） | 24.98 | 173.77 | 1183.7 | 3976.4 | 292.2 / 1008.2 | 1 | **0** | **1.0 / 20.0 / 23.0** | **37** / 1 | 25,654 | **`ok`** |
+| Run #3（热盘恢复） | **20.69** | **210.53** | 1343.7 | **2123.1** | **178.1** / 1353.7 | 1 | **0** | 1.0 / 50.0 / 58.0 | 17 / 1 | 26,682 | `degraded_ple_read_tail` |
+
+- **停机与不变量**：`STOP = 0.77 s`，全部 3 轮 `spill_sync_count=0`、`restore_write_overlaps=0`、`swap_delta_mib=0.0`、`host_weight_shadow_mib=0.0`。4 档 PLE 读尾退避（新增 `15–25 ms → 96 MiB/s 512 KiB` 与 `>=25 ms` 暂停退避）将连续写入第 2 轮的 PLE P99 从 `v0.2.20` 的 `100.0 ms` 压低至 **`20.0 ms`（5× 改善，保持 `ok`）**；诚实披露：第 3 轮在同块消费级 NVMe 累计持续写入 ~41 GiB 叠加大量磁盘恢复读后，物理盘内部 GC 仍引发 50 ms P99（较 `v0.2.20` 100 ms 减半），高持续负载生产场景仍建议将 `ATLASINFER_CACHE_DIR` 与 40 GiB PLE 表分置不同 NVMe。
+
+## 历史交付物与真实 AtlasFabric 网关闭环（v0.2.21）
 
 | 交付物 | 值 |
 |---|---|

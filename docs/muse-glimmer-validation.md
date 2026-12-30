@@ -1,5 +1,23 @@
 # Meta Muse Glimmer 1.5 30B NVFP4 容器验证记录
 
+## 7. `v0.2.22` 商用契约冻结、只读容器安全加固与磁盘配额自清理验收
+
+### 7.1 交付物与离线加载演练（`v0.2.22`）
+
+| 交付物 | 值 |
+|---|---|
+| 统一镜像标签 | `atlasinfer:0.2.22-sm120a` |
+| 代码提交 / 容器内真实版本 | `496b5aae7` / `ninfer-serve 0.2.22+496b5aae7 (nvcc 13.1.115, 120a)`（彻底消除 `untagged+unknown`） |
+| 本地 OCI 镜像摘要（ID） | `sha256:b6998be0fdef78137bdf037e884c2465a0b9bc2dfe83243f539f871f841dc364` |
+| `docker save` 离线归档大小 | `560 MiB` |
+| `docker save` 归档 SHA-256 | `abee0f883374092b9c1fa225820f262dd0f6631691493d05d6e4e11a70ee68ca` |
+
+- **离线闭环与单测**：完成 `docker save → sha256sum → docker rmi → docker load` 字节一致验证；7/7 架构守卫、18/18 Python 单测（含 RSI 白名单模型分族、存储 I/O 硬门禁与 `/readyz` 探针测试）与 7/7 RTX 5090 D GPU 单测（含 3 次连续复跑 `ninfer_context_image_store_test` 验证普通文件 `.tmp` 清理零竞态）全绿。
+- **只读根安全基线与管理写鉴权**：以 `--read-only --tmpfs /tmp:rw,nosuid,nodev,size=256m --cap-drop=ALL --disk-kv-gib 32 --admin-token <tok>` 启动 Muse 1.5 `balanced` 正常就绪；`/healthz`、`X-NInfer-Version` 与 `/v1/status.build_version` 均上报 `0.2.22+496b5aae7`；`/debug/config` 返回 `model_family=muse_glimmer`、`kv_dtype.allowed=["int8","k8v4","bf16","nvfp4"]` 与 `disk_kv_gib=32`；`/v1/status` 新增 `specstitch`、`tier_restore`、`tool_loop_guarded`、`disk_cache_*` 与 `spill_ple_backoffs` 汇总；无令牌/错令牌调用 `/admin/{metrics/reset,cache/evict,model/sleep}` 均返回 `HTTP 401`，`Bearer` 与 `x-api-key` 均返回 `HTTP 200`；`scripts/atlasfabric.py direct` 5/5 全过。
+- **8 路 74 轮与启动磁盘配额回收实测**：两次 8 路 74 轮实测分别录得 `202.30 tok/s`（`22.15 s`、`first50 785.8 ms`、`STOP 2.93 s`）与重载镜像 `167.32 tok/s`（`25.75 s`、`first50 639.6 ms`、`STOP 2.89 s`），全程 `spill_sync_count=0`、`restore_write_overlaps=0`、`swap=0.0`、`storage_io_status=ok`（冷启动首波次仍存在 2 次 >1 s 间隔，排入 `v0.2.23` 优化）。随后在 `14 GiB / 54 文件` 的落盘目录注入孤儿 `crash-orphan.img.tmp` 并以 `ATLASINFER_DISK_KV_GIB=1` 重启：孤儿 `.tmp` 自动清除、最旧 **50** 个 `.img` 自动裁剪至 `864.4 MiB / 4 文件`（严格低于 `1024 MiB` 配额），`/v1/status` 准确持久化上报 `disk_cache_budget_mib=1024.0`、`disk_cache_used_mib=864.38`、`disk_cache_evictions=50`、`storage_io_status=ok`。
+
+---
+
 2026-12-29，Ubuntu 26.04.1 x86_64，单卡 NVIDIA GeForce RTX 5090 D 32 GB，驱动 615.71.09，Docker 29.1.3，NVIDIA Container Toolkit 1.20.1。离线构建 `sm_120a` 统一镜像（`./scripts/build-image.sh --offline`），容器内存硬限 `--memory=24g --memory-swap=24g`，所有缓存目录均位于真实 NVMe SSD 文件系统（非 tmpfs）。模型权重：`Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer`（19,305,465,860 字节，SHA-256 `8233f24ad7c3e6c3572f78cb4946a2f8f8c2b12426ab5721e39ef08fc0de86da`）。仅复核此单卡 Linux 平台，未测 Windows、多 GPU、其他 GPU 架构或长时间烤机。
 
 ## 1. 交付物与离线加载演练（v0.2.17）
