@@ -278,6 +278,11 @@ private:
     void handle_atlas_admin_model_sleep(const httplib::Request& req, httplib::Response& res);
     void handle_atlas_admin_model_unload(const httplib::Request& req, httplib::Response& res);
     void handle_atlas_admin_model_wake(const httplib::Request& req, httplib::Response& res);
+    void handle_atlas_runtime_knobs_get(httplib::Response& res) const;
+    void handle_atlas_runtime_knobs_patch(const httplib::Request& req, httplib::Response& res);
+    void handle_atlas_runtime_knobs_reset(const httplib::Request& req, httplib::Response& res);
+    void handle_atlas_workload_profile_get(httplib::Response& res) const;
+    void handle_atlas_workload_profile_reset(const httplib::Request& req, httplib::Response& res);
 
     void record_request_start(const RequestLogContext& context);
     void record_request_rejected(const RequestRejectionLogContext& context);
@@ -321,6 +326,7 @@ private:
     httplib::Server stats_server_;
     std::thread stats_listener_;
     std::atomic<std::uint64_t> request_seq_{0};
+    std::atomic<std::uint32_t> active_http_requests_{0};
     std::mutex stats_mutex_;
     std::condition_variable stats_cv_;
     std::thread stats_thread_;

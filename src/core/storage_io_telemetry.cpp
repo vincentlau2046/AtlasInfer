@@ -1,4 +1,5 @@
 #include "ninfer/storage_io_telemetry.h"
+#include "ninfer/runtime_knobs.h"
 
 #include <algorithm>
 #include <array>
@@ -186,16 +187,19 @@ AdaptiveSpillWriteProfile compute_adaptive_spill_write_profile(
     out.chunk_bytes    = kDefaultSpillChunkBytes;
     out.pause_writes   = false;
     if (!ple_active_recently) { return out; }
+    const double pause_ms    = runtime_knob_ple_backoff_pause_ms();
+    const double severe_ms   = pause_ms * 0.60;
+    const double elevated_ms = pause_ms * 0.32;
     std::uint64_t adaptive_cap = kPleHealthySpillCapMiBs;
     std::uint64_t chunk_bytes  = kPleSpillChunkBytes;
-    if (recent_ple_max_ms >= kPleCriticalPauseMs) {
+    if (recent_ple_max_ms >= pause_ms) {
         adaptive_cap     = kPleCriticalSpillCapMiBs;
         chunk_bytes      = kPleSevereChunkBytes;
         out.pause_writes = true;
-    } else if (recent_ple_max_ms >= kPleSevereThrottleMs) {
+    } else if (recent_ple_max_ms >= severe_ms) {
         adaptive_cap = kPleSevereSpillCapMiBs;
         chunk_bytes  = kPleSevereChunkBytes;
-    } else if (recent_ple_max_ms >= kPleElevatedThrottleMs) {
+    } else if (recent_ple_max_ms >= elevated_ms) {
         adaptive_cap = kPleElevatedSpillCapMiBs;
     }
     out.rate_cap_mib_s =

@@ -1,6 +1,8 @@
 #include "serve/http_server.h"
 
 #include "artifact/host_weight_evictor.h"
+#include "ninfer/runtime_knobs.h"
+#include "ninfer/workload_fingerprint.h"
 #include "serve/atlas_admin_http.h"
 #include "serve/atlas_agent_http.h"
 #include "serve/openai_chat.h"
@@ -433,6 +435,8 @@ std::shared_ptr<HttpServer::RequestLifecycle> HttpServer::begin_request(RequestL
 void HttpServer::record_request_start(const RequestLogContext& context) {
     request_jsonl_.write_request_start(context);
     operational_log_.request_start(context);
+    const std::uint32_t conc = active_http_requests_.fetch_add(1, std::memory_order_relaxed) + 1U;
+    ninfer::record_workload_request_admitted(conc);
 }
 
 void HttpServer::record_request_rejected(const RequestRejectionLogContext& context) {
@@ -443,6 +447,7 @@ void HttpServer::record_request_rejected(const RequestRejectionLogContext& conte
         console_stats_->request_rejected(
             make_request_failure(RequestFailurePhase::Prepare, context.error));
     }
+    ninfer::record_workload_request_rejected(context.error.code == "context_length_exceeded");
 }
 
 void HttpServer::record_request_done(const RequestLogContext& context,
@@ -451,6 +456,26 @@ void HttpServer::record_request_done(const RequestLogContext& context,
     metrics_.record_done(outcome);
     operational_log_.request_done(context, outcome);
     if (console_stats_) { console_stats_->request_done(outcome); }
+    std::uint32_t prev = active_http_requests_.load(std::memory_order_relaxed);
+    while (prev > 0U &&
+           !active_http_requests_.compare_exchange_weak(prev, prev - 1U,
+                                                        std::memory_order_relaxed)) {}
+    ninfer::WorkloadRequestSample sample;
+    sample.prompt_tokens = static_cast<std::uint32_t>(std::max(0, outcome.prompt_tokens));
+    sample.reused_prompt_tokens = outcome.metrics.prefix_cache_hit_tokens;
+    sample.output_tokens     = static_cast<std::uint32_t>(std::max(0, outcome.completion_tokens));
+    sample.reasoning_tokens  = static_cast<std::uint32_t>(std::max(0, outcome.reasoning_tokens));
+    sample.concurrent_active = std::max<std::uint32_t>(1U, prev);
+    sample.ttft_ms           = outcome.metrics.ttft_seconds * 1000.0;
+    sample.total_ms          = outcome.metrics.total_seconds * 1000.0;
+    sample.has_tools         = (context.tool_count > 0 || context.has_tool_history);
+    sample.produced_tool_calls = !outcome.tool_calls.empty();
+    sample.cancelled           = (outcome.finish_reason == ninfer::FinishReason::Cancelled);
+    sample.spec_proposed_tokens =
+        outcome.metrics.speculative_draft_tokens + outcome.metrics.ngram_drafted_tokens;
+    sample.spec_accepted_tokens =
+        outcome.metrics.speculative_accepted_tokens + outcome.metrics.ngram_accepted_tokens;
+    ninfer::record_workload_request_completed(sample);
 }
 
 void HttpServer::record_request_failure(const RequestLogContext& context,
@@ -459,6 +484,11 @@ void HttpServer::record_request_failure(const RequestLogContext& context,
     metrics_.record_failure();
     operational_log_.request_failure(context, failure);
     if (console_stats_) { console_stats_->request_failure(failure); }
+    std::uint32_t prev = active_http_requests_.load(std::memory_order_relaxed);
+    while (prev > 0U &&
+           !active_http_requests_.compare_exchange_weak(prev, prev - 1U,
+                                                        std::memory_order_relaxed)) {}
+    ninfer::record_workload_request_failed();
 }
 
 void HttpServer::record_response_failure(std::uint64_t request_id, const RequestFailure& failure) {
@@ -1206,6 +1236,26 @@ void HttpServer::register_stats_routes() {
                        [this](const httplib::Request& req, httplib::Response& res) {
                            handle_atlas_metrics_reset(req, res);
                        });
+    stats_server_.Get("/admin/runtime-knobs",
+                      [this](const httplib::Request&, httplib::Response& res) {
+                          handle_atlas_runtime_knobs_get(res);
+                      });
+    stats_server_.Patch("/admin/runtime-knobs",
+                        [this](const httplib::Request& req, httplib::Response& res) {
+                            handle_atlas_runtime_knobs_patch(req, res);
+                        });
+    stats_server_.Post("/admin/runtime-knobs/reset",
+                       [this](const httplib::Request& req, httplib::Response& res) {
+                           handle_atlas_runtime_knobs_reset(req, res);
+                       });
+    stats_server_.Get("/v1/rsi/workload-profile",
+                      [this](const httplib::Request&, httplib::Response& res) {
+                          handle_atlas_workload_profile_get(res);
+                      });
+    stats_server_.Post("/v1/rsi/workload-profile/reset",
+                       [this](const httplib::Request& req, httplib::Response& res) {
+                           handle_atlas_workload_profile_reset(req, res);
+                       });
     stats_server_.Get("/debug/config",
                       [this](const httplib::Request&, httplib::Response& res) {
                           handle_atlas_debug_config(res);
@@ -1412,6 +1462,81 @@ void HttpServer::handle_atlas_metrics_reset(const httplib::Request& req,
     const std::uint64_t wid = reset_atlas_metrics_window();
     res.status              = 200;
     res.set_content(nlohmann::json{{"ok", true}, {"window_id", wid}}.dump(), "application/json");
+}
+
+void HttpServer::handle_atlas_runtime_knobs_get(httplib::Response& res) const {
+    res.set_header("Cache-Control", "no-store");
+    res.status = 200;
+    res.set_content(build_atlas_runtime_knobs_json(options_, public_model_id_).dump(),
+                    "application/json");
+}
+
+void HttpServer::handle_atlas_runtime_knobs_patch(const httplib::Request& req,
+                                                  httplib::Response& res) {
+    res.set_header("Cache-Control", "no-store");
+    if (!authorize_admin_write(req, res)) { return; }
+    nlohmann::json body;
+    try {
+        body = req.body.empty() ? nlohmann::json::object() : nlohmann::json::parse(req.body);
+    } catch (const std::exception&) {
+        res.status = 400;
+        res.set_content(
+            R"({"ok":false,"error":"request body is not valid JSON"})",
+            "application/json");
+        return;
+    }
+    const auto result = apply_atlas_runtime_knobs_patch_json(body);
+    if (!result.ok) {
+        res.status = 400;
+        res.set_content(
+            nlohmann::json{{"ok", false}, {"generation", result.generation}, {"error", result.error}}
+                .dump(),
+            "application/json");
+        return;
+    }
+    nlohmann::json payload = build_atlas_runtime_knobs_json(options_, public_model_id_);
+    payload["ok"]          = true;
+    payload["applied"]     = result.applied_keys;
+    res.status             = 200;
+    res.set_content(payload.dump(), "application/json");
+}
+
+void HttpServer::handle_atlas_runtime_knobs_reset(const httplib::Request& req,
+                                                  httplib::Response& res) {
+    res.set_header("Cache-Control", "no-store");
+    if (!authorize_admin_write(req, res)) { return; }
+    (void)ninfer::reset_runtime_knobs_to_baseline();
+    nlohmann::json payload = build_atlas_runtime_knobs_json(options_, public_model_id_);
+    payload["ok"]          = true;
+    payload["reset"]       = true;
+    res.status             = 200;
+    res.set_content(payload.dump(), "application/json");
+}
+
+void HttpServer::handle_atlas_workload_profile_get(httplib::Response& res) const {
+    res.set_header("Cache-Control", "no-store");
+    std::optional<ModelState> st;
+    std::uint32_t active = active_http_requests_.load(std::memory_order_relaxed);
+    if (registry_ != nullptr && !public_model_id_.empty()) {
+        if (const auto snap = registry_->status(public_model_id_)) { st = snap->state; }
+        if (auto lease = registry_->observe(public_model_id_)) {
+            const auto sample = load_sample(lease->service());
+            active            = std::max(active, sample.stats.running_requests);
+        }
+    }
+    res.status = 200;
+    res.set_content(
+        build_atlas_workload_profile_json(options_, public_model_id_, st, active).dump(),
+        "application/json");
+}
+
+void HttpServer::handle_atlas_workload_profile_reset(const httplib::Request& req,
+                                                     httplib::Response& res) {
+    res.set_header("Cache-Control", "no-store");
+    if (!authorize_admin_write(req, res)) { return; }
+    ninfer::reset_workload_fingerprint();
+    res.status = 200;
+    res.set_content(nlohmann::json{{"ok", true}, {"reset", true}}.dump(), "application/json");
 }
 
 void HttpServer::handle_atlas_healthz(httplib::Response& res) const {
@@ -2256,6 +2381,7 @@ void HttpServer::attach(ModelRegistry& registry) {
     for (const ModelStatusSnapshot& status : registry.status()) {
         if (auto lease = registry.observe(status.id)) { (void)model_facts(*lease); }
     }
+    initialize_atlas_runtime_knobs(options_);
     // Release: everything above must be visible to a handler that observes ready_ as true. This is
     // the only write, and handlers acquire it in the pre-routing guard before touching registry_.
     ready_.store(true, std::memory_order_release);

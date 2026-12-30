@@ -34,6 +34,7 @@
 #include "ninfer/kv_transforms.h"
 #include "ninfer/observability/execution.h"
 #include "ninfer/request.h"
+#include "ninfer/runtime_knobs.h"
 #include "ninfer/storage_io_telemetry.h"
 #include "ninfer/tier_planner_policy.h"
 #include "runtime/engine/atlas/concurrency_policy.h"
@@ -1642,7 +1643,7 @@ private:
         }
         return atlas::is_redundant_disk_endpoint(
             image.path == PrefixReusePath::PrivateEndpoint, heat(image), forks(image),
-            image.tokens.size(), best_covered);
+            image.tokens.size(), best_covered, runtime_knob_disk_redundant_tail_gap());
     }
 
     [[nodiscard]] static std::vector<std::byte> copy_image_to_staging(const Image& image) {
@@ -2159,13 +2160,16 @@ private:
             const auto* base        = write.pages[at / kPageBytes];
             const std::uint64_t run = std::min<std::uint64_t>(kPageBytes, write.bytes - at);
             for (std::uint64_t off = 0; ok && !write.cancelled && off < run;) {
-                auto profile = current_adaptive_spill_write_profile(write.rate_cap_mib_s);
+                const std::uint64_t effective_rate_cap =
+                    runtime_knob_disk_kv_write_mib_s(write.rate_cap_mib_s);
+                auto profile = current_adaptive_spill_write_profile(effective_rate_cap);
                 if (profile.pause_writes) {
                     record_spill_ple_backoff();
                     for (int slice = 0; slice < 25 && !write.cancelled && profile.pause_writes;
                          ++slice) {
                         std::this_thread::sleep_for(std::chrono::milliseconds(20));
-                        profile = current_adaptive_spill_write_profile(write.rate_cap_mib_s);
+                        profile = current_adaptive_spill_write_profile(
+                            runtime_knob_disk_kv_write_mib_s(write.rate_cap_mib_s));
                     }
                     if (write.cancelled) { break; }
                 }

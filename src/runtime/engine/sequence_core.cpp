@@ -33,6 +33,7 @@
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/speculative_round.h"
 #include "ninfer/storage_io_telemetry.h"
+#include "ninfer/runtime_knobs.h"
 #include "ninfer/think_stitch_policy.h"
 #include "runtime/contract/mtp_adaptive.h"
 #include "runtime/contract/execution.h"
@@ -1506,7 +1507,8 @@ struct SequenceCore<Instance>::Impl {
             if (slot.request && slot.request->decoding) { ++active_decoding; }
         }
         const std::uint32_t pace_limit =
-            atlas::admission_pacing_limit(admission_batch, active_decoding);
+            atlas::admission_pacing_limit(runtime_knob_admission_batch(admission_batch),
+                                          active_decoding);
         std::uint32_t admitted = 0;
         bool moved = false;
         for (;;) {
@@ -1699,9 +1701,11 @@ struct SequenceCore<Instance>::Impl {
     // starvation under steady warm multi-turn traffic); otherwise the shortest remaining prompt
     // runs first, with ties broken by earlier admission ID.
     static bool prefills_before(const Request& a, const Request& b) {
-        const auto priority = [](const Request& r) {
+        const std::uint32_t max_skip = runtime_knob_prefill_max_skip();
+        const auto priority = [max_skip](const Request& r) {
+            const std::uint32_t effective_skips = r.prefill_skips >= max_skip ? kPrefillMaxSkip : 0U;
             return PrefillPriority::prompt(r.prompt_tokens.size(), r.prefilled, r.id,
-                                           r.prefill_skips);
+                                           effective_skips);
         };
         return priority(a) < priority(b);
     }
@@ -1751,10 +1755,12 @@ struct SequenceCore<Instance>::Impl {
                 computed = shared_prefill_step(prefilling);
             } catch (...) { fail(prefilling, std::current_exception()); }
             if (decoding && computed > lead_tokens) {
-                const std::uint32_t chunk = instance.executor->options().prefill_chunk;
+                const std::uint32_t chunk  = instance.executor->options().prefill_chunk;
+                const std::uint32_t rounds =
+                    runtime_knob_decode_rounds_per_prefill(decode_rounds_per_prefill);
                 const std::uint32_t debt =
-                    prefill_delay(decode_rounds_per_prefill, chunk, computed) -
-                    prefill_delay(decode_rounds_per_prefill, chunk, lead_tokens);
+                    prefill_delay(rounds, chunk, computed) -
+                    prefill_delay(rounds, chunk, lead_tokens);
                 decode_run = -static_cast<std::int64_t>(debt);
             }
             return true;
@@ -1928,7 +1934,8 @@ struct SequenceCore<Instance>::Impl {
     // rounds per full chunk, proportionally fewer (at least one) before a shorter step, so a short
     // prompt is not held behind a long chunk's worth of decode rounds.
     [[nodiscard]] std::uint32_t decode_rounds_before(const Request& r) const {
-        return prefill_delay(decode_rounds_per_prefill, instance.executor->options().prefill_chunk,
+        return prefill_delay(runtime_knob_decode_rounds_per_prefill(decode_rounds_per_prefill),
+                             instance.executor->options().prefill_chunk,
                              prefill_step_tokens(r));
     }
 
@@ -2200,7 +2207,11 @@ struct SequenceCore<Instance>::Impl {
 
     void maybe_enqueue_specstitch(const Request& r, const Slot& held,
                                   const GenerationResult& result) {
-        if (think_stitch != ThinkStitchPolicy::ToolGapSpec || !reuse_prefixes || !r.reusable ||
+        const ThinkStitchPolicy effective_stitch =
+            runtime_knob_think_stitch_enabled(think_stitch == ThinkStitchPolicy::ToolGapSpec)
+                ? ThinkStitchPolicy::ToolGapSpec
+                : ThinkStitchPolicy::Off;
+        if (effective_stitch != ThinkStitchPolicy::ToolGapSpec || !reuse_prefixes || !r.reusable ||
             !r.media.empty() || result.reasoning_tokens == 0 ||
             result.generated_token_ids.empty()) {
             return;
@@ -2218,7 +2229,7 @@ struct SequenceCore<Instance>::Impl {
             std::lock_guard lock(queue_mutex);
             queued_waiting = pending.size();
         }
-        if (!should_enqueue_specstitch(think_stitch, active_other, queued_waiting)) { return; }
+        if (!should_enqueue_specstitch(effective_stitch, active_other, queued_waiting)) { return; }
         if (held.anchor != r.prompt_tokens) { return; }
 
         std::string raw_gen;
@@ -2230,8 +2241,8 @@ struct SequenceCore<Instance>::Impl {
             atlas::SpecStitchTraits<Instance>::build_clean_turn_text(raw_gen);
         if (clean_text.empty()) { return; }
         std::vector<TokenId> suffix = instance.frontend.tokenize_text(clean_text, true);
-        const std::uint32_t min_len =
-            specstitch_min_suffix_tokens(specstitch_min_tokens, !result.tool_calls.empty());
+        const std::uint32_t min_len = specstitch_min_suffix_tokens(
+            runtime_knob_specstitch_min_tokens(specstitch_min_tokens), !result.tool_calls.empty());
         if (suffix.size() < min_len ||
             held.anchor.size() + suffix.size() >= static_cast<std::size_t>(max_context)) {
             return;
@@ -2503,7 +2514,8 @@ struct SequenceCore<Instance>::Impl {
             if (!n) { continue; }
             const auto left = static_cast<std::uint32_t>(request->prompt_tokens.size()) -
                               request->prefilled;
-            if (!atlas::allow_prefill_peer_pack(lead_remaining, left, total, *n, chunk)) {
+            if (!atlas::allow_prefill_peer_pack(lead_remaining, left, total, *n, chunk,
+                                                runtime_knob_short_lead_threshold())) {
                 continue;
             }
             if (*n > chunk - total) {
@@ -2591,7 +2603,9 @@ struct SequenceCore<Instance>::Impl {
             slot.anchor_media = slot.media;
         }
         if constexpr (atlas::SpecStitchTraits<Instance>::kSupported) {
-            if (think_stitch == ThinkStitchPolicy::ToolGapSpec && reuse_prefixes && r.reusable &&
+            const bool live_stitch =
+                runtime_knob_think_stitch_enabled(think_stitch == ThinkStitchPolicy::ToolGapSpec);
+            if (live_stitch && reuse_prefixes && r.reusable &&
                 r.media.empty() && r.prefilled == prompt_n && slot.anchor != slot.fed) {
                 executor.snapshot(r.slot, slot.snapshot);
                 slot.anchor_path  = PrefixReusePath::PrivateResponseReplay;
@@ -3264,7 +3278,8 @@ struct SequenceCore<Instance>::Impl {
             return planned ? runtime::shared_round_drafts(decoding, widest, shared_rows, shared_caps)
                            : round_drafts(decoding, widest);
         };
-        const std::uint32_t steps = most(model_drafts);
+        const std::uint32_t live_model_drafts = runtime_knob_draft_tokens_cap(model_drafts);
+        const std::uint32_t steps = live_model_drafts > 0 ? most(live_model_drafts) : 0U;
         const std::uint32_t lookup_steps = most(
             planned ? std::min(lookup_drafts, runtime::kAdaptiveMtpMaximumDrafts) : lookup_drafts);
         const std::uint32_t copy_steps   = std::min(lookup_steps, copy_drafts);

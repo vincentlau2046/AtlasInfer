@@ -71,6 +71,8 @@ add_library(ninfer_core STATIC
   tier_planner_policy.cpp
   think_stitch_policy.cpp
   storage_io_telemetry.cpp
+  runtime_knobs.cpp
+  workload_fingerprint.cpp
   kv_expert_loan.cpp
   workspace_expert_loan.cpp
   linear_attention_state.cpp

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ninfer/runtime_knobs.h"
 #include "serve/load_report.h"
 #include "serve/model_registry.h"
 #include "serve/serve_metrics.h"
@@ -70,5 +71,23 @@ void append_atlas_prometheus_metrics(
 // Logs the startup feature switch truth table once when the HTTP server initializes.
 void log_atlas_startup_truth_table(const ServeOptions& options,
                                    const std::shared_ptr<spdlog::logger>& logger);
+
+// Initializes lock-free Class A hot-reloadable runtime knobs from startup ServeOptions.
+void initialize_atlas_runtime_knobs(const ServeOptions& options) noexcept;
+
+// Serializes active/baseline Class A hot knobs, bounds, generation, and overridden keys.
+[[nodiscard]] nlohmann::json build_atlas_runtime_knobs_json(
+    const ServeOptions& options, std::string_view model_id = {});
+
+// Strictly parses JSON patch ({"changes": {...}} or flat {...}) and applies atomically.
+[[nodiscard]] ninfer::RuntimeKnobsPatchResult apply_atlas_runtime_knobs_patch_json(
+    const nlohmann::json& body);
+
+// Builds anonymized, zero-prompt workload fingerprint + deterministic bottleneck signals.
+[[nodiscard]] nlohmann::json build_atlas_workload_profile_json(
+    const ServeOptions& options,
+    std::string_view model_id,
+    std::optional<ModelState> model_state,
+    std::uint32_t active_requests);
 
 } // namespace ninfer::serve

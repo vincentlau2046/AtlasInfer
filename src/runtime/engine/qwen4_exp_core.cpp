@@ -21,6 +21,7 @@
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/speculative_round.h"
 #include "ninfer/ops/target_logprobs.h"
+#include "ninfer/runtime_knobs.h"
 #include "ninfer/storage_io_telemetry.h"
 #include "runtime/contract/draft_sampling.h"
 #include "runtime/contract/execution.h"
@@ -1069,7 +1070,10 @@ struct Qwen4ExpCore::Impl {
                            !options.context_cache.hybrid.persistent_file.empty())) {
             throw std::invalid_argument("--qwen4-fixed-rows requires text, --spec none and no persistent cache");
         }
-        if (think_stitch != ThinkStitchPolicy::Off) {
+        if (!fixed_rows) {
+            // Always prepare <think>/</think> token patterns when not in fixed-rows mode so
+            // live Class A hot-toggle (`PATCH /admin/runtime-knobs` think_stitch_enabled=true)
+            // works without restarting the engine even when started with --think-stitch off.
             think_open_tokens  = i.frontend.tokenize_text("<think>", true);
             think_close_tokens = i.frontend.tokenize_text("</think>", true);
         }
@@ -1960,7 +1964,12 @@ struct Qwen4ExpCore::Impl {
 
     void enqueue_spec_stitch(const Request& r, FinishReason reason, Slot& held,
                              std::string_view emitted_content, bool has_tool_calls) {
-        if (think_stitch == ThinkStitchPolicy::Off || reason == FinishReason::Cancelled ||
+        const ThinkStitchPolicy effective_stitch =
+            runtime_knob_think_stitch_enabled(think_stitch == ThinkStitchPolicy::ToolGapSpec)
+                ? ThinkStitchPolicy::ToolGapSpec
+                : (think_stitch == ThinkStitchPolicy::PreAnchor ? ThinkStitchPolicy::PreAnchor
+                                                                : ThinkStitchPolicy::Off);
+        if (effective_stitch == ThinkStitchPolicy::Off || reason == FinishReason::Cancelled ||
             !r.reusable || r.disposable || r.output.reasoning_tokens() < 8) {
             return;
         }
@@ -1977,7 +1986,7 @@ struct Qwen4ExpCore::Impl {
             std::lock_guard lock(queue_mutex);
             queued_waiting = pending.size();
         }
-        if (!should_enqueue_specstitch(think_stitch, other_active, queued_waiting)) {
+        if (!should_enqueue_specstitch(effective_stitch, other_active, queued_waiting)) {
             return;
         }
         const bool anchor_valid =
@@ -1987,7 +1996,7 @@ struct Qwen4ExpCore::Impl {
 
         // Keep CP_pre_think resident in VRAM without mid-batch D2H stalls; retire(s) persists
         // held.anchor lazily to Host RAM/NVMe only if another session reclaims this slot.
-        if (think_stitch != ThinkStitchPolicy::ToolGapSpec || !r.output.reasoning_closed() ||
+        if (effective_stitch != ThinkStitchPolicy::ToolGapSpec || !r.output.reasoning_closed() ||
             think_close_tokens.empty()) {
             return;
         }
@@ -2017,8 +2026,8 @@ struct Qwen4ExpCore::Impl {
             build_specstitch_clean_turn_text(prompt_tail, raw_after_think);
         if (clean_turn.empty()) { return; }
         std::vector<TokenId> suffix = instance.frontend.tokenize_text(clean_turn, true);
-        const std::uint32_t min_len =
-            specstitch_min_suffix_tokens(specstitch_min_tokens, has_tool_calls);
+        const std::uint32_t min_len = specstitch_min_suffix_tokens(
+            runtime_knob_specstitch_min_tokens(specstitch_min_tokens), has_tool_calls);
         if (suffix.empty() || suffix.size() < min_len ||
             held.anchor.size() + suffix.size() > max_context) {
             return;
@@ -2045,7 +2054,8 @@ struct Qwen4ExpCore::Impl {
     }
 
     void classify_specstitch_miss_if_tracked(std::span<const TokenId> prompt_tokens) {
-        if (think_stitch != ThinkStitchPolicy::ToolGapSpec || specstitch_recent_anchors.empty()) {
+        if (!runtime_knob_think_stitch_enabled(think_stitch == ThinkStitchPolicy::ToolGapSpec) ||
+            specstitch_recent_anchors.empty()) {
             return;
         }
         for (auto it = specstitch_recent_anchors.rbegin(); it != specstitch_recent_anchors.rend();
@@ -2220,7 +2230,8 @@ struct Qwen4ExpCore::Impl {
             if (slot.request && slot.request->decoding) { ++active_decoding; }
         }
         const std::uint32_t pace_limit =
-            atlas::admission_pacing_limit(admission_batch, active_decoding);
+            atlas::admission_pacing_limit(runtime_knob_admission_batch(admission_batch),
+                                          active_decoding);
         std::uint32_t admitted = 0;
         bool moved = false;
         for (;;) {
@@ -2436,8 +2447,9 @@ struct Qwen4ExpCore::Impl {
             return !r.media.empty() && r.prefilled > r.reused;
         };
         if (media_begun(a) != media_begun(b)) { return media_begun(a); }
-        const bool a_starved = a.prefill_skips >= kPrefillMaxSkip;
-        const bool b_starved = b.prefill_skips >= kPrefillMaxSkip;
+        const std::uint32_t max_skip = runtime_knob_prefill_max_skip();
+        const bool a_starved         = a.prefill_skips >= max_skip;
+        const bool b_starved         = b.prefill_skips >= max_skip;
         if (a_starved != b_starved) { return a_starved; }
         if (a_starved && a.prefill_skips != b.prefill_skips) {
             return a.prefill_skips > b.prefill_skips;
@@ -2523,7 +2535,9 @@ struct Qwen4ExpCore::Impl {
         // decode bandwidth theft under saturated C>=2 concurrency).
         if (!prefilling && !spec_stitch_queue.empty() &&
             active_decode_lanes < slots.size() &&
-            decode_run >= double(std::max<std::uint32_t>(8U, decode_rounds_per_prefill))) {
+            decode_run >= double(std::max<std::uint32_t>(
+                              8U, runtime_knob_decode_rounds_per_prefill(
+                                      decode_rounds_per_prefill)))) {
             std::size_t queued_waiting = 0;
             bool can_interleave        = false;
             {
@@ -2545,9 +2559,11 @@ struct Qwen4ExpCore::Impl {
 
     [[nodiscard]] std::uint32_t decode_rounds_before(std::uint32_t tokens,
                                                      std::uint32_t active_decode_lanes = 0) const {
+        const std::uint32_t live_rounds =
+            runtime_knob_decode_rounds_per_prefill(decode_rounds_per_prefill);
         // With isolated rows, even a short prefill interrupts every stream. Honour
         // the configured decode quantum also when only one or two lanes remain.
-        if (fixed_rows && active_decode_lanes != 0) { return decode_rounds_per_prefill; }
+        if (fixed_rows && active_decode_lanes != 0) { return live_rounds; }
         if (tokens <= 64 && active_decode_lanes > 0 && active_decode_lanes < slots.size()) {
             return 0;
         }
@@ -2555,7 +2571,7 @@ struct Qwen4ExpCore::Impl {
         const std::uint64_t chunk = std::max<std::uint32_t>(
             instance.executor->options().prefill_chunk, 1);
         return static_cast<std::uint32_t>(std::max<std::uint64_t>(
-            1, (std::uint64_t(decode_rounds_per_prefill) * tokens + chunk - 1) / chunk));
+            1, (std::uint64_t(live_rounds) * tokens + chunk - 1) / chunk));
     }
 
     // A prompt step: the tokens it computes, and the shared frontier inside it whose state it
@@ -3852,9 +3868,11 @@ struct Qwen4ExpCore::Impl {
         // verification adds 2x-3.2x ITL P50 with ~0% throughput gain and introduces batched GEMM
         // tile-shape tie-break drift vs C=1; falling back to plain_step keeps C >= 2 100% lossless
         // while preserving full +77% MTP speedup for C=1 interactive sessions.
+        const std::uint32_t live_drafts = runtime_knob_draft_tokens_cap(drafts);
         if (!speculative.empty() &&
             (speculative.size() + batch.size() > 1 ||
-             round_drafts(speculative.size(), drafts) == 0)) {
+             live_drafts == 0 ||
+             round_drafts(speculative.size(), live_drafts) == 0)) {
             batch.insert(batch.end(), speculative.begin(), speculative.end());
             speculative.clear();
         }
@@ -4041,10 +4059,15 @@ struct Qwen4ExpCore::Impl {
         // its requests has reached the floor or the round's width, so a wider round runs nearly
         // every step for all of them, and verifying fewer drafts than ran wastes the rest. Under
         // the automatic drafting with a CPU share, round_drafts() bounds the steps.
-        const bool adapts   = mtp_controller && b == 1;
+        const std::uint32_t live_drafts = runtime_knob_draft_tokens_cap(drafts);
+        const bool adapts               = mtp_controller && b == 1;
         std::uint32_t steps =
-            std::min(round_drafts(b, drafts),
-                     mtp_controller && b > 1 ? SpeculativeOptions::kAutomaticDraftTokens : drafts);
+            live_drafts == 0
+                ? 0U
+                : std::min(round_drafts(b, live_drafts),
+                           mtp_controller && b > 1 ? std::min(SpeculativeOptions::kAutomaticDraftTokens,
+                                                              live_drafts)
+                                                   : live_drafts);
         if (adapts) {
             std::vector<const runtime::MtpAdaptiveSignal*> signals;
             std::vector<std::uint32_t> available, room;

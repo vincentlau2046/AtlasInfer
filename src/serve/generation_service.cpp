@@ -1,5 +1,6 @@
 #include "serve/generation_service.h"
 
+#include "ninfer/runtime_knobs.h"
 #include "serve/tool_loop_guard.h"
 
 #include "product/media_acquire/acquire.h"
@@ -715,14 +716,13 @@ StagedRequest GenerationService::stage_impl(const GenerationRequest& incoming,
                                             DeadlinePolicy deadline_policy) const {
     std::optional<GenerationRequest> guarded = drop_unavailable_constraints(
         incoming, options_.structured_output, options_.unconstrained_response_format);
-    if (options_.tool_loop_guard > 0U) {
+    const std::uint32_t loop_guard = ninfer::runtime_knob_tool_loop_guard(options_.tool_loop_guard);
+    if (loop_guard > 0U) {
         const GenerationRequest& base = guarded ? *guarded : incoming;
         if (!base.messages.empty() && base.messages.back().role == ninfer::ChatRole::Tool &&
-            ninfer::serve::count_trailing_identical_tool_turns(base.messages) >=
-                options_.tool_loop_guard) {
+            ninfer::serve::count_trailing_identical_tool_turns(base.messages) >= loop_guard) {
             if (!guarded) { guarded = incoming; }
-            (void)ninfer::serve::apply_tool_loop_guard(guarded->messages,
-                                                       options_.tool_loop_guard);
+            (void)ninfer::serve::apply_tool_loop_guard(guarded->messages, loop_guard);
         }
     }
     const GenerationRequest& request = guarded ? *guarded : incoming;

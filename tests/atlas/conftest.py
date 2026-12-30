@@ -12,7 +12,7 @@ from typing import Iterator
 
 import pytest
 
-IMAGE = os.environ.get("ATLASINFER_IMAGE", "atlasinfer:0.2.24-sm120a")
+IMAGE = os.environ.get("ATLASINFER_IMAGE", "atlasinfer:0.2.25-sm120a")
 MODEL_DIR = os.environ.get(
     "ATLASINFER_MODEL_DIR", os.path.expanduser("~/models/qwen4-35b-a3b-ninfer")
 )

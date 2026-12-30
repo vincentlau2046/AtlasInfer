@@ -3,8 +3,10 @@
 #include "artifact/host_weight_evictor.h"
 #include "ninfer/host_memory_policy.h"
 #include "ninfer/kv_policy.h"
+#include "ninfer/runtime_knobs.h"
 #include "ninfer/storage_io_telemetry.h"
 #include "ninfer/think_stitch_policy.h"
+#include "ninfer/workload_fingerprint.h"
 #include "serve/tool_loop_guard.h"
 #include "ninfer/tier_planner_policy.h"
 
@@ -242,6 +244,9 @@ nlohmann::json build_atlas_status_json(
              {"rr_tail_evictions", tier_tel.rr_tail_evictions_total},
          }},
         {"tool_loop_guarded", ninfer::serve::snapshot_tool_loop_guarded_total()},
+        {"runtime_knobs_generation", ninfer::runtime_knobs_generation()},
+        {"runtime_knobs_overridden", ninfer::runtime_knobs_overridden_keys()},
+        {"idle_seconds", ninfer::current_workload_idle_seconds(active)},
         {"metrics_window_id", current_atlas_metrics_window_id()},
     };
     return j;
@@ -325,16 +330,20 @@ nlohmann::json build_atlas_debug_config_json(const ServeOptions& options,
                {"max", 524288},
                {"requires_restart", true}}},
              {"disk_kv_write_mib_s",
-              {{"value", options.context_cache.disk_kv_write_mib_s},
+              {{"value", ninfer::runtime_knob_disk_kv_write_mib_s(
+                             options.context_cache.disk_kv_write_mib_s)},
                {"min", 0},
                {"max", 2048},
-               {"requires_restart", true}}},
+               {"hot_reloadable", true},
+               {"requires_restart", false}}},
              {"disk_kv_gib",
               {{"value", disk_kv_gib},
                {"min", 1},
                {"max", 512},
                {"requires_restart", true}}},
          }},
+        {"runtime_knobs_endpoint", "/admin/runtime-knobs"},
+        {"workload_profile_endpoint", "/v1/rsi/workload-profile"},
     };
 }
 
@@ -619,6 +628,26 @@ void append_atlas_prometheus_metrics(
                       "Whether runtime storage I/O telemetry indicates SSD contention or overlap (0=ok, 1=degraded).",
                       storage_tel.storage_io_degraded ? 1.0 : 0.0);
 
+    const std::uint32_t active_reqs = sample ? sample->stats.running_requests : 0U;
+    const auto fp                   = ninfer::snapshot_workload_fingerprint(active_reqs);
+    append_prom_gauge(out, "atlas_runtime_knobs_generation",
+                      "Monotonic generation counter of live Class A hot-reloadable runtime knobs.",
+                      static_cast<double>(ninfer::runtime_knobs_generation()));
+    append_prom_gauge(out, "atlas_idle_seconds",
+                      "Seconds elapsed since last request activity (0 while requests are active).",
+                      fp.idle_seconds);
+    append_prom_labeled_header(out, "atlas_workload_requests_total",
+                               "Anonymized request outcome counters for workload fingerprinting.");
+    append_prom_labeled_u64(out, "atlas_workload_requests_total", "status", "ok", fp.requests_ok);
+    append_prom_labeled_u64(out, "atlas_workload_requests_total", "status", "cancelled",
+                            fp.requests_cancelled);
+    append_prom_labeled_u64(out, "atlas_workload_requests_total", "status", "context_overflow",
+                            fp.requests_context_overflow);
+    append_prom_labeled_u64(out, "atlas_workload_requests_total", "status", "rejected",
+                            fp.requests_rejected_other);
+    append_prom_labeled_u64(out, "atlas_workload_requests_total", "status", "failed",
+                            fp.requests_failed);
+
     if (!gpus.empty() && gpus[0].memory_used_bytes && gpus[0].memory_total_bytes) {
         const std::uint64_t used  = *gpus[0].memory_used_bytes;
         const std::uint64_t total = *gpus[0].memory_total_bytes;
@@ -648,6 +677,297 @@ void log_atlas_startup_truth_table(const ServeOptions& options,
         ninfer::think_stitch_policy_name(options.think_stitch),
         ninfer::host_weight_policy_name(options.host_weight_policy), options.max_concurrency,
         options.max_context, options.enable_debug_endpoints ? "on" : "off");
+}
+
+void initialize_atlas_runtime_knobs(const ServeOptions& options) noexcept {
+    ninfer::RuntimeKnobsSnapshot base;
+    base.decode_rounds_per_prefill =
+        options.decode_rounds_per_prefill != 0U
+            ? options.decode_rounds_per_prefill
+            : std::clamp<std::uint32_t>((options.prefill_chunk ? options.prefill_chunk : 2048U) / 64U,
+                                        1U, 4096U);
+    base.short_lead_threshold    = 512U;
+    base.prefill_max_skip        = 8U;
+    base.admission_batch         = options.admission_batch;
+    base.think_stitch_enabled    = (options.think_stitch == ninfer::ThinkStitchPolicy::ToolGapSpec);
+    base.specstitch_min_tokens   = options.specstitch_min_tokens;
+    const std::uint32_t max_draft =
+        options.speculative.backend != ninfer::SpeculativeBackend::None
+            ? options.speculative.draft_tokens
+            : 0U;
+    base.draft_tokens_cap        = max_draft;
+    base.tool_loop_guard         = options.tool_loop_guard;
+    base.disk_kv_write_mib_s     = options.context_cache.disk_kv_write_mib_s;
+    base.ple_backoff_pause_ms    = 25.0;
+    base.disk_redundant_tail_gap = 1024U;
+
+    ninfer::RuntimeKnobBounds bounds;
+    bounds.think_stitch_available = options.allow_prefix_reuse;
+    bounds.draft_tokens_max       = max_draft;
+
+    ninfer::initialize_runtime_knobs(base, bounds);
+}
+
+namespace {
+
+nlohmann::json serialize_knobs_snapshot(const ninfer::RuntimeKnobsSnapshot& s) {
+    return {
+        {"decode_rounds_per_prefill", s.decode_rounds_per_prefill},
+        {"short_lead_threshold", s.short_lead_threshold},
+        {"prefill_max_skip", s.prefill_max_skip},
+        {"admission_batch", s.admission_batch},
+        {"think_stitch_enabled", s.think_stitch_enabled},
+        {"specstitch_min_tokens", s.specstitch_min_tokens},
+        {"draft_tokens_cap", s.draft_tokens_cap},
+        {"tool_loop_guard", s.tool_loop_guard},
+        {"disk_kv_write_mib_s", s.disk_kv_write_mib_s},
+        {"ple_backoff_pause_ms", s.ple_backoff_pause_ms},
+        {"disk_redundant_tail_gap", s.disk_redundant_tail_gap},
+    };
+}
+
+} // namespace
+
+nlohmann::json build_atlas_runtime_knobs_json(const ServeOptions& options,
+                                              std::string_view model_id) {
+    const auto cur    = ninfer::snapshot_runtime_knobs();
+    const auto base   = ninfer::baseline_runtime_knobs();
+    const auto bounds = ninfer::runtime_knob_bounds();
+    const auto family = infer_atlas_model_family(model_id, options.kv_cache);
+    return {
+        {"schema_version", 1},
+        {"knob_class", "A_hot_reload"},
+        {"requires_restart", false},
+        {"generation", cur.generation},
+        {"model_id", std::string(model_id)},
+        {"model_family", family},
+        {"current", serialize_knobs_snapshot(cur)},
+        {"baseline", serialize_knobs_snapshot(base)},
+        {"overridden_keys", ninfer::runtime_knobs_overridden_keys()},
+        {"bounds",
+         {
+             {"decode_rounds_per_prefill",
+              {{"type", "int"}, {"min", bounds.decode_rounds_min}, {"max", bounds.decode_rounds_max}}},
+             {"short_lead_threshold",
+              {{"type", "int"}, {"min", bounds.short_lead_min}, {"max", bounds.short_lead_max}}},
+             {"prefill_max_skip",
+              {{"type", "int"}, {"min", bounds.prefill_max_skip_min}, {"max", bounds.prefill_max_skip_max}}},
+             {"admission_batch",
+              {{"type", "int"}, {"min", bounds.admission_batch_min}, {"max", bounds.admission_batch_max}}},
+             {"think_stitch_enabled",
+              {{"type", "bool"}, {"available", bounds.think_stitch_available}}},
+             {"specstitch_min_tokens",
+              {{"type", "int"}, {"min", bounds.specstitch_min_lo}, {"max", bounds.specstitch_min_hi}}},
+             {"draft_tokens_cap",
+              {{"type", "int"}, {"min", 0}, {"max", bounds.draft_tokens_max}}},
+             {"tool_loop_guard",
+              {{"type", "int"}, {"min", bounds.tool_loop_guard_min}, {"max", bounds.tool_loop_guard_max}}},
+             {"disk_kv_write_mib_s",
+              {{"type", "int"}, {"min", bounds.disk_write_mib_s_min}, {"max", bounds.disk_write_mib_s_max}}},
+             {"ple_backoff_pause_ms",
+              {{"type", "number"}, {"min", bounds.ple_backoff_pause_min}, {"max", bounds.ple_backoff_pause_max}}},
+             {"disk_redundant_tail_gap",
+              {{"type", "int"}, {"min", bounds.redundant_tail_gap_min}, {"max", bounds.redundant_tail_gap_max}}},
+         }},
+    };
+}
+
+ninfer::RuntimeKnobsPatchResult apply_atlas_runtime_knobs_patch_json(const nlohmann::json& body) {
+    ninfer::RuntimeKnobsPatchResult err;
+    err.generation = ninfer::runtime_knobs_generation();
+    if (!body.is_object()) {
+        err.error = "request body must be a JSON object";
+        return err;
+    }
+    const nlohmann::json* obj = &body;
+    if (body.contains("changes")) {
+        if (!body["changes"].is_object()) {
+            err.error = "changes field must be a JSON object";
+            return err;
+        }
+        obj = &body["changes"];
+    }
+
+    auto read_u32 = [&](const nlohmann::json& v, std::string_view key,
+                        std::optional<std::uint32_t>& dst) -> bool {
+        if (!v.is_number_integer() || v.is_boolean()) {
+            err.error = std::string(key) + " must be an integer";
+            return false;
+        }
+        const auto raw = v.get<std::int64_t>();
+        if (raw < 0 || raw > UINT32_MAX) {
+            err.error = std::string(key) + " must be a non-negative 32-bit integer";
+            return false;
+        }
+        dst = static_cast<std::uint32_t>(raw);
+        return true;
+    };
+
+    auto read_u64 = [&](const nlohmann::json& v, std::string_view key,
+                        std::optional<std::uint64_t>& dst) -> bool {
+        if (!v.is_number_integer() || v.is_boolean()) {
+            err.error = std::string(key) + " must be an integer";
+            return false;
+        }
+        const auto raw = v.get<std::int64_t>();
+        if (raw < 0) {
+            err.error = std::string(key) + " must be non-negative";
+            return false;
+        }
+        dst = static_cast<std::uint64_t>(raw);
+        return true;
+    };
+
+    ninfer::RuntimeKnobsPatch patch;
+    for (const auto& [key, val] : obj->items()) {
+        if (key == "decode_rounds_per_prefill") {
+            if (!read_u32(val, key, patch.decode_rounds_per_prefill)) { return err; }
+        } else if (key == "short_lead_threshold") {
+            if (!read_u32(val, key, patch.short_lead_threshold)) { return err; }
+        } else if (key == "prefill_max_skip") {
+            if (!read_u32(val, key, patch.prefill_max_skip)) { return err; }
+        } else if (key == "admission_batch") {
+            if (!read_u32(val, key, patch.admission_batch)) { return err; }
+        } else if (key == "think_stitch_enabled") {
+            if (!val.is_boolean()) {
+                err.error = "think_stitch_enabled must be a boolean";
+                return err;
+            }
+            patch.think_stitch_enabled = val.get<bool>();
+        } else if (key == "specstitch_min_tokens") {
+            if (!read_u32(val, key, patch.specstitch_min_tokens)) { return err; }
+        } else if (key == "draft_tokens_cap") {
+            if (!read_u32(val, key, patch.draft_tokens_cap)) { return err; }
+        } else if (key == "tool_loop_guard") {
+            if (!read_u32(val, key, patch.tool_loop_guard)) { return err; }
+        } else if (key == "disk_kv_write_mib_s") {
+            if (!read_u64(val, key, patch.disk_kv_write_mib_s)) { return err; }
+        } else if (key == "ple_backoff_pause_ms") {
+            if (!val.is_number() || val.is_boolean()) {
+                err.error = "ple_backoff_pause_ms must be a number";
+                return err;
+            }
+            patch.ple_backoff_pause_ms = val.get<double>();
+        } else if (key == "disk_redundant_tail_gap") {
+            if (!read_u32(val, key, patch.disk_redundant_tail_gap)) { return err; }
+        } else {
+            err.error = "unknown or non-hot-reloadable runtime knob: " + key;
+            return err;
+        }
+    }
+    return ninfer::apply_runtime_knobs_patch(patch);
+}
+
+nlohmann::json build_atlas_workload_profile_json(const ServeOptions& options,
+                                                 std::string_view model_id,
+                                                 std::optional<ModelState> model_state,
+                                                 std::uint32_t active_requests) {
+    const auto fp      = ninfer::snapshot_workload_fingerprint(active_requests);
+    const auto storage = ninfer::snapshot_storage_io_telemetry();
+    const auto knobs   = ninfer::snapshot_runtime_knobs();
+    const auto signals = ninfer::classify_workload_signals(fp, storage, knobs);
+    const auto family  = infer_atlas_model_family(model_id, options.kv_cache);
+
+    const double prefix_reuse_rate =
+        fp.total_prompt_tokens > 0ULL
+            ? static_cast<double>(fp.total_reused_prompt_tokens) /
+                  static_cast<double>(fp.total_prompt_tokens)
+            : 0.0;
+    const double spec_accept_rate =
+        fp.spec_proposed_tokens_total > 0ULL
+            ? static_cast<double>(fp.spec_accepted_tokens_total) /
+                  static_cast<double>(fp.spec_proposed_tokens_total)
+            : 0.0;
+
+    nlohmann::json sig_arr = nlohmann::json::array();
+    for (const auto& sig : signals) {
+        sig_arr.push_back({
+            {"code", sig.code},
+            {"severity", sig.severity},
+            {"suggested_knob_class", sig.suggested_knob_class},
+            {"summary", sig.summary},
+        });
+    }
+
+    return {
+        {"schema_version", 1},
+        {"privacy_policy", "zero_prompt_histograms_only"},
+        {"model_id", std::string(model_id)},
+        {"model_family", family},
+        {"build_version", options.build_version},
+        {"state", atlas_residency_state_name(model_state)},
+        {"active_requests", active_requests},
+        {"idle_seconds", fp.idle_seconds},
+        {"window_started_unix_s", fp.window_started_unix_s},
+        {"last_activity_unix_s", fp.last_activity_unix_s},
+        {"runtime_knobs_generation", knobs.generation},
+        {"totals",
+         {
+             {"requests_total", fp.requests_total},
+             {"requests_ok", fp.requests_ok},
+             {"requests_cancelled", fp.requests_cancelled},
+             {"requests_context_overflow", fp.requests_context_overflow},
+             {"requests_rejected_other", fp.requests_rejected_other},
+             {"requests_failed", fp.requests_failed},
+             {"requests_with_tools", fp.requests_with_tools},
+             {"requests_produced_tools", fp.requests_produced_tools},
+             {"requests_with_reasoning", fp.requests_with_reasoning},
+             {"total_prompt_tokens", fp.total_prompt_tokens},
+             {"total_reused_prompt_tokens", fp.total_reused_prompt_tokens},
+             {"total_output_tokens", fp.total_output_tokens},
+             {"prefix_reuse_rate", prefix_reuse_rate},
+         }},
+        {"distributions",
+         {
+             {"concurrency",
+              {{"c1", fp.concurrency_hist[0]},
+               {"c2_3", fp.concurrency_hist[1]},
+               {"c4_6", fp.concurrency_hist[2]},
+               {"c7_plus", fp.concurrency_hist[3]}}},
+             {"prompt_tokens",
+              {{"le_2k", fp.prompt_len_hist[0]},
+               {"2k_8k", fp.prompt_len_hist[1]},
+               {"8k_24k", fp.prompt_len_hist[2]},
+               {"24k_48k", fp.prompt_len_hist[3]},
+               {"gt_48k", fp.prompt_len_hist[4]}}},
+             {"output_tokens",
+              {{"le_32", fp.output_len_hist[0]},
+               {"33_128", fp.output_len_hist[1]},
+               {"129_512", fp.output_len_hist[2]},
+               {"513_2048", fp.output_len_hist[3]},
+               {"gt_2048", fp.output_len_hist[4]}}},
+             {"prefix_reuse_ratio",
+              {{"cold_0", fp.prefix_reuse_hist[0]},
+               {"low_1_50", fp.prefix_reuse_hist[1]},
+               {"mid_51_90", fp.prefix_reuse_hist[2]},
+               {"warm_gt_90", fp.prefix_reuse_hist[3]}}},
+             {"ttft_ms",
+              {{"le_100", fp.ttft_ms_hist[0]},
+               {"100_300", fp.ttft_ms_hist[1]},
+               {"300_1000", fp.ttft_ms_hist[2]},
+               {"1000_3000", fp.ttft_ms_hist[3]},
+               {"3000_10000", fp.ttft_ms_hist[4]},
+               {"gt_10000", fp.ttft_ms_hist[5]}}},
+         }},
+        {"speculation",
+         {
+             {"proposed_tokens_total", fp.spec_proposed_tokens_total},
+             {"accepted_tokens_total", fp.spec_accepted_tokens_total},
+             {"accept_rate", spec_accept_rate},
+         }},
+        {"storage_summary",
+         {
+             {"storage_io_status", std::string(storage.storage_io_status)},
+             {"ple_read_p99_ms", storage.ple_read_p99_ms},
+             {"spill_ple_backoffs", storage.spill_ple_backoffs},
+             {"disk_cache_used_mib", bytes_to_mib(storage.disk_cache_used_bytes)},
+             {"disk_cache_budget_mib", bytes_to_mib(storage.disk_cache_budget_bytes)},
+             {"disk_cache_evictions", storage.disk_cache_evictions},
+             {"disk_spill_errors", storage.disk_spill_errors},
+             {"restore_write_overlaps", storage.restore_write_overlaps},
+         }},
+        {"signals", sig_arr},
+    };
 }
 
 } // namespace ninfer::serve
