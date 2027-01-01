@@ -1,5 +1,40 @@
 # Meta Muse Glimmer 1.5 30B NVFP4 容器验证记录
 
+## 12. `v0.2.27` 内建 `--profile auto`、AtlasFabric 受管零回归对齐、0600 零明文密钥与 RSI Phase 2.5 跨重启持久化验收
+
+### 12.1 交付物与自包含离线包闭环（`v0.2.27`）
+
+| 交付物 | 值 |
+|---|---|
+| 统一镜像标签 | `atlasinfer:0.2.27-sm120a` |
+| 代码提交 / 容器内真实版本 | `341ff08ea` / `ninfer-serve 0.2.27+341ff08ea (nvcc 13.1.115, 120a)` |
+| 本地 OCI 镜像摘要（ID） | `sha256:ae7eafecf99b2be1a411b4f7aa3cd9382f699b1533a0474b04279eeccad1f417` |
+| 离线归档大小 / SHA-256 | `559.4 MiB`（`586,579,456` 字节）/ `d070a8217af204ddb1b495fa1f4543a07cd552e32ca2bcdd37441d521e49bf75` |
+| 验证宿主机与驱动 | Ubuntu 26.04.1 x86_64、RTX 5090 D 32 GB、NVIDIA Driver `620.85.02`、Docker `29.1.3` |
+| 认证硬件边界 | **单卡 NVIDIA Blackwell（RTX 5090 / RTX 5090 D 32 GB，`sm_120a`，Linux x86_64）** |
+
+- **离线交付包与全量单测**：37 文件自包含离线包（新增 `tools/atlas/rsi/credentials.py`）通过 `export-offline-bundle.sh → verify-and-load.sh --run-doctor --model both`（37/37 `SHA256SUMS` 一致、`doctor` `8 pass, 2 warn, 0 fail`）。全部 **11/11 C++/CUDA 单测**（含新增 `atlas_profile_test (7/7)`、`ninfer_serve_options_test` 及 RTX 5090 D GPU 核单测 `atlas_qsa_anchor_kv_test` / `atlas_qwen4_shared_kv_pool_test`）与 **19/19 RSI Python 套件**（`test_rsi_loop.py` 6 + `test_rsi_phase2.py` 6 + `test_rsi_phase25.py` 7，含 C++/Python `/v1/rsi/*` 路由对齐契约守卫）全部通过。
+
+### 12.2 AtlasFabric `0.1.72+` 硬隔离裸启动零回归实证
+
+使用 AtlasFabric `0.1.72+` 精确硬隔离启动形态（`--user uid:gid --read-only --tmpfs /tmp:rw,noexec,nosuid,size=512m --cap-drop=ALL -e HOME=/tmp --mount ...:ro:/run/af-secrets/serve.conf`，无 `-e ATLASINFER_ADMIN_TOKEN`，无任何性能调优 CLI 参数，仅执行 `serve /models/Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer --config /run/af-secrets/serve.conf`）：
+
+- **默认裸启动**：自动识别 `.ninfer` 头中的 `MuseGlimmerForCausalLM` + `dflash2`，解析 `active_profile=balanced`，生效 `kv_dtype=int8`、`max_concurrency=8`、`max_context=65536`、`tier_planner=quartet-cost-aware`、`host_weight_policy=evict`、`DFlash2 (draft=7) + lookup-ngram=8`、`host_cache=8,192 MiB`、`disk_tier=/cache/spill (32 GiB)`、`vram=24,999.9 MiB`、`kv_pool=524,288 tok`；`docker inspect` 与 `/debug/config` **零明文令牌泄漏**，写接口 `401/200` 鉴权严格生效，OpenAI `/v1/chat/completions` 与 Anthropic `/v1/messages` 均返回 `200 OK`，优雅停机 **`513 ms`**。
+- **CLI 显式覆盖优先**：在同裸启动命令追加 `--max-context 16384`，保留 `active_profile=balanced` / `kv_dtype=int8` / `C=8` 且精确生效 `max_context=16384`（`kv_pool=131,072 tok`、`vram=22,159.6 MiB`），优雅停机 **`83 ms`**。
+
+### 12.3 0600 密钥闭环、RSI Phase 2.5 跨重启持久化/热轮换与 74 轮回归验收
+
+- **零明文 `0600` 部署脚本与全套活体检验**（`scripts/muse-glimmer-1.5.sh` + `ATLASINFER_SECRET_CONFIG` `0600` 文件）：`docker inspect` 零令牌泄漏；`test_phase1_hot_knobs_live.py` **8/8 PASS**；`test_http_negative_boundaries.py` **10/10 PASS**（观测 22/22 指标 0 缺失）；`atlasinfer-rsi daemon --engine-config-file`（零命令行/环境变量令牌）挂载 `endpoint_source=engine_config_file`，`test_phase2_rsi_live.py` **5/5 PASS**（前台抢占基线还原 **`4.96 ms`**，前台请求 `104.13 ms` 返回 `200`，去混杂影子收益 `TPS +80.0%`、`TTFT P50 -24.4%`、`Canary 100%`）。
+- **RSI Phase 2.5 实机跨重启 reconcile 与不重启守护进程令牌热轮换**（实机联调曾捕获并修复 `src/serve/http_server.cpp` 漏注册 `POST /v1/rsi/reconcile` 代理路由，已补齐并新增静态跨语言路由守卫）：
+  - 触发影子寻优（`draft_tokens_cap: 0 → 7`, `disk_kv_write_mib_s: 0 → 450`）实测 **`TPS +91.8%`（`99.0 → 189.9 tok/s`）、`TTFT P50 -27.4%`（`71.2 → 51.7 ms`）、`Canary 100%`**；审批后落盘 `committed_knobs.json`（`build_version=0.2.27+341ff08ea`）。
+  - 在**不重启 `atlasinfer-rsi daemon`** 的前提下，将 `0600` `serve.conf` 令牌原地轮换为 `tok_v2` 并重启 Muse 容器（停机 `4.82 s`）；重启后确认引擎热参归零（`disk_kv_write_mib_s=0`）且旧令牌被 `POST :18191/v1/rsi/reconcile` 拒绝（`401`）；执行 `./scripts/atlasinfer-rsi reconcile --engine-config-file ...`，运行中的守护进程自动热加载 `tok_v2` 并原子重放热参（`action=reapplied`, `applied={"disk_kv_write_mib_s":450}`, `knobs_generation=2`）；随后回滚并确认 `committed_knobs.json` 清空。
+- **标准 8 路 74 轮 `--direct`（`cap=64`）回归与诚实波动披露**：
+  - 独立空缓存目录实测：**`74/74`（`empty=0`）、`23.75 s`、`190.63 tok/s`、`first50=854.46 ms`、`first95=3,822.21 ms`、`gap99=529.25 ms`、`worst=682.45 ms`、`stalls_1s=0`**、`spill_async=40`、`spill_sync=0`、`restore_write_overlaps=0`、`swap=0.0`、`storage_io_status=ok`、`ram_restores=102`（避免重算 `2,027,080` tokens）、`prefix_reuse_rate=95.76%`、DFlash2 `accept_rate=79.30%`（`4,682 / 5,904`）、停机 **`1.76 s`**。
+  - *诚实差异披露*：相对 `v0.2.26`（`220.96 tok/s`, `worst=926.56 ms`），本轮尾延迟收紧（`worst 682.45 vs 926.56 ms`，`stalls_1s=0`），但聚合吞吐低 13.7%（仍高于 `180.0 tok/s` 商用下限）；本轮宿主机环境存在两项差异（驱动由 `615.71.09` 升级至 `620.85.02`、测试期间宿主机并跑 `windows11-local-install` 容器且本轮并发到达次序致前缀命中 `95.76%` vs `96.64%`），`v0.2.27` 未改动任何 CUDA kernel 或解码热路径。
+- **商用发布总门禁**：`scripts/atlasinfer-release-gate.py` 汇总双模型 74 轮回归与全部离线守卫/单测 **`5/5 PASS`**。
+
+---
+
 ## 11. `v0.2.26` RSI Phase 2：闲时可抢占自优化、NVMe 拐点标定与 `:8081` 统一审批控制面验收
 
 ### 11.1 交付物与自包含离线包闭环（`v0.2.26`）

@@ -1,6 +1,22 @@
 # Qwen4-35B 容器验证记录
 
-2026-12-30，Ubuntu 26.04.1 x86_64，一张 RTX 5090 D 32 GB，驱动 615.71.09，Docker 29.1.3，NVIDIA Container Toolkit 1.20.1。使用已有工具链缓存离线构建 `sm_120a` 统一镜像（`./scripts/build-image.sh --offline`）。实测 `nvcc 13.1.115`、`libcudart 13.1.80`、`cuBLAS 13.2.2.2`。当前交付版本构建期自动注入 `ORIGIN.json` 版本号与提交短 SHA，镜像内二进制、`/healthz`、`X-NInfer-Version` 与 `/v1/status.build_version` 均统一上报真实版本 `0.2.26+0015d7881`。模型与表的摘要见[部署说明](qwen4-deployment.md)。**当前认证硬件边界仅限单卡 NVIDIA Blackwell（RTX 5090 / RTX 5090 D 32 GB，`sm_120a`，Linux x86_64）**；未测 Windows、其他代际 GPU、多 GPU、跨夜多小时长烤或客户现场。镜像构建和归档不包含模型权重。
+2027-01-01，Ubuntu 26.04.1 x86_64，一张 RTX 5090 D 32 GB，驱动 620.85.02，Docker 29.1.3，NVIDIA Container Toolkit 1.20.1。使用已有工具链缓存离线构建 `sm_120a` 统一镜像（`./scripts/build-image.sh --offline`）。实测 `nvcc 13.1.115`、`libcudart 13.1.80`、`cuBLAS 13.2.2.2`。当前交付版本构建期自动注入 `ORIGIN.json` 版本号与提交短 SHA，镜像内二进制、`/healthz`、`X-NInfer-Version` 与 `/v1/status.build_version` 均统一上报真实版本 `0.2.27+341ff08ea`。模型与表的摘要见[部署说明](qwen4-deployment.md)。**当前认证硬件边界仅限单卡 NVIDIA Blackwell（RTX 5090 / RTX 5090 D 32 GB，`sm_120a`，Linux x86_64）**；未测 Windows、其他代际 GPU、多 GPU、跨夜多小时长烤或客户现场。镜像构建和归档不包含模型权重。
+
+## 内建 `--profile auto`、跨格式外部 PLE 自动发现与 0600 密钥闭环验收（v0.2.27）
+
+| 交付物 | 值 |
+|---|---|
+| 统一镜像标签 | `atlasinfer:0.2.27-sm120a` |
+| 本地 OCI 镜像摘要（ID） | `sha256:ae7eafecf99b2be1a411b4f7aa3cd9382f699b1533a0474b04279eeccad1f417` |
+| 容器内真实二进制版本 | `ninfer-serve 0.2.27+341ff08ea (nvcc 13.1.115, 120a)` |
+| 离线归档大小 / SHA-256 | `559.4 MiB`（`586,579,456` 字节）/ `d070a8217af204ddb1b495fa1f4543a07cd552e32ca2bcdd37441d521e49bf75` |
+
+- **实机联调捕获并修复的跨格式 PLE 表发现缺陷**：初版 `find_matching_sibling_ngram_table()` 仅按精确 `table_sha256` 匹配同目录外部表，但在真实生产产物上 `qwen4-35b-a3b-nvfp4.ninfer` 记录的是 `gguf_q8_0` 哈希而同目录 `Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer` 为 `bf16` 行格式（二者 11 项哈希常量与几何完全一致，符合 `ngram_component.cpp` 跨行格式替换契约）。升级为两级自动发现（优先精确 `table_sha256`，次选 11 项哈希常量/几何完全一致的同目录表）并新增 `atlas_profile_test` 跨格式单测（`7/7 PASS`）。
+- **AtlasFabric `0.1.72+` 硬隔离裸启动零回归实证（未传 `--ngram-table`）**：以 `--user uid:gid --read-only --tmpfs /tmp:rw,noexec,nosuid,size=512m --cap-drop=ALL -e HOME=/tmp --mount ...:ro:/run/af-secrets/serve.conf` 仅执行 `serve /models/qwen4-35b-a3b-nvfp4.ninfer --config /run/af-secrets/serve.conf`：自动解析 `active_profile=persistent`、`kv_dtype=rk8v4`、`max_concurrency=8`、`max_context=32768`、`tier_planner=quartet-cost-aware`、`host_weight_policy=evict`、`host_cache=4,096 MiB`、`vram=29,305.9 MiB`、`kv_pool=262,144 tok`，并自动发现绑定同目录 `bf16` 外部 PLE 表（`disk+direct`）；`docker inspect` 与 `/debug/config` 零明文令牌泄漏，写接口 `401/200` 生效，OpenAI（`'READY'`）与 Anthropic 均返回 `200 OK`，优雅停机 **`624 ms`**。
+- **0600 密钥脚本与活体回归校验**（`scripts/qwen4-35b.sh` + `ATLASINFER_SECRET_CONFIG` `0600` 文件）：
+  - `docker inspect` 零明文令牌；`test_phase1_hot_knobs_live.py` **8/8 PASS**；`test_http_negative_boundaries.py` **10/10 PASS**（观测 22/22 指标 0 缺失）。
+  - 标准 8 路 74 轮 `--direct`（`cap=64`，独立空缓存）：**`74/74`（`empty=0`）、`21.51 s`、`199.43 tok/s`、`first50=1,103.82 ms`、`first95=5,223.45 ms`、`gap99=184.97 ms`、`worst=875.93 ms`、`stalls_1s=0`**、`ple_read_p50/p99/max = 0.5 / 5.0 / 11.20 ms`、`spill_async=42`、`spill_ple_backoffs=2`、`spill_sync=0`、`restore_write_overlaps=0`、`swap=0.0`、`storage_io_status=ok`、`prefix_reuse_rate=95.68%`、停机 **`1.76 s`**（与 `v0.2.26` `202.01 tok/s` / `ple_p99=5.0 ms` 基本持平）。
+  - `scripts/atlasinfer-release-gate.py` 总门禁 **`5/5 PASS`**。
 
 ## RSI Phase 2：闲时可抢占自优化、NVMe 拐点标定与 `:8081` 统一审批控制面验收（v0.2.26）
 
