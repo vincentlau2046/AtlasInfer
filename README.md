@@ -56,6 +56,19 @@ export ATLASINFER_MODEL_DIR="$HOME/models/qwen4-35b-a3b-ninfer"
 
 客户端使用 `http://127.0.0.1:18090/v1` 和模型 ID `qwen4-35b-a3b-nvfp4`。关闭前台容器用 `docker stop -t 90 atlasinfer-qwen4`。
 
+## 分模型预置典配（Muse Glimmer 1.5 / Qwen4-35B-A3B）与 AtlasFabric 导入
+
+AtlasInfer 在 [`configs/atlasinfer/presets/`](configs/atlasinfer/presets/catalog.json) 内置面向不同模型架构与硬件内存档位的典型配置（典配），并遵循端侧三层内存配比共识（详见[分模型典配规范](docs/atlasinfer-model-presets-spec.md)）：
+
+- **Muse Glimmer 1.5 30B NVFP4**（默认 `workstation-512k-c6-nvfp4`）：`C=6 / 512K`、`nvfp4` KV + `kv-page-budget=6656` + `16 GiB` RAM + `64 GiB` SSD（`1 : 2.5 : 10` 金字塔，1,692 题公开精度认证）；另含 `balanced-64k-c8-int8`、`desktop-64k-c8-specstitch`、`exact-32k-c1-bf16`。
+- **Qwen4-35B-A3B NVFP4**（默认 `workstation-512k-c6-stream`）：`C=6 / 512K`、`rk8v4` KV + `kv-resident=auto` + `qsa-indexer-dtype=int8` + `8 GiB` RAM + `64 GiB` SSD（3.15M 槽位）；另含 `persistent-32k-c8-rk8v4`、`desktop-32k-c8-mtp`、`fixed-32k-c8-repro`。
+
+```bash
+python3 scripts/atlasfabric.py preset list
+python3 scripts/atlasfabric.py preset plan muse-glimmer-1.5-30b-nvfp4 --ram-gib 64
+python3 scripts/atlasfabric.py preset validate
+```
+
 ## 运维诊断、离线交付包、观测资产与发布门禁
 
 ```bash

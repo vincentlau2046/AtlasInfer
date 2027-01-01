@@ -17,6 +17,9 @@
   - `docker inspect` 零明文令牌；`test_phase1_hot_knobs_live.py` **8/8 PASS**；`test_http_negative_boundaries.py` **10/10 PASS**（观测 22/22 指标 0 缺失）。
   - 标准 8 路 74 轮 `--direct`（`cap=64`，独立空缓存）：**`74/74`（`empty=0`）、`21.51 s`、`199.43 tok/s`、`first50=1,103.82 ms`、`first95=5,223.45 ms`、`gap99=184.97 ms`、`worst=875.93 ms`、`stalls_1s=0`**、`ple_read_p50/p99/max = 0.5 / 5.0 / 11.20 ms`、`spill_async=42`、`spill_ple_backoffs=2`、`spill_sync=0`、`restore_write_overlaps=0`、`swap=0.0`、`storage_io_status=ok`、`prefix_reuse_rate=95.68%`、停机 **`1.76 s`**（与 `v0.2.26` `202.01 tok/s` / `ple_p99=5.0 ms` 基本持平）。
   - `scripts/atlasinfer-release-gate.py` 总门禁 **`5/5 PASS`**。
+- **AtlasFabric `0.1.78` 受管 512K `C=6` 流式典配部署验收**（[`workstation-512k-c6-stream.conf`](../configs/atlasinfer/presets/qwen4-35b-a3b-nvfp4/workstation-512k-c6-stream.conf)：`profile=persistent`, `max-concurrency=6`, `max-context=524288`, `kv-dtype=rk8v4`, `kv-resident=auto`, `qsa-indexer-dtype=int8`, `host-cache-mib=8192`, `disk-kv-path=/cache/spill`, `disk-kv-gib=64`, `disk-kv-restore=true`, `disk-kv-async=true`）：
+  - 在 RTX 5090 D 32 GB / 61 GiB RAM 宿主机由 `AtlasFabric 0.1.78`（`gpu_role=exclusive`、`0600` 只读 `tuning.conf` 挂载）直接拉起：显存 **`30,968 / 32,607 MiB`**、`cgroup_current = 27.8 GiB`（24.5 GiB 流式稀疏 KV + 8 GiB 上限热 KV，零 Swap）、`kv_pool_total_tokens = 3,145,728`、自动发现同目录 `bf16` 外部 PLE 表（`disk+direct`）；
+  - `GET /admin/diagnostics/rsi/atlasinfer-qwen4` 返回严格 9 字段 `collection_state=ok`（`0.2.27+341ff08ea`），OpenAI（`'READY'`）与 Anthropic 双协议均返回 `HTTP 200`，与 `atlasinfer-muse` 单卡独占热切换耗时 **`48.1 s`**；与 Muse 典配的结构差异与端侧 RAM 配比共识见[分模型典配规范](atlasinfer-model-presets-spec.md)。
 
 ## RSI Phase 2：闲时可抢占自优化、NVMe 拐点标定与 `:8081` 统一审批控制面验收（v0.2.26）
 

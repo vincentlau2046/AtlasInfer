@@ -251,6 +251,7 @@ def main(argv: list[str] | None = None) -> int:
         "tests/atlas/test_doctor_and_bundle.py",
         "tests/atlas/test_e2e_atlasfabric_multitool.py",
         "tests/atlas/test_gateway_bootstrap.py",
+        "tests/atlas/test_model_presets.py",
         "tests/atlas/test_release_profile.py",
         "tests/atlas/test_rsi_phase2.py",
         "tests/atlas/test_rsi_phase25.py",

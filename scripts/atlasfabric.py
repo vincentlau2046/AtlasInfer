@@ -1,4 +1,6 @@
-"""Bootstrap or qualify an AtlasFabric (0.1.69+ legacy or 0.1.74+ managed) local AtlasInfer route."""
+"""Bootstrap, qualify, or import per-model presets into AtlasFabric (0.1.69+ legacy or 0.1.74+ managed)."""
+from __future__ import annotations
+
 import argparse
 import hashlib
 import http.client
@@ -6,6 +8,13 @@ import json
 import os
 from pathlib import Path
 import secrets
+import sys
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tools.atlas import presets as preset_lib  # noqa: E402
 
 MODEL = "qwen4-35b-a3b-nvfp4"
 SUPPORTED_MODELS = (
@@ -187,9 +196,252 @@ def verify_managed_rsi_diagnostics(gateway_port, deployment_id, model=None):
     return payload
 
 
+def request_method(port, method, path, body=None, key=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=90)
+    headers = {"Content-Type": "application/json"}
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    try:
+        conn.request(method, path, json.dumps(body) if body is not None else None, headers)
+        response = conn.getresponse()
+        payload = response.read()
+        if response.status not in (200, 201, 202):
+            raise RuntimeError(f"{method} {path}: HTTP {response.status} {payload.decode('utf-8', 'replace')[:240]}")
+        return json.loads(payload) if payload else {}
+    finally:
+        conn.close()
+
+
+def _parse_optional_ram_gib(raw: str | None) -> int | None:
+    if raw is None or raw.strip().lower() == "auto":
+        return preset_lib.detect_host_ram_gib()
+    return int(raw)
+
+
+def _run_preset_cli(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="atlasfabric.py preset",
+        description="Inspect, validate, size-plan, render, and import AtlasInfer per-model presets.",
+    )
+    parser.add_argument(
+        "--catalog",
+        type=Path,
+        default=preset_lib.DEFAULT_CATALOG_PATH,
+        help="Path to presets catalog.json (default: configs/atlasinfer/presets/catalog.json)",
+    )
+    sub = parser.add_subparsers(dest="sub", required=True)
+
+    p_list = sub.add_parser("list", help="List available built-in per-model presets")
+    p_list.add_argument("--model", default=None, help="Filter by model_id")
+    p_list.add_argument("--json", action="store_true", dest="as_json")
+
+    p_show = sub.add_parser("show", help="Show complete details of a preset (or model default)")
+    p_show.add_argument("preset_id", help="preset_id (<model>/<preset>) or shorthand model_id")
+    p_show.add_argument("--json", action="store_true", dest="as_json")
+
+    p_val = sub.add_parser("validate", help="Validate preset catalog & on-disk .conf parity")
+    p_val.add_argument("--json", action="store_true", dest="as_json")
+
+    p_plan = sub.add_parser("plan", help="Compute 3-tier VRAM/RAM/SSD sizing plan for a preset")
+    p_plan.add_argument("preset_id", help="preset_id (<model>/<preset>) or shorthand model_id")
+    p_plan.add_argument("--ram-gib", default="auto", help="Host physical RAM in GiB, or 'auto'")
+    p_plan.add_argument("--vram-gib", type=int, default=32, help="Target GPU VRAM in GiB (default: 32)")
+    p_plan.add_argument("--ssd-gib", type=int, default=None, help="Override persistent SSD KV quota (GiB)")
+    p_plan.add_argument("--concurrency", type=int, default=None, help="Override max-concurrency")
+    p_plan.add_argument("--max-context", type=int, default=None, help="Override max-context")
+    p_plan.add_argument("--json", action="store_true", dest="as_json")
+
+    p_ren = sub.add_parser("render", help="Render & write a 0600 non-symlink Layer-2 tuning.conf")
+    p_ren.add_argument("preset_id", help="preset_id (<model>/<preset>) or shorthand model_id")
+    p_ren.add_argument("--out", type=Path, default=None, help="Write 0600 tuning.conf to path (default: stdout)")
+    p_ren.add_argument("--ram-gib", default="auto")
+    p_ren.add_argument("--vram-gib", type=int, default=32)
+    p_ren.add_argument("--ssd-gib", type=int, default=None)
+    p_ren.add_argument("--concurrency", type=int, default=None)
+    p_ren.add_argument("--max-context", type=int, default=None)
+
+    p_imp = sub.add_parser(
+        "import",
+        help="Render 0600 tuning.conf and preview or apply an AtlasFabric 0.1.78+ PUT /admin/engines entry",
+    )
+    p_imp.add_argument("preset_id", help="preset_id (<model>/<preset>) or shorthand model_id")
+    p_imp.add_argument("--engine-id", required=True, help="Target AtlasFabric engine_id (e.g. atlasinfer-muse)")
+    p_imp.add_argument("--model-path", required=True, help="Absolute host path to .ninfer artifact")
+    p_imp.add_argument("--model-sha256", default=None, help="Override expected model SHA-256")
+    p_imp.add_argument("--cache-dir", required=True, help="Absolute host path for persistent SSD /cache")
+    p_imp.add_argument("--tuning-out", required=True, help="Absolute host path for 0600 Layer-2 tuning.conf")
+    p_imp.add_argument("--device", required=True, help="Canonical NVIDIA GPU UUID (GPU-...) or integer index")
+    p_imp.add_argument("--data-port", type=int, required=True)
+    p_imp.add_argument("--admin-port", type=int, required=True)
+    p_imp.add_argument("--image", default=None, help="Override local OCI image tag")
+    p_imp.add_argument("--gateway-port", type=int, default=9200)
+    p_imp.add_argument("--ram-gib", default="auto")
+    p_imp.add_argument("--vram-gib", type=int, default=32)
+    p_imp.add_argument("--ssd-gib", type=int, default=None)
+    p_imp.add_argument("--concurrency", type=int, default=None)
+    p_imp.add_argument("--max-context", type=int, default=None)
+    p_imp.add_argument("--apply", action="store_true", help="Write 0600 tuning.conf and CAS-PUT to AtlasFabric")
+    p_imp.add_argument("--json", action="store_true", dest="as_json")
+
+    args = parser.parse_args(argv)
+    catalog = preset_lib.load_catalog(args.catalog)
+
+    if args.sub == "validate":
+        errors = preset_lib.validate_catalog(catalog, base_dir=args.catalog.parent)
+        out = {
+            "ok": not errors,
+            "catalog": str(args.catalog),
+            "models": sorted((catalog.get("models") or {}).keys()),
+            "presets_count": len(catalog.get("presets") or []),
+            "errors": errors,
+        }
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0 if not errors else 1
+
+    if args.sub == "list":
+        rows = preset_lib.list_presets(catalog, model_id=args.model)
+        if args.as_json:
+            print(json.dumps({"schema_version": catalog["schema_version"], "presets": rows}, ensure_ascii=False, indent=2))
+        else:
+            for p in rows:
+                mark = "*" if p.get("recommended") else " "
+                t = p["tuning"]
+                print(
+                    f"[{mark}] {p['preset_id']}  kv={t.get('kv-dtype')}  C={t.get('max-concurrency')}  "
+                    f"ctx={t.get('max-context')}  ram={t.get('host-cache-mib')}MiB  ssd={t.get('disk-kv-gib', 0)}GiB"
+                )
+        return 0
+
+    if args.sub == "show":
+        preset, model_meta = preset_lib.get_preset(catalog, args.preset_id)
+        out = {"model": model_meta, "preset": preset}
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.sub == "plan":
+        plan = preset_lib.plan_preset(
+            catalog,
+            args.preset_id,
+            host_ram_gib=_parse_optional_ram_gib(args.ram_gib),
+            gpu_vram_gib=args.vram_gib,
+            disk_kv_gib=args.ssd_gib,
+            max_concurrency=args.concurrency,
+            max_context=args.max_context,
+        )
+        print(json.dumps(plan, ensure_ascii=False, indent=2))
+        return 0 if plan["ok"] else 2
+
+    if args.sub == "render":
+        plan = preset_lib.plan_preset(
+            catalog,
+            args.preset_id,
+            host_ram_gib=_parse_optional_ram_gib(args.ram_gib),
+            gpu_vram_gib=args.vram_gib,
+            disk_kv_gib=args.ssd_gib,
+            max_concurrency=args.concurrency,
+            max_context=args.max_context,
+        )
+        if not plan["ok"]:
+            print(json.dumps(plan, ensure_ascii=False, indent=2), file=sys.stderr)
+            return 2
+        content = preset_lib.render_tuning_conf(
+            plan["tuning"],
+            header_lines=[
+                f"AtlasInfer Preset: {plan['preset_id']} ({plan['architecture']})",
+                f"Sized for {plan['host_ram_gib']} GiB RAM / {plan['gpu_vram_gib']} GiB VRAM / {plan['sizing']['planned_disk_kv_gib']} GiB SSD",
+            ],
+        )
+        if args.out is None:
+            sys.stdout.write(content)
+        else:
+            meta = preset_lib.write_tuning_conf_0600(args.out, content)
+            print(json.dumps({"ok": True, "written": meta, "plan": plan}, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.sub == "import":
+        plan = preset_lib.plan_preset(
+            catalog,
+            args.preset_id,
+            host_ram_gib=_parse_optional_ram_gib(args.ram_gib),
+            gpu_vram_gib=args.vram_gib,
+            disk_kv_gib=args.ssd_gib,
+            max_concurrency=args.concurrency,
+            max_context=args.max_context,
+        )
+        if not plan["ok"]:
+            print(json.dumps(plan, ensure_ascii=False, indent=2), file=sys.stderr)
+            return 2
+        exported = preset_lib.build_atlasfabric_engine_spec(
+            catalog,
+            plan,
+            engine_id=args.engine_id,
+            model_path=args.model_path,
+            model_sha256=args.model_sha256,
+            tuning_conf_host_path=args.tuning_out,
+            cache_dir=args.cache_dir,
+            gpu_uuid=args.device,
+            data_port=args.data_port,
+            admin_port=args.admin_port,
+            image_ref=args.image,
+        )
+        content = preset_lib.render_tuning_conf(
+            plan["tuning"],
+            header_lines=[
+                f"AtlasInfer Preset: {plan['preset_id']} ({plan['architecture']})",
+                f"AtlasFabric engine_id={args.engine_id} | 0600 read-only Layer-2 tuning file",
+            ],
+        )
+        if not args.apply:
+            print(
+                json.dumps(
+                    {
+                        "dry_run": True,
+                        "engine_id": args.engine_id,
+                        "tuning_out": args.tuning_out,
+                        "tuning_conf": content,
+                        "plan": plan,
+                        "engine_spec": exported["spec"],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 0
+        # Apply mode: ensure cache dir (0700), atomically write 0600 tuning.conf, CAS-PUT to AtlasFabric.
+        if int(plan["tuning"].get("disk-kv-gib", 0)) > 0:
+            Path(args.cache_dir).mkdir(mode=0o700, parents=True, exist_ok=True)
+        written = preset_lib.write_tuning_conf_0600(Path(args.tuning_out), content)
+        current = request(args.gateway_port, "/admin/engines")
+        engines = dict(current.get("engines") or {})
+        engines[args.engine_id] = exported["spec"]
+        put_body = {
+            "expected_revision": current.get("revision", 0),
+            "engines": engines,
+        }
+        updated = request_method(args.gateway_port, "PUT", "/admin/engines", body=put_body)
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "applied": True,
+                    "engine_id": args.engine_id,
+                    "tuning_file": written,
+                    "gateway_revision": updated.get("revision"),
+                    "preset_id": plan["preset_id"],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+    return 2
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "preset":
+        raise SystemExit(_run_preset_cli(sys.argv[2:]))
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["init", "check", "direct", "verify-managed"])
+    parser.add_argument("action", choices=["init", "check", "direct", "verify-managed", "preset"])
     parser.add_argument("--root", type=Path, default=Path.home() / ".atlasfabric-atlasinfer")
     parser.add_argument("--data-port", type=int, default=18090)
     parser.add_argument("--admin-port", type=int, default=18091)

@@ -33,6 +33,33 @@
   - *诚实差异披露*：相对 `v0.2.26`（`220.96 tok/s`, `worst=926.56 ms`），本轮尾延迟收紧（`worst 682.45 vs 926.56 ms`，`stalls_1s=0`），但聚合吞吐低 13.7%（仍高于 `180.0 tok/s` 商用下限）；本轮宿主机环境存在两项差异（驱动由 `615.71.09` 升级至 `620.85.02`、测试期间宿主机并跑 `windows11-local-install` 容器且本轮并发到达次序致前缀命中 `95.76%` vs `96.64%`），`v0.2.27` 未改动任何 CUDA kernel 或解码热路径。
 - **商用发布总门禁**：`scripts/atlasinfer-release-gate.py` 汇总双模型 74 轮回归与全部离线守卫/单测 **`5/5 PASS`**。
 
+### 12.4 AtlasFabric `0.1.78` 受管 512K `C=6`（`nvfp4` KV + `16 GiB` RAM + `64 GiB` SSD）部署验收与 1,692 题公开精度基线
+
+在单卡 RTX 5090 D 32 GB / 61 GiB RAM 宿主机上，通过 **`AtlasFabric 0.1.78`**（`atlasfabric.service`，`127.0.0.1:9200`）以 `gpu_role=exclusive`、`occupancy_policy={allow_desktop_gui: true, max_desktop_process_mib: 2048}` 与 `0600` 只读 Layer-2 典配（[`workstation-512k-c6-nvfp4.conf`](../configs/atlasinfer/presets/muse-glimmer-1.5-30b-nvfp4/workstation-512k-c6-nvfp4.conf)：`profile=balanced`, `max-concurrency=6`, `max-context=524288`, `kv-dtype=nvfp4`, `kv-page-budget=6656`, `host-cache-mib=16384`, `disk-kv-path=/cache/spill`, `disk-kv-gib=64`, `disk-kv-restore=true`, `disk-kv-async=true`）受管部署 `atlasinfer-muse` 与 `atlasinfer-qwen4` 双实例，实测：
+
+- **受管生产运行态与单卡热切换**：
+  - `af-atlasinfer-muse` 在线显存 **`29,910–29,927 / 32,607 MiB`**（余 `2.26 GiB`，`gpu_pstate_p0_ok=true`），CUDA VMM `3,328` 页池化（约 **1.8M** tokens，支持 `C=6 × 512K` 并发窗口），11K 长前缀首轮冷预填 `1,447 ms` → 复用热预填 **`219 ms`（`10,496 / 11,181` 缓存命中，提速 6.6×）**；
+  - `GET /admin/diagnostics/rsi/atlasinfer-muse` 返回严格 9 字段 `collection_state=ok`（`engine_version=0.2.27+341ff08ea`）；`docker inspect` 零明文令牌；OpenAI `/v1/chat/completions` 与 Anthropic `/v1/messages` 双协议均返回 `HTTP 200`；
+  - 单卡独占热切换（`atlasinfer-qwen4` 停机释租 → `atlasinfer-muse` 启机就绪）总耗时 **`48.1 s`**。
+- **1,692 题全量公开精度基线（活体 `af-atlasinfer-muse`，`W4A4 + nvfp4 KV`，`C=6 / 512K`，`atlasinfer-eval:0.2.6`，`temperature=0.0`，全程 `errors=0`、`think_truncated=0`）**：
+
+| 评测基准 | 题量 | 评测协议（本地实测） | **Muse 1.5 `nvfp4` KV (`C=6/512K`)** | Muse 1.5 `int8` KV (`balanced`) | Muse 1.5 `exact` (W4A16+BF16) | Qwen4-35B `rk8v4` (同协议) | 社区/官方标榜参考（注：协议差异见下方） |
+|---|---:|---|---:|---:|---:|---:|---|
+| **HumanEval** | 164 | `enable_thinking=False`, `temp=0` | **`96.95%`** (159/164) | `96.95%` | `95.73%` | `92.68%` | Qwen4 BF16 社区 ~`91.5%` |
+| **HumanEval+** | 164 | `enable_thinking=False`, `temp=0` | **`92.07%`** (151/164) | `92.68%` | `90.85%` | `89.63%` | Qwen4 BF16 社区 ~`86.0%` |
+| **MBPP** | 378 | `enable_thinking=False`, `temp=0` | **`92.33%`** (349/378) | `90.21%` | `90.74%` | `90.21%` | — |
+| **MBPP+** | 378 | `enable_thinking=False`, `temp=0` | **`76.19%`** (288/378) | `76.19%` | `75.40%` | `76.72%` | — |
+| **LiveCodeBench lite** | 150 | `enable_thinking=True`, `budget=2048`, `max_tok=4096` | **`74.00%`** (111/150: E `92.68%` / M `78.43%` / H `56.90%`) | 未单跑 | 未单跑 | `48.00%` (72/150: E `68.29%` / M `50.98%` / H `31.03%`) | Muse 无上限 `xhigh` LCB v6 社区 ~`80–86%` |
+| **BFCL v3 AST** | 1,000 | `enable_thinking=False`, `temp=0` | **`91.80%`** (918/1000: S `94.75%` / M `93.50%` / P `90.50%` / PM `85.50%`) | `92.10%` | `91.90%` | `80.30%` (803/1000) | — |
+
+- **官方 Model Card 打榜基准对照（诚实披露协议边界）**：
+  - Meta Muse Glimmer 1.5 官方模型卡（无上限 `xhigh` 深度思考 + 容器沙盒环境）公布：DeepSWE v1.1 `74.1%`、Terminal-Bench 4.1 `34.9%`、FrontierCode-AA 2.0 `26.2%`、AutomationBench `65.0%`、Omnilingual GAIA (en) `84.0%`、LiveBench coding `55.6%`；同口径 Qwen4-35B-A3B 官方卡：DeepSWE v1.1 `61.8%–63.0%`、Terminal-Bench 4.1 `21.2%`、FrontierCode-AA 2.0 `16.1%`、AutomationBench `57.9%`。
+  - **协议透明性说明**：本机 1,692 题严格采用本地单次可复现协议（EvalPlus / BFCL 关闭思考、`temp=0`；LiveCodeBench lite 限 `thinking_budget=2048` 避免单题无限思维链超时），因此 LCB lite `74.00%` 不可与官方无上限 `xhigh`（~80–86%）做直接等值对比；但在**完全相同的本地实机协议**下，Muse `nvfp4` KV 与无损 `exact`（W4A16+BF16）全项持平或略优（HumanEval+ `+1.22 pp`、MBPP+ `+0.79 pp`、BFCL v3 `-0.10 pp`），且相对同机 Qwen4-35B `rk8v4` 在 LiveCodeBench lite 领先 **`+26.00 pp`**、BFCL v3 AST 领先 **`+11.50 pp`**。
+- **端到端耗时与 `64 GiB` 持久化 SSD 满配额在线 LRU 实证**：
+  - 4 套基准合计耗时 `764.34 s`（HumanEval+ `29.37 s`、MBPP+ `45.47 s`、LiveCodeBench lite `384.74 s`、BFCL v3 `304.76 s`）；
+  - 压测结束后管理口实测：`vram_used = 29,926.75 MiB`、`peak_cgroup_anon = 17,837.37 MiB (17.42 GiB)`、`disk_cache_used = 63,612.26 / 65,536 MiB`（`64 GiB` 持久化盘配额实时 LRU 驱逐生效、无越界）、`swap_delta_mib = 0.0`、`spill_sync_count = 0`、`restore_write_overlaps = 0`、`storage_io_status = ok`。
+  - 分模型典配与三层内存（`1 : 2.5 : 10`）配比共识见[分模型典配规范](atlasinfer-model-presets-spec.md)。
+
 ---
 
 ## 11. `v0.2.26` RSI Phase 2：闲时可抢占自优化、NVMe 拐点标定与 `:8081` 统一审批控制面验收
