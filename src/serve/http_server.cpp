@@ -1321,6 +1321,10 @@ void HttpServer::register_stats_routes() {
                        [this](const httplib::Request& req, httplib::Response& res) {
                            proxy_atlas_rsi_control(req, res, /*require_admin_auth=*/true);
                        });
+    stats_server_.Post("/v1/rsi/reconcile",
+                       [this](const httplib::Request& req, httplib::Response& res) {
+                           proxy_atlas_rsi_control(req, res, /*require_admin_auth=*/true);
+                       });
     stats_server_.Get("/v1/rsi/ledger",
                       [this](const httplib::Request& req, httplib::Response& res) {
                           proxy_atlas_rsi_control(req, res, /*require_admin_auth=*/false);

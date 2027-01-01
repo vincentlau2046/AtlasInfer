@@ -14,6 +14,7 @@
 #include "product/logging/logging.h"
 #include "product/prompt_route_options.h"
 #include "product/steering_options.h"
+#include "serve/atlas_profile.h"
 #include "serve/request.h"
 
 #include <cstddef>
@@ -59,6 +60,9 @@ struct ServeOptions {
     // exit) -- is the first. A request must carry the token as a bearer or x-api-key.
     // Empty => no admin route is registered.
     std::string admin_token;
+    // --profile raw|auto|balanced|desktop|longctx|persistent|memory|exact:
+    // built-in AtlasInfer deployment profile (resolved name recorded here).
+    std::string atlas_profile = "raw";
     // --rsi-control-endpoint: optional RSI orchestrator bridge target for :8081 /v1/rsi/*
     // ("unix:///cache/rsi/control.sock" or "http://127.0.0.1:18092"). Empty auto-selects
     // unix://<disk_kv_parent>/rsi/control.sock (or unix:///cache/rsi/control.sock).
@@ -347,6 +351,11 @@ struct ServeOptions {
 ServeOptions parse_serve_options(int argc, char** argv);
 // One run's artifact and option layers: a router's model.
 ServeOptions parse_serve_options(const product::CommandLine& command_line);
+// Deterministic profile expansion with caller-provided artifact hints and cache writability (used
+// both internally and by standalone unit tests without requiring a multi-GiB artifact on disk).
+ServeOptions parse_serve_options_with_profile_hints(
+    const product::CommandLine& command_line, const ArtifactProfileHints& hints,
+    const std::filesystem::path& disk_cache_root, bool disk_cache_writable);
 // The options copy `index` of --copies runs with: the server's, parsed again with that copy's
 // device list in place of --copies, so options that need several devices fall away where it has
 // one. Copies after the first keep files of their own (--prefix-cache-file, --disk-kv-path).

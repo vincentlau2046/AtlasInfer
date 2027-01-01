@@ -100,3 +100,35 @@ class Bootstrap(unittest.TestCase):
         with patch.object(atlasfabric, "request", return_value=healthy_muse):
             out = atlasfabric.verify_admin_status(18091, model=muse_id)
             self.assertEqual(out["model_id"], muse_id)
+
+    def test_verify_managed_rsi_diagnostics_strict_9_fields(self):
+        good = {
+            "deployment_id": "ai_muse",
+            "runtime_generation": 2,
+            "observed_at": "2027-01-01T06:00:00Z",
+            "collection_state": "ok",
+            "reason_code": None,
+            "engine_version": "0.2.27+abc123456",
+            "runtime_state": "L0_ACTIVE",
+            "served_model": "muse-glimmer-1.5-30b-nvfp4",
+            "queue_depth": 0,
+        }
+        with patch.object(atlasfabric, "request", return_value=good):
+            out = atlasfabric.verify_managed_rsi_diagnostics(
+                9200, "ai_muse", model="muse-glimmer-1.5-30b-nvfp4"
+            )
+            self.assertEqual(out["engine_version"], "0.2.27+abc123456")
+
+        # Extra non-whitelist field must be rejected
+        with patch.object(atlasfabric, "request", return_value={**good, "admin_token": "leak"}):
+            with self.assertRaises(RuntimeError):
+                atlasfabric.verify_managed_rsi_diagnostics(9200, "ai_muse")
+
+        # Degraded collection state must be rejected
+        with patch.object(
+            atlasfabric,
+            "request",
+            return_value={**good, "collection_state": "stale_generation", "reason_code": "stale_generation"},
+        ):
+            with self.assertRaises(RuntimeError):
+                atlasfabric.verify_managed_rsi_diagnostics(9200, "ai_muse")

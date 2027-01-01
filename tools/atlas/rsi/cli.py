@@ -15,6 +15,7 @@ from pathlib import Path
 from . import EXIT_ERROR, EXIT_IMPROVED, EXIT_NO_IMPROVEMENT, EXIT_REGRESSION_BLOCKED
 from .advisor import TIER1_WHITELIST, diagnose_snapshot, validate_candidate_patch
 from .collector import collect_snapshot
+from .credentials import DynamicEndpointCredentials
 from .ledger import RsiLedger
 from .orchestrator import RsiOrchestrator
 from .preempt import http_json, make_admin_headers
@@ -116,11 +117,38 @@ def _resolve_admin_token(arg_val: str | None) -> str:
     return os.environ.get("ATLASINFER_ADMIN_TOKEN", "")
 
 
+def _add_auth_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--admin-token", default=None, help="Deprecated plaintext token (prefer 0600 file options)")
+    parser.add_argument("--admin-token-file", type=Path, default=None, help="0600 single-line admin token file")
+    parser.add_argument("--engine-config-file", type=Path, default=None, help="0600 serve.conf file (`admin-token = ...`)")
+    parser.add_argument("--atlasfabric-root", type=Path, default=None, help="Read-only AtlasFabric 0.1.72+ root for managed discovery")
+    parser.add_argument("--deployment-id", default=None, help="Target AtlasFabric deployment ID (with --atlasfabric-root)")
+
+
+def _build_credentials(args: argparse.Namespace) -> DynamicEndpointCredentials:
+    data_url = getattr(args, "data_url", "http://127.0.0.1:18090")
+    admin_url = getattr(args, "admin_url", "http://127.0.0.1:18091")
+    token_file = getattr(args, "admin_token_file", None)
+    cfg_file = getattr(args, "engine_config_file", None)
+    af_root = getattr(args, "atlasfabric_root", None)
+    dep_id = getattr(args, "deployment_id", None)
+    static_tok = _resolve_admin_token(getattr(args, "admin_token", None))
+    return DynamicEndpointCredentials(
+        data_url=data_url,
+        admin_url=admin_url,
+        admin_token=static_tok,
+        admin_token_file=token_file,
+        engine_config_file=cfg_file,
+        atlasfabric_root=af_root,
+        deployment_id=dep_id,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="atlasinfer-rsi")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    # --- Phase 2 Daemon & Standard Control-Plane Client Commands ---
+    # --- Phase 2/2.5 Daemon & Standard Control-Plane Client Commands ---
     p_daemon = sub.add_parser("daemon", help="Run idle-window RSI orchestrator & /v1/rsi/* control server")
     p_daemon.add_argument("--data-url", default="http://127.0.0.1:18090")
     p_daemon.add_argument("--admin-url", default="http://127.0.0.1:18091")
@@ -129,56 +157,66 @@ def main(argv: list[str] | None = None) -> int:
     p_daemon.add_argument("--socket", type=Path, default=None, help="Unix socket path (default: <state-dir>/control.sock)")
     p_daemon.add_argument("--no-unix-socket", action="store_true")
     p_daemon.add_argument("--listen", default="", help="Optional loopback TCP listen address, e.g. 127.0.0.1:18092")
-    p_daemon.add_argument("--admin-token", default=None)
     p_daemon.add_argument("--tick-seconds", type=float, default=15.0)
+    _add_auth_args(p_daemon)
 
     p_st = sub.add_parser("status", help="Query GET /v1/rsi/status on admin port")
     p_st.add_argument("--admin-url", default="http://127.0.0.1:18091")
+    p_st.add_argument("--atlasfabric-root", type=Path, default=None)
+    p_st.add_argument("--deployment-id", default=None)
 
     p_pol = sub.add_parser("policy", help="Get or update /v1/rsi/policy")
     p_pol.add_argument("--admin-url", default="http://127.0.0.1:18091")
-    p_pol.add_argument("--admin-token", default=None)
     p_pol.add_argument("--set-json", default=None, help="JSON patch object to PUT to /v1/rsi/policy")
+    _add_auth_args(p_pol)
 
     p_props = sub.add_parser("proposals", help="List or inspect RSI proposals")
     p_props.add_argument("--admin-url", default="http://127.0.0.1:18091")
     p_props.add_argument("--status", default=None)
     p_props.add_argument("--id", default=None)
+    p_props.add_argument("--atlasfabric-root", type=Path, default=None)
+    p_props.add_argument("--deployment-id", default=None)
 
     p_app = sub.add_parser("approve", help="Approve an RSI proposal via POST /v1/rsi/proposals/{id}/approve")
     p_app.add_argument("proposal_id")
     p_app.add_argument("--admin-url", default="http://127.0.0.1:18091")
-    p_app.add_argument("--admin-token", default=None)
     p_app.add_argument("--timing", default="immediate", choices=["immediate", "next_idle_window"])
     p_app.add_argument("--by", default="cli_operator")
     p_app.add_argument("--comment", default="")
+    _add_auth_args(p_app)
 
     p_rej = sub.add_parser("reject", help="Reject an RSI proposal via POST /v1/rsi/proposals/{id}/reject")
     p_rej.add_argument("proposal_id")
     p_rej.add_argument("--admin-url", default="http://127.0.0.1:18091")
-    p_rej.add_argument("--admin-token", default=None)
     p_rej.add_argument("--by", default="cli_operator")
     p_rej.add_argument("--comment", default="")
+    _add_auth_args(p_rej)
 
     p_rb_prop = sub.add_parser("rollback-proposal", help="Rollback an applied proposal via /v1/rsi/proposals/{id}/rollback")
     p_rb_prop.add_argument("proposal_id")
     p_rb_prop.add_argument("--admin-url", default="http://127.0.0.1:18091")
-    p_rb_prop.add_argument("--admin-token", default=None)
     p_rb_prop.add_argument("--reason", default="manual_cli_rollback")
+    _add_auth_args(p_rb_prop)
 
     p_trig = sub.add_parser("trigger", help="Trigger one manual preemptible RSI cycle via POST /v1/rsi/trigger")
     p_trig.add_argument("--admin-url", default="http://127.0.0.1:18091")
-    p_trig.add_argument("--admin-token", default=None)
     p_trig.add_argument("--dry-run", action="store_true")
+    _add_auth_args(p_trig)
 
     p_nvme = sub.add_parser("calibrate-nvme", help="Run Class C NVMe pSLC knee calibration")
     p_nvme.add_argument("--admin-url", default="http://127.0.0.1:18091")
-    p_nvme.add_argument("--admin-token", default=None)
     p_nvme.add_argument("--probe-mib", type=int, default=64)
+    _add_auth_args(p_nvme)
+
+    p_rec = sub.add_parser("reconcile", help="Re-apply persisted committed Class A knobs via POST /v1/rsi/reconcile")
+    p_rec.add_argument("--admin-url", default="http://127.0.0.1:18091")
+    _add_auth_args(p_rec)
 
     p_led = sub.add_parser("ledger", help="Fetch immutable RSI audit ledger via GET /v1/rsi/ledger")
     p_led.add_argument("--admin-url", default="http://127.0.0.1:18091")
     p_led.add_argument("--limit", type=int, default=100)
+    p_led.add_argument("--atlasfabric-root", type=Path, default=None)
+    p_led.add_argument("--deployment-id", default=None)
 
     # --- Existing Composable Subcommands (Preserved) ---
     p_col = sub.add_parser("collect")
@@ -231,7 +269,8 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     try:
         if args.cmd == "daemon":
-            token = _resolve_admin_token(args.admin_token)
+            creds = _build_credentials(args)
+            ep = creds.resolve()
             state_dir = Path(args.state_dir)
             cache_dir = Path(args.cache_dir) if args.cache_dir else state_dir.parent
             sock_path = None if args.no_unix_socket else (args.socket or (state_dir / "control.sock"))
@@ -243,18 +282,19 @@ def main(argv: list[str] | None = None) -> int:
                 tcp_host, port_s = args.listen.rsplit(":", 1)
                 tcp_port = int(port_s)
             orch = RsiOrchestrator(
-                data_url=args.data_url,
-                admin_url=args.admin_url,
+                data_url=ep.data_url,
+                admin_url=ep.admin_url,
                 state_dir=state_dir,
-                admin_token=token,
+                admin_token=ep.admin_token,
                 cache_dir=cache_dir,
+                credentials=creds,
             )
             srv = RsiControlServer(
                 orch,
                 unix_socket_path=sock_path,
                 tcp_host=tcp_host,
                 tcp_port=tcp_port,
-                admin_token=token,
+                admin_token=ep.admin_token,
                 tick_interval_s=args.tick_seconds,
             )
             stop_flag = [False]
@@ -271,8 +311,10 @@ def main(argv: list[str] | None = None) -> int:
                     "state_dir": str(state_dir),
                     "unix_socket": str(sock_path) if sock_path else None,
                     "tcp_listen": f"{tcp_host}:{srv.bound_tcp_port}" if srv.bound_tcp_port else None,
-                    "admin_url": args.admin_url,
-                    "data_url": args.data_url,
+                    "endpoint_source": ep.source,
+                    "managed_deployment_id": ep.deployment_id,
+                    "admin_url": ep.admin_url,
+                    "data_url": ep.data_url,
                 })
                 + "\n"
             )
@@ -285,83 +327,101 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "status":
-            code, body = http_json("GET", f"{args.admin_url.rstrip('/')}/v1/rsi/status")
+            ep = _build_credentials(args).resolve()
+            code, body = http_json("GET", f"{ep.admin_url}/v1/rsi/status")
             return _emit(body if isinstance(body, dict) else {"raw": body}, 0 if code == 200 else EXIT_ERROR)
 
         if args.cmd == "policy":
-            base = args.admin_url.rstrip("/")
+            ep = _build_credentials(args).resolve()
             if args.set_json:
                 patch = json.loads(args.set_json)
                 code, body = http_json(
                     "PUT",
-                    f"{base}/v1/rsi/policy",
+                    f"{ep.admin_url}/v1/rsi/policy",
                     payload=patch,
-                    headers=make_admin_headers(_resolve_admin_token(args.admin_token), include_json=True),
+                    headers=make_admin_headers(ep.admin_token, include_json=True),
                 )
             else:
-                code, body = http_json("GET", f"{base}/v1/rsi/policy")
+                code, body = http_json("GET", f"{ep.admin_url}/v1/rsi/policy")
             return _emit(body if isinstance(body, dict) else {"raw": body}, 0 if code == 200 else EXIT_ERROR)
 
         if args.cmd == "proposals":
-            base = args.admin_url.rstrip("/")
+            ep = _build_credentials(args).resolve()
             if args.id:
-                url = f"{base}/v1/rsi/proposals/{args.id}"
+                url = f"{ep.admin_url}/v1/rsi/proposals/{args.id}"
             elif args.status:
-                url = f"{base}/v1/rsi/proposals?status={args.status}"
+                url = f"{ep.admin_url}/v1/rsi/proposals?status={args.status}"
             else:
-                url = f"{base}/v1/rsi/proposals"
+                url = f"{ep.admin_url}/v1/rsi/proposals"
             code, body = http_json("GET", url)
             return _emit(body if isinstance(body, dict) else {"raw": body}, 0 if code == 200 else EXIT_ERROR)
 
         if args.cmd == "approve":
+            ep = _build_credentials(args).resolve()
             code, body = http_json(
                 "POST",
-                f"{args.admin_url.rstrip('/')}/v1/rsi/proposals/{args.proposal_id}/approve",
+                f"{ep.admin_url}/v1/rsi/proposals/{args.proposal_id}/approve",
                 payload={"apply_timing": args.timing, "approved_by": args.by, "comment": args.comment},
-                headers=make_admin_headers(_resolve_admin_token(args.admin_token), include_json=True),
+                headers=make_admin_headers(ep.admin_token, include_json=True),
             )
             return _emit(body if isinstance(body, dict) else {"raw": body}, 0 if code == 200 else EXIT_ERROR)
 
         if args.cmd == "reject":
+            ep = _build_credentials(args).resolve()
             code, body = http_json(
                 "POST",
-                f"{args.admin_url.rstrip('/')}/v1/rsi/proposals/{args.proposal_id}/reject",
+                f"{ep.admin_url}/v1/rsi/proposals/{args.proposal_id}/reject",
                 payload={"rejected_by": args.by, "comment": args.comment},
-                headers=make_admin_headers(_resolve_admin_token(args.admin_token), include_json=True),
+                headers=make_admin_headers(ep.admin_token, include_json=True),
             )
             return _emit(body if isinstance(body, dict) else {"raw": body}, 0 if code == 200 else EXIT_ERROR)
 
         if args.cmd == "rollback-proposal":
+            ep = _build_credentials(args).resolve()
             code, body = http_json(
                 "POST",
-                f"{args.admin_url.rstrip('/')}/v1/rsi/proposals/{args.proposal_id}/rollback",
+                f"{ep.admin_url}/v1/rsi/proposals/{args.proposal_id}/rollback",
                 payload={"reason": args.reason, "actor": "cli_operator"},
-                headers=make_admin_headers(_resolve_admin_token(args.admin_token), include_json=True),
+                headers=make_admin_headers(ep.admin_token, include_json=True),
             )
             return _emit(body if isinstance(body, dict) else {"raw": body}, 0 if code == 200 else EXIT_ERROR)
 
         if args.cmd == "trigger":
+            ep = _build_credentials(args).resolve()
             code, body = http_json(
                 "POST",
-                f"{args.admin_url.rstrip('/')}/v1/rsi/trigger",
+                f"{ep.admin_url}/v1/rsi/trigger",
                 payload={"dry_run": bool(args.dry_run)},
-                headers=make_admin_headers(_resolve_admin_token(args.admin_token), include_json=True),
+                headers=make_admin_headers(ep.admin_token, include_json=True),
                 timeout=300.0,
             )
             return _emit(body if isinstance(body, dict) else {"raw": body}, 0 if code == 200 else EXIT_ERROR)
 
         if args.cmd == "calibrate-nvme":
+            ep = _build_credentials(args).resolve()
             code, body = http_json(
                 "POST",
-                f"{args.admin_url.rstrip('/')}/v1/rsi/calibrate-nvme",
+                f"{ep.admin_url}/v1/rsi/calibrate-nvme",
                 payload={"probe_mib_per_tier": args.probe_mib},
-                headers=make_admin_headers(_resolve_admin_token(args.admin_token), include_json=True),
+                headers=make_admin_headers(ep.admin_token, include_json=True),
                 timeout=300.0,
             )
             return _emit(body if isinstance(body, dict) else {"raw": body}, 0 if code == 200 else EXIT_ERROR)
 
+        if args.cmd == "reconcile":
+            ep = _build_credentials(args).resolve()
+            code, body = http_json(
+                "POST",
+                f"{ep.admin_url}/v1/rsi/reconcile",
+                payload={},
+                headers=make_admin_headers(ep.admin_token, include_json=True),
+                timeout=15.0,
+            )
+            return _emit(body if isinstance(body, dict) else {"raw": body}, 0 if code == 200 else EXIT_ERROR)
+
         if args.cmd == "ledger":
-            code, body = http_json("GET", f"{args.admin_url.rstrip('/')}/v1/rsi/ledger?limit={args.limit}")
+            ep = _build_credentials(args).resolve()
+            code, body = http_json("GET", f"{ep.admin_url}/v1/rsi/ledger?limit={args.limit}")
             return _emit(body if isinstance(body, dict) else {"raw": body}, 0 if code == 200 else EXIT_ERROR)
 
         if args.cmd == "collect":

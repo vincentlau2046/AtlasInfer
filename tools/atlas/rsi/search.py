@@ -215,6 +215,67 @@ def generate_class_a_candidates(
     return candidates
 
 
+_COORDINATE_STEPS: dict[str, float | int] = {
+    "disk_kv_write_mib_s": 32,
+    "ple_backoff_pause_ms": 4.0,
+    "decode_rounds_per_prefill": 4,
+    "short_lead_threshold": 128,
+    "prefill_max_skip": 2,
+    "draft_tokens_cap": 1,
+    "specstitch_min_tokens": 64,
+    "disk_redundant_tail_gap": 512,
+    "admission_batch": 1,
+}
+
+
+def generate_coordinate_refinements(
+    best_changes: dict[str, Any],
+    baseline_knobs: dict[str, Any],
+    knobs_snapshot: dict[str, Any],
+    policy: dict[str, Any],
+    rejected_signatures: dict[str, float] | None = None,
+    tried_signatures: set[str] | None = None,
+    max_refinements: int = 2,
+) -> list[dict[str, Any]]:
+    """Stage-2 local coordinate refinement around the best Stage-1 candidate's numeric axis."""
+    bounds = knobs_snapshot.get("bounds") or {}
+    allowed = set(policy.get("allowed_class_a_knobs") or ALL_CLASS_A_KNOBS)
+    rejected = rejected_signatures or {}
+    tried = set(tried_signatures or set())
+    tried.add(diff_signature(best_changes))
+
+    refinements: list[dict[str, Any]] = []
+    for axis, val in best_changes.items():
+        if axis not in _COORDINATE_STEPS or axis not in allowed:
+            continue
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            continue
+        step = _COORDINATE_STEPS[axis]
+        if axis == "decode_rounds_per_prefill" and int(val) <= 8:
+            step = 2
+        # Probe both directions along the improving axis (toward tighter/finer then wider)
+        for delta in (-step, step):
+            probe_val = round(val + delta, 2) if isinstance(step, float) else int(val + delta)
+            cand_raw = dict(best_changes)
+            cand_raw[axis] = probe_val
+            clean = _sanitize_candidate(cand_raw, baseline_knobs, bounds, allowed)
+            if not clean or clean.get(axis) == val:
+                continue
+            sig = diff_signature(clean)
+            if sig in tried or sig in rejected:
+                continue
+            tried.add(sig)
+            refinements.append({
+                "signal_code": "coordinate_refinement",
+                "rationale": f"Stage-2 local coordinate refinement around winning {axis}={val} -> {clean.get(axis)}.",
+                "changes": clean,
+                "signature": sig,
+            })
+            if len(refinements) >= max_refinements:
+                return refinements
+    return refinements
+
+
 def generate_class_b_advisories(
     workload_profile: dict[str, Any],
     status_snapshot: dict[str, Any],

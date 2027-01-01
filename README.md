@@ -1,6 +1,6 @@
 # AtlasInfer
 
-AtlasInfer 0.2.26 用一张 NVIDIA GPU 为本机应用和 Coding Agent 提供 OpenAI Chat Completions 与 Anthropic Messages 接口。当前统一容器镜像（`atlasinfer:0.2.26-sm120a`）验证于 **Linux x86_64、RTX 5090 D 32 GB**，支持两大 NVFP4 本地主力模型：
+AtlasInfer 0.2.27 用一张 NVIDIA GPU 为本机应用和 Coding Agent 提供 OpenAI Chat Completions 与 Anthropic Messages 接口。当前统一容器镜像（`atlasinfer:0.2.27-sm120a`）验证于 **Linux x86_64、RTX 5090 D 32 GB**，支持两大 NVFP4 本地主力模型：
 
 - **Meta Muse Glimmer 1.5 30B NVFP4**（52 层 Dense SWA/Global-NoPE + 内置 DFlash2 推测草稿器 + ViT-G/14 视觉塔，默认 64K 上下文、8 路并发、INT8 KV + 7-token DFlash2 + Quartet-GDS + 零影子页缓存 + 自适配主机缓存 + Muse ATEM `to=self` SpecStitch）
 - **Qwen4-35B-A3B NVFP4**（MoE + 40 GiB 磁盘直读 PLE 表，默认 32K 上下文、8 路并发、`rk8v4` KV + `quartet-cost-aware` + 自适配主机缓存）
@@ -17,7 +17,7 @@ cd AtlasInfer
 ./scripts/build-image.sh
 ```
 
-统一镜像标签为 `atlasinfer:0.2.26-sm120a`。容器默认启用只读根文件系统（`--read-only --cap-drop=ALL`）、32 GiB 磁盘缓存自动配额（`ATLASINFER_DISK_KV_GIB`）与可选管理写鉴权（`ATLASINFER_ADMIN_TOKEN`）；模型只读挂载，缓存留在宿主机，启动脚本仅使用本地镜像。本版本未发布公共镜像或 pip 包。
+统一镜像标签为 `atlasinfer:0.2.27-sm120a`。容器默认启用只读根文件系统（`--read-only --cap-drop=ALL`）、内建模型族感知部署档位（`--profile auto|balanced|desktop|longctx|persistent|memory|exact|raw`，受管裸启动 `serve /models/<file> --config /run/af-secrets/serve.conf` 自动套用已认证生产默认且显式参数始终优先）、32 GiB 磁盘缓存自动配额（可写 `/cache` 自动启用）与 `0600` 只读秘钥文件管理写鉴权（`ATLASINFER_SECRET_CONFIG`，零 `docker inspect Config.Env` / 命令行明文令牌）；模型只读挂载，缓存留在宿主机，启动脚本仅使用本地镜像。本版本未发布公共镜像或 pip 包。
 
 ## 启动 Meta Muse Glimmer 1.5 30B NVFP4
 
@@ -63,7 +63,7 @@ export ATLASINFER_MODEL_DIR="$HOME/models/qwen4-35b-a3b-ninfer"
 python3.11 scripts/atlasinfer-doctor.py --model both
 
 # 一键导出自包含离线交付包（OCI tar + manifest.json + SHA256SUMS + verify-and-load.sh + 部署模板）
-./scripts/export-offline-bundle.sh --out-dir dist/atlasinfer-0.2.26-offline-sm120a
+./scripts/export-offline-bundle.sh --out-dir dist/atlasinfer-0.2.27-offline-sm120a
 
 # 采集严格脱敏的排障压缩包（零 Prompt、零令牌、零 GPU UUID、脱敏用户名）
 python3.11 scripts/atlasinfer-support-bundle.py --admin-url http://127.0.0.1:18091 --container atlasinfer-muse-glimmer -o /tmp/atlasinfer-support.tar.gz
@@ -96,25 +96,33 @@ curl -fsS -X POST http://127.0.0.1:18091/admin/runtime-knobs/reset \
 curl -fsS http://127.0.0.1:18091/v1/rsi/workload-profile
 ```
 
-### 闲时自优化编排器、NVMe 拐点标定与标准审批端口（RSI Phase 2）
+### 闲时自优化编排器、NVMe 拐点标定、跨重启持久化与标准审批端口（RSI Phase 2 / 2.5）
 
-启动轻量级宿主机守护进程后，容器管理端口 `:18091` 自动通过共享缓存目录中的 Unix Socket（`/cache/rsi/control.sock`，权限 `0600`）聚合全部标准 `/v1/rsi/*` 审批与控制 API（无需开放额外端口，全部写接口受 `ATLASINFER_ADMIN_TOKEN` 保护；真实请求进入 `:18090` 后通过 `/v1/rsi/preempt-watch` 在毫秒级中断试验并还原基线）：
+启动轻量级宿主机守护进程后，容器管理端口 `:18091` 自动通过共享缓存目录中的 Unix Socket（`/cache/rsi/control.sock`，权限 `0600`）聚合全部标准 `/v1/rsi/*` 审批与控制 API（无需开放额外端口，支持 `--engine-config-file` / `--admin-token-file` 与 `--atlasfabric-root` 自动跟随换代令牌，真实请求进入 `:18090` 后通过 `/v1/rsi/preempt-watch` 在毫秒级中断试验并还原基线；已签收的 Class A 热参持久化至 `committed_knobs.json` 并在引擎重启后经 `POST /v1/rsi/reconcile` 或周期 tick 自动重放）：
 
 ```bash
-# 启动闲时自优化守护进程（亦可通过 deploy/systemd/atlasinfer-rsi.service 常驻）
-ATLASINFER_ADMIN_TOKEN="$ATLASINFER_ADMIN_TOKEN" ./scripts/atlasinfer-rsi daemon \
+# 独立部署：通过 0600 serve.conf 启动守护进程（零环境变量明文令牌）
+./scripts/atlasinfer-rsi daemon \
+  --engine-config-file "$HOME/.config/atlasinfer/serve.conf" \
   --state-dir "$HOME/.cache/atlasinfer/muse-glimmer-1.5/rsi"
 
-# 查看状态 / 策略 / 手动触发单次闲时演练 / Class C NVMe 拐点标定
-./scripts/atlasinfer-rsi status
-./scripts/atlasinfer-rsi policy --set-json '{"autonomy_mode":"propose_and_approve","idle_window_start":"02:00","idle_window_end":"05:00"}'
-./scripts/atlasinfer-rsi calibrate-nvme --probe-mib 256
-./scripts/atlasinfer-rsi trigger
+# AtlasFabric 0.1.72+ 受管部署：只读跟随受管实例端口与换代 0600 令牌
+./scripts/atlasinfer-rsi daemon \
+  --atlasfabric-root "$HOME/.atlasfabric" --deployment-id atlasinfer-muse \
+  --state-dir "$HOME/.cache/atlasinfer/muse-glimmer-1.5/rsi"
 
-# 审批提案（Class A 零重启热生效并进入 24h 灰度自动回滚看门狗）、回滚与审计账本
+# 查看状态 / 策略 / 跨重启重放 / 手动触发单次二阶段寻优 / Class C NVMe 拐点标定
+./scripts/atlasinfer-rsi status
+./scripts/atlasinfer-rsi policy --engine-config-file "$HOME/.config/atlasinfer/serve.conf" \
+  --set-json '{"autonomy_mode":"propose_and_approve","idle_window_start":"02:00","idle_window_end":"05:00"}'
+./scripts/atlasinfer-rsi calibrate-nvme --engine-config-file "$HOME/.config/atlasinfer/serve.conf" --probe-mib 256
+./scripts/atlasinfer-rsi trigger --engine-config-file "$HOME/.config/atlasinfer/serve.conf"
+./scripts/atlasinfer-rsi reconcile --engine-config-file "$HOME/.config/atlasinfer/serve.conf"
+
+# 审批提案（Class A 零重启热生效并持久化 + 24h 灰度自动回滚看门狗）、回滚与审计账本
 ./scripts/atlasinfer-rsi proposals --status pending
-./scripts/atlasinfer-rsi approve <proposal_id>
-./scripts/atlasinfer-rsi rollback-proposal <proposal_id>
+./scripts/atlasinfer-rsi approve <proposal_id> --engine-config-file "$HOME/.config/atlasinfer/serve.conf"
+./scripts/atlasinfer-rsi rollback-proposal <proposal_id> --engine-config-file "$HOME/.config/atlasinfer/serve.conf"
 ./scripts/atlasinfer-rsi ledger
 ```
 

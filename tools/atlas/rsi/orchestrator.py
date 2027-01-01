@@ -9,6 +9,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
+from .credentials import DynamicEndpointCredentials, ResolvedEndpoint
 from .nvme_calibrate import calibrate_nvme_knee
 from .preempt import PreemptedError, PreemptionGuard, http_json, make_admin_headers
 from .search import (
@@ -16,6 +17,7 @@ from .search import (
     evaluate_shadow_candidate,
     generate_class_a_candidates,
     generate_class_b_advisories,
+    generate_coordinate_refinements,
 )
 from .shadow_bench import run_shadow_benchmark
 from .storage import RsiStateStore, utc_now_iso, validate_policy_patch
@@ -46,10 +48,17 @@ class RsiOrchestrator:
         admin_token: str = "",
         cache_dir: Path | None = None,
         benchmark_fn: Callable[..., dict[str, Any]] | None = None,
+        credentials: DynamicEndpointCredentials | None = None,
     ) -> None:
-        self.data_url = data_url.rstrip("/")
-        self.admin_url = admin_url.rstrip("/")
-        self.admin_token = admin_token
+        self.credentials = credentials or DynamicEndpointCredentials(
+            data_url=data_url,
+            admin_url=admin_url,
+            admin_token=admin_token,
+        )
+        ep = self.credentials.resolve()
+        self.data_url = ep.data_url
+        self.admin_url = ep.admin_url
+        self.admin_token = ep.admin_token
         self.store = RsiStateStore(state_dir)
         self.cache_dir = Path(cache_dir) if cache_dir else Path(state_dir).parent
         self._benchmark_fn = benchmark_fn or run_shadow_benchmark
@@ -60,6 +69,17 @@ class RsiOrchestrator:
         self._state = "IDLE_WAIT"
         self._last_cycle: dict[str, Any] = self.store.load_runtime_state().get("last_cycle", {})
         self._last_cycle_ts: float = float(self.store.load_runtime_state().get("last_cycle_ts", 0.0))
+        self._last_reconcile: dict[str, Any] = {}
+
+    def _refresh_endpoint(self) -> ResolvedEndpoint:
+        ep = self.credentials.resolve()
+        self.data_url = ep.data_url
+        self.admin_url = ep.admin_url
+        self.admin_token = ep.admin_token
+        return ep
+
+    def current_admin_token(self) -> str:
+        return self._refresh_endpoint().admin_token
 
     def _set_state(self, new_state: str) -> None:
         with self._state_lock:
@@ -70,16 +90,18 @@ class RsiOrchestrator:
             return self._state
 
     def _engine_get(self, path: str, timeout: float = 5.0) -> dict[str, Any]:
-        code, body = http_json("GET", f"{self.admin_url}{path}", timeout=timeout)
+        ep = self._refresh_endpoint()
+        code, body = http_json("GET", f"{ep.admin_url}{path}", timeout=timeout)
         if code != 200 or not isinstance(body, dict):
             raise RuntimeError(f"Engine GET {path} failed (HTTP {code}): {body}")
         return body
 
     def _engine_patch_knobs(self, changes: dict[str, Any]) -> dict[str, Any]:
-        headers = make_admin_headers(self.admin_token, include_json=True)
+        ep = self._refresh_endpoint()
+        headers = make_admin_headers(ep.admin_token, include_json=True)
         code, body = http_json(
             "PATCH",
-            f"{self.admin_url}/admin/runtime-knobs",
+            f"{ep.admin_url}/admin/runtime-knobs",
             payload={"changes": changes},
             headers=headers,
             timeout=5.0,
@@ -89,10 +111,11 @@ class RsiOrchestrator:
         return body
 
     def _engine_reset_knobs(self) -> dict[str, Any]:
-        headers = make_admin_headers(self.admin_token, include_json=True)
+        ep = self._refresh_endpoint()
+        headers = make_admin_headers(ep.admin_token, include_json=True)
         code, body = http_json(
             "POST",
-            f"{self.admin_url}/admin/runtime-knobs/reset",
+            f"{ep.admin_url}/admin/runtime-knobs/reset",
             payload={},
             headers=headers,
             timeout=5.0,
@@ -154,18 +177,27 @@ class RsiOrchestrator:
         else:
             display_state = cur_state
 
+        ep = self._refresh_endpoint()
+        committed = self.store.load_committed_knobs()
         return {
             "schema_version": 1,
             "attached": True,
             "state": display_state,
             "autonomy_mode": policy["autonomy_mode"],
+            "endpoint_source": ep.source,
+            "managed_deployment_id": ep.deployment_id,
+            "managed_generation": ep.generation,
             "model_id": engine_status.get("model_id", ""),
+            "active_profile": engine_status.get("active_profile", ""),
             "engine_state": engine_status.get("state", "UNKNOWN"),
             "idle_seconds": engine_status.get("idle_seconds", 0.0),
             "foreground_active_requests": engine_status.get("foreground_active_requests", 0),
             "foreground_request_seq": engine_status.get("foreground_request_seq", 0),
             "runtime_knobs_generation": knobs.get("generation", engine_status.get("runtime_knobs_generation", 0)),
             "runtime_knobs_overridden": knobs.get("overridden_keys", []),
+            "committed_knobs_count": len(committed.get("knobs") or {}),
+            "committed_knobs_model_id": committed.get("model_id", ""),
+            "last_reconcile": self._last_reconcile,
             "pending_proposals": pending_count,
             "active_canary_proposal_id": canary_prop["id"] if canary_prop else None,
             "idle_window": {
@@ -177,6 +209,88 @@ class RsiOrchestrator:
             "nvme_calibration": self.store.load_nvme_calibration(),
             "last_cycle": self._last_cycle,
         }
+
+    def reconcile_committed_knobs(self) -> dict[str, Any]:
+        """Re-applies persisted approved Class A knobs after an engine/container restart."""
+        with self._op_lock:
+            committed = self.store.load_committed_knobs()
+            desired = dict(committed.get("knobs") or {})
+            if not desired:
+                res = {"ok": True, "action": "noop", "reason": "no_committed_knobs"}
+                self._last_reconcile = res
+                return res
+            try:
+                status = self._engine_get("/v1/status", timeout=3.0)
+                knobs_snap = self._engine_get("/admin/runtime-knobs", timeout=3.0)
+            except Exception as exc:
+                res = {"ok": False, "action": "engine_unreachable", "error": str(exc)}
+                self._last_reconcile = res
+                return res
+
+            live_model = str(status.get("model_id") or "")
+            expected_model = str(committed.get("model_id") or "")
+            if expected_model and live_model and live_model != expected_model:
+                res = {
+                    "ok": True,
+                    "action": "skipped_model_mismatch",
+                    "expected_model_id": expected_model,
+                    "live_model_id": live_model,
+                }
+                self._last_reconcile = res
+                return res
+
+            live_current = knobs_snap.get("current") or {}
+            live_bounds = knobs_snap.get("bounds") or {}
+            drift: dict[str, Any] = {}
+            skipped: dict[str, str] = {}
+            for k, v in desired.items():
+                spec = live_bounds.get(k)
+                if not isinstance(spec, dict):
+                    skipped[k] = "unknown_knob"
+                    continue
+                if spec.get("type") == "bool" and spec.get("available") is False:
+                    skipped[k] = "unavailable"
+                    continue
+                if spec.get("type") == "int":
+                    if int(v) < int(spec.get("min", 0)) or int(v) > int(spec.get("max", 0)):
+                        skipped[k] = "out_of_bounds"
+                        continue
+                elif spec.get("type") == "number":
+                    if float(v) < float(spec.get("min", 0.0)) or float(v) > float(spec.get("max", 0.0)):
+                        skipped[k] = "out_of_bounds"
+                        continue
+                if live_current.get(k) != v:
+                    drift[k] = v
+
+            if not drift:
+                res = {
+                    "ok": True,
+                    "action": "in_sync",
+                    "model_id": live_model,
+                    "skipped": skipped,
+                }
+                self._last_reconcile = res
+                return res
+
+            patched = self._engine_patch_knobs(drift)
+            res = {
+                "ok": True,
+                "action": "reapplied",
+                "model_id": live_model,
+                "applied": drift,
+                "skipped": skipped,
+                "knobs_generation": patched.get("generation"),
+                "reconciled_at_utc": utc_now_iso(),
+            }
+            self._last_reconcile = res
+            self.store.append_ledger({
+                "event": "committed_knobs_reconciled",
+                "model_id": live_model,
+                "applied": drift,
+                "skipped": skipped,
+                "knobs_generation": patched.get("generation"),
+            })
+            return res
 
     def _create_proposal(
         self,
@@ -295,6 +409,12 @@ class RsiOrchestrator:
                     "rollback_reason": None,
                 }
                 self.store.upsert_proposal(prop)
+                self.store.update_committed_knobs(
+                    model_id=str(prop.get("model_id") or status_before.get("model_id") or ""),
+                    changes=prop["changes"],
+                    proposal_id=proposal_id,
+                    build_version=str(status_before.get("build_version") or ""),
+                )
                 self.store.ledger.save_best_config({**self.store.ledger.load_best_config(), **prop["changes"]})
                 self.store.append_ledger({
                     "event": "proposal_applied_canary",
@@ -384,6 +504,12 @@ class RsiOrchestrator:
             if isinstance(prop.get("canary"), dict):
                 prop["canary"]["rollback_reason"] = reason
             self.store.upsert_proposal(prop)
+            if prop.get("knob_class") == "A_hot_reload":
+                self.store.revert_committed_knobs(
+                    proposal_id=proposal_id,
+                    keys=list((prop.get("changes") or {}).keys()),
+                    previous_values=prop.get("previous_values") or {},
+                )
             self.store.append_ledger({
                 "event": "canary_auto_rollback" if auto else "proposal_rolled_back",
                 "proposal_id": proposal_id,
@@ -492,11 +618,12 @@ class RsiOrchestrator:
         if not self._cycle_lock.acquire(blocking=False):
             raise RuntimeError("another RSI operation is already running")
         try:
+            ep = self._refresh_endpoint()
             self._set_state("NVME_CALIBRATE")
             with PreemptionGuard(
-                admin_url=self.admin_url,
-                data_url=self.data_url,
-                admin_token=self.admin_token,
+                admin_url=ep.admin_url,
+                data_url=ep.data_url,
+                admin_token=ep.admin_token,
             ) as guard:
                 report = calibrate_nvme_knee(
                     cache_dir=self.cache_dir,
@@ -650,21 +777,22 @@ class RsiOrchestrator:
             min_gain = float(policy["min_improvement_pct"] if min_improvement_pct is None else min_improvement_pct)
             deadline = t_cycle0 + float(policy["max_trial_seconds"])
 
+            ep = self._refresh_endpoint()
             with PreemptionGuard(
-                admin_url=self.admin_url,
-                data_url=self.data_url,
-                admin_token=self.admin_token,
+                admin_url=ep.admin_url,
+                data_url=ep.data_url,
+                admin_token=ep.admin_token,
                 baseline_knobs=baseline_knobs,
             ) as guard:
                 guard.check_or_raise()
 
                 self._set_state("BASELINE_MEASURE")
                 baseline_rep = self._benchmark_fn(
-                    data_url=self.data_url,
-                    admin_url=self.admin_url,
+                    data_url=ep.data_url,
+                    admin_url=ep.admin_url,
                     model_id=model_id,
                     workload_profile=profile,
-                    admin_token=self.admin_token,
+                    admin_token=ep.admin_token,
                     preempt_guard=guard,
                     include_canary=include_canary,
                     override_concurrency=override_concurrency,
@@ -672,54 +800,83 @@ class RsiOrchestrator:
                 )
                 guard.check_or_raise()
 
-                for cand in candidates:
-                    if time.monotonic() >= deadline:
-                        break
-                    guard.check_or_raise()
-                    self._set_state("CANDIDATE_TRIAL")
-                    changes = cand["changes"]
-                    prev_subset = {k: baseline_knobs.get(k) for k in changes}
-                    try:
-                        self._engine_patch_knobs(changes)
-                        guard.mark_knobs_dirty(True)
-                        cand_rep = self._benchmark_fn(
-                            data_url=self.data_url,
-                            admin_url=self.admin_url,
-                            model_id=model_id,
-                            workload_profile=profile,
-                            admin_token=self.admin_token,
-                            preempt_guard=guard,
-                            include_canary=include_canary,
-                            override_concurrency=override_concurrency,
-                            override_turns=override_turns,
-                        )
-                    finally:
-                        # Always restore baseline immediately after each candidate trial
-                        if not guard.is_preempted():
-                            try:
-                                self._engine_patch_knobs(prev_subset)
-                                guard.mark_knobs_dirty(False)
-                            except Exception:
-                                pass
+                tried_sigs: set[str] = set()
 
-                    guard.check_or_raise()
-                    self._set_state("VERIFY_GATE")
-                    verdict = evaluate_shadow_candidate(
-                        baseline_rep,
-                        cand_rep,
-                        objective=policy["objective"],
-                        min_improvement_pct=min_gain,
+                def _evaluate_candidate_list(cand_list: list[dict[str, Any]], stage: int) -> None:
+                    nonlocal best_trial
+                    for cand in cand_list:
+                        if time.monotonic() >= deadline:
+                            break
+                        guard.check_or_raise()
+                        self._set_state("CANDIDATE_TRIAL")
+                        changes = cand["changes"]
+                        sig = cand.get("signature") or diff_signature(changes)
+                        tried_sigs.add(sig)
+                        prev_subset = {k: baseline_knobs.get(k) for k in changes}
+                        try:
+                            self._engine_patch_knobs(changes)
+                            guard.mark_knobs_dirty(True)
+                            cand_rep = self._benchmark_fn(
+                                data_url=ep.data_url,
+                                admin_url=ep.admin_url,
+                                model_id=model_id,
+                                workload_profile=profile,
+                                admin_token=ep.admin_token,
+                                preempt_guard=guard,
+                                include_canary=include_canary,
+                                override_concurrency=override_concurrency,
+                                override_turns=override_turns,
+                            )
+                        finally:
+                            # Always restore baseline immediately after each candidate trial
+                            if not guard.is_preempted():
+                                try:
+                                    self._engine_patch_knobs(prev_subset)
+                                    guard.mark_knobs_dirty(False)
+                                except Exception:
+                                    pass
+
+                        guard.check_or_raise()
+                        self._set_state("VERIFY_GATE")
+                        verdict = evaluate_shadow_candidate(
+                            baseline_rep,
+                            cand_rep,
+                            objective=policy["objective"],
+                            min_improvement_pct=min_gain,
+                        )
+                        trial_rec = {
+                            "stage": stage,
+                            "candidate": cand,
+                            "previous_values": prev_subset,
+                            "report": cand_rep,
+                            "verdict": verdict,
+                        }
+                        trials.append(trial_rec)
+                        if verdict["improved"]:
+                            if best_trial is None or verdict["primary_gain_pct"] > best_trial["verdict"]["primary_gain_pct"]:
+                                best_trial = trial_rec
+
+                # Stage 1: causal-rule / explicit candidates
+                _evaluate_candidate_list(candidates, stage=1)
+
+                # Stage 2: local coordinate refinement around the winning numeric axis
+                if (
+                    best_trial is not None
+                    and force_candidates is None
+                    and bool(policy.get("enable_coordinate_refinement", True))
+                    and time.monotonic() < deadline
+                ):
+                    refinements = generate_coordinate_refinements(
+                        best_trial["candidate"]["changes"],
+                        baseline_knobs,
+                        knobs_snap,
+                        policy,
+                        rejected_signatures=rejected_sigs,
+                        tried_signatures=tried_sigs,
+                        max_refinements=2,
                     )
-                    trial_rec = {
-                        "candidate": cand,
-                        "previous_values": prev_subset,
-                        "report": cand_rep,
-                        "verdict": verdict,
-                    }
-                    trials.append(trial_rec)
-                    if verdict["improved"]:
-                        if best_trial is None or verdict["primary_gain_pct"] > best_trial["verdict"]["primary_gain_pct"]:
-                            best_trial = trial_rec
+                    if refinements:
+                        _evaluate_candidate_list(refinements, stage=2)
 
             if best_trial is not None:
                 self._set_state("PROPOSAL_PENDING")
@@ -836,13 +993,14 @@ class RsiOrchestrator:
         })
 
     def scheduler_tick(self, now: dt.datetime | None = None) -> dict[str, Any]:
-        """Periodic daemon tick: expire stale proposals, run 24h canary watchdog, check idle window."""
+        """Periodic daemon tick: reconcile persisted knobs, expire stale proposals, run canary watchdog."""
         expired = self.store.expire_stale_proposals()
+        reconcile_res = self.reconcile_committed_knobs()
         canary_res = self.check_canary_health()
         policy = self.store.load_policy()
 
         if policy["autonomy_mode"] == "off":
-            return {"expired": expired, "canary": canary_res, "cycle": "off"}
+            return {"expired": expired, "reconcile": reconcile_res, "canary": canary_res, "cycle": "off"}
 
         # Apply any scheduled Class A proposals when idle window arrives
         if _in_idle_window(policy["idle_window_start"], policy["idle_window_end"], now=now):

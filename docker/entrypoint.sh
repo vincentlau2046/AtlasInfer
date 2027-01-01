@@ -91,14 +91,33 @@ bin="$home/$arch"
 [[ -x "$bin/atlasinfer-serve" ]] || { printf 'This image has no %s build.\n' "$arch" >&2; exit 1; }
 export PATH="$bin:$PATH"
 
+is_router_mode() {
+  for arg in "$@"; do
+    case "$arg" in
+      --models-dir|--models-preset) return 0 ;;
+    esac
+  done
+  return 1
+}
+
 emit_serve_config() {
+  local emit_profile="${1:-1}"
   printf 'host = %s\nport = %s\nadmin-host = %s\nadmin-port = %s\n' \
     "$NINFER_HOST" "$NINFER_PORT" "$ATLASINFER_ADMIN_HOST" "$ATLASINFER_ADMIN_PORT"
+  if [[ "$emit_profile" == "1" ]]; then
+    local prof="${ATLASINFER_PROFILE:-auto}"
+    if [[ "$prof" == *$'\n'* || "$prof" == *$'\r'* ]]; then
+      printf 'ATLASINFER_PROFILE must be single-line.\n' >&2
+      exit 2
+    fi
+    printf 'profile = %s\n' "$prof"
+  fi
   if [[ -n "${ATLASINFER_ADMIN_TOKEN:-}" ]]; then
     if [[ "$ATLASINFER_ADMIN_TOKEN" == *$'\n'* || "$ATLASINFER_ADMIN_TOKEN" == *$'\r'* ]]; then
       printf 'ATLASINFER_ADMIN_TOKEN must be single-line.\n' >&2
       exit 2
     fi
+    printf 'atlasinfer-entrypoint: notice: ATLASINFER_ADMIN_TOKEN env var is deprecated; prefer a 0600 read-only --config file.\n' >&2
     printf 'admin-token = %s\n' "$ATLASINFER_ADMIN_TOKEN"
   fi
   if [[ -n "${ATLASINFER_API_KEY:-}" ]]; then
@@ -106,9 +125,19 @@ emit_serve_config() {
       printf 'ATLASINFER_API_KEY must be single-line.\n' >&2
       exit 2
     fi
+    printf 'atlasinfer-entrypoint: notice: ATLASINFER_API_KEY env var is deprecated; prefer a 0600 read-only --config file.\n' >&2
     printf 'api-key = %s\n' "$ATLASINFER_API_KEY"
   fi
 }
+
+secret_config_args=()
+if [[ -n "${ATLASINFER_SECRET_CONFIG:-}" ]]; then
+  if [[ -L "$ATLASINFER_SECRET_CONFIG" || ! -f "$ATLASINFER_SECRET_CONFIG" || ! -r "$ATLASINFER_SECRET_CONFIG" ]]; then
+    printf 'ATLASINFER_SECRET_CONFIG must be a readable regular file (no symlinks): %s\n' "$ATLASINFER_SECRET_CONFIG" >&2
+    exit 2
+  fi
+  secret_config_args=(--config "$ATLASINFER_SECRET_CONFIG")
+fi
 
 case "$command" in
   run)
@@ -122,10 +151,16 @@ case "$command" in
     if is_meta_flag_only "$@"; then
       exec "$bin/atlasinfer-serve" "$@"
     fi
-    if [[ $# -gt 0 && "$1" != -* ]]; then
-      exec "$bin/atlasinfer-serve" "$1" --config <(emit_serve_config) "${@:2}"
+    emit_profile=1
+    if is_router_mode "$@"; then
+      emit_profile=0
     fi
-    exec "$bin/atlasinfer-serve" --config <(emit_serve_config) "$@" ;;
+    if [[ $# -gt 0 && "$1" != -* ]]; then
+      exec "$bin/atlasinfer-serve" "$1" --config <(emit_serve_config "$emit_profile") \
+        ${secret_config_args[@]+"${secret_config_args[@]}"} "${@:2}"
+    fi
+    exec "$bin/atlasinfer-serve" --config <(emit_serve_config "$emit_profile") \
+      ${secret_config_args[@]+"${secret_config_args[@]}"} "$@" ;;
   atlasinfer-perplexity|ninfer-perplexity|perplexity)
     exec "$bin/atlasinfer-perplexity" "$@" ;;
   atlasinfer-calibrate|ninfer-calibrate|calibrate)

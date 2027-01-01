@@ -3,7 +3,7 @@
 # and host loopback-only dual-port bindings (127.0.0.1:18090 -> :8080, 127.0.0.1:18091 -> :8081).
 services:
   atlasinfer:
-    image: ${ATLASINFER_IMAGE:-atlasinfer:0.2.26-sm120a}
+    image: ${ATLASINFER_IMAGE:-atlasinfer:0.2.27-sm120a}
     build:
       context: .
       args:
@@ -22,9 +22,11 @@ services:
     memswap_limit: 24g
     stop_grace_period: 90s
     pull_policy: never
+    # Zero-plaintext secret passing: mount a host 0600 serve.conf (`admin-token = ...`) read-only
+    # and set ATLASINFER_SECRET_CONFIG=/run/atlasinfer/serve.conf instead of passing tokens via env.
     environment:
-      - ATLASINFER_ADMIN_TOKEN=${ATLASINFER_ADMIN_TOKEN:-}
-      - ATLASINFER_API_KEY=${ATLASINFER_API_KEY:-}
+      - ATLASINFER_PROFILE=${ATLASINFER_PROFILE:-persistent}
+      - ATLASINFER_SECRET_CONFIG=${ATLASINFER_SECRET_CONFIG:-}
     ulimits:
       memlock: -1
     healthcheck:
@@ -39,6 +41,8 @@ services:
     volumes:
       - ${ATLASINFER_MODEL_DIR:-${HOME}/models/qwen4-35b-a3b-ninfer}:/models:ro
       - ${ATLASINFER_CACHE_DIR:-${HOME}/.cache/atlasinfer/qwen4-35b}:/cache:rw
+      # Optional 0600 secret file (set ATLASINFER_SECRET_CONFIG=/run/atlasinfer/serve.conf):
+      # - ${HOME}/.config/atlasinfer/serve.conf:/run/atlasinfer/serve.conf:ro
     command:
       - atlasinfer-serve
       - /models/${ATLASINFER_MODEL_FILE:-qwen4-35b-a3b-nvfp4.ninfer}

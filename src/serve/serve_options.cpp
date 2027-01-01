@@ -226,6 +226,10 @@ std::string serve_usage_text(const char* argv0) {
            "                                (`key = value` lines, docs/cli.md); repeatable,\n"
            "                                each later file and the command line override\n"
            "                                earlier ones; a file's `model` names the artifact\n"
+           "  --profile NAME                built-in AtlasInfer deployment profile:\n"
+           "                                raw (default outside OCI), auto, balanced, desktop,\n"
+           "                                longctx, persistent, memory, exact/fixed;\n"
+           "                                explicit --config / CLI flags always override it\n"
            "  Every switch below also takes a --no- form, which turns it off.\n"
            "\n"
            "MODEL & CONTEXT\n"
@@ -1098,6 +1102,20 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             if (options.rsi_control_endpoint.empty()) {
                 throw std::invalid_argument("--rsi-control-endpoint must not be empty");
             }
+            continue;
+        }
+        if (arg == "--profile" || arg.starts_with("--profile=")) {
+            const std::string raw =
+                arg.starts_with("--profile=")
+                    ? arg.substr(std::string_view("--profile=").size())
+                    : std::string(require_value("--profile"));
+            const auto parsed = parse_atlas_profile(raw);
+            if (!parsed) {
+                throw std::invalid_argument(
+                    "invalid --profile: " + raw +
+                    " (expected raw, auto, balanced, desktop, longctx, persistent, memory, exact or fixed)");
+            }
+            options.atlas_profile = std::string(atlas_profile_name(*parsed));
             continue;
         }
         if (arg == "--model-id") {
@@ -2536,9 +2554,17 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     }
     if (options.context_cache.mode == ContextCacheMode::Hybrid) {
         if (legacy_cache_flag != nullptr) {
-            throw std::invalid_argument(std::string(legacy_cache_flag) +
-                                        " configures the checkpoint catalog and cannot be "
-                                        "combined with --use-alt-prefix-caching");
+            throw product::OptionConflict(
+                {"use-alt-prefix-caching", "disk-kv-path", "disk-kv-async", "disk-kv-restore",
+                 "disk-kv-write", "disk-kv-directstorage", "disk-kv-gib", "disk-kv-write-mib-s",
+                 "device-state-slots", "host-state-slots", "host-kv-mib", "context-cache-policy",
+                 "release-diverged-checkpoints", "thorough-admission-search", "recency-eviction",
+                 "value-aware-demote", "max-private-continuations", "max-shared-prefixes",
+                 "max-long-anchors-per-continuation", "auto-long-anchors", "branch-anchors",
+                 "endpoint-anchors", "long-anchor-spacing", "progress-anchor-tokens"},
+                std::string(legacy_cache_flag) +
+                    " configures the checkpoint catalog and cannot be "
+                    "combined with --use-alt-prefix-caching");
         }
         if (!options.allow_prefix_reuse) {
             throw product::OptionConflict(
@@ -2638,13 +2664,19 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     if (options.qwen4_fixed_rows && (!options.context_cache.disk_kv_path.empty() ||
         !options.context_cache.hybrid.persistent_file.empty() || options.prefix_recheck ||
         options.think_stitch != ThinkStitchPolicy::Off)) {
-        throw std::invalid_argument("--qwen4-fixed-rows uses only aligned VRAM prefixes");
+        throw product::OptionConflict(
+            {"qwen4-fixed-rows", "disk-kv-path", "disk-kv-async", "disk-kv-restore",
+             "disk-kv-write", "disk-kv-directstorage", "disk-kv-gib", "disk-kv-write-mib-s",
+             "prefix-cache-file", "prefix-recheck", "think-stitch"},
+            "--qwen4-fixed-rows uses only aligned VRAM prefixes");
     }
     if (options.context_cache.disk_kv_async && options.context_cache.disk_kv_path.empty()) {
-        throw std::invalid_argument("--disk-kv-async needs --disk-kv-path");
+        throw product::OptionConflict({"disk-kv-async", "disk-kv-path"},
+                                      "--disk-kv-async needs --disk-kv-path");
     }
     if (options.context_cache.disk_kv_write_mib_s > 0 && !options.context_cache.disk_kv_async) {
-        throw std::invalid_argument("--disk-kv-write-mib-s needs --disk-kv-async");
+        throw product::OptionConflict({"disk-kv-write-mib-s", "disk-kv-async"},
+                                      "--disk-kv-write-mib-s needs --disk-kv-async");
     }
     if (options.context_cache.disk_kv_path.empty() &&
         (options.context_cache.disk_kv_restore || options.context_cache.disk_kv_directstorage ||
@@ -2856,9 +2888,50 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     return options;
 }
 
+// Pre-scans option layers (lowest precedence first) for the last effective `--profile` and
+// whether router mode (`--models-dir` / `--models-preset`) is requested.
+std::pair<AtlasProfileKind, bool>
+scan_requested_profile_and_router(const std::vector<product::ArgumentLayer>& layers) {
+    AtlasProfileKind requested = AtlasProfileKind::Raw;
+    bool is_router             = false;
+    for (const product::ArgumentLayer& layer : layers) {
+        const auto& args = layer.arguments;
+        for (std::size_t i = 0; i < args.size(); ++i) {
+            const std::string& arg = args[i];
+            if (arg == "--models-dir" || arg == "--models-preset") {
+                is_router = true;
+                if (i + 1 < args.size()) { ++i; }
+                continue;
+            }
+            if (arg == "--profile" || arg.starts_with("--profile=")) {
+                std::string raw;
+                if (arg.starts_with("--profile=")) {
+                    raw = arg.substr(std::string_view("--profile=").size());
+                } else {
+                    if (++i >= args.size()) {
+                        throw std::invalid_argument("--profile needs a value");
+                    }
+                    raw = args[i];
+                }
+                const auto parsed = parse_atlas_profile(raw);
+                if (!parsed) {
+                    throw std::invalid_argument(
+                        "invalid --profile: " + raw +
+                        " (expected raw, auto, balanced, desktop, longctx, persistent, memory, exact or fixed)");
+                }
+                requested = *parsed;
+                continue;
+            }
+        }
+    }
+    return {requested, is_router};
+}
+
 } // namespace
 
-ServeOptions parse_serve_options(const product::CommandLine& command_line) {
+ServeOptions parse_serve_options_with_profile_hints(
+    const product::CommandLine& command_line, const ArtifactProfileHints& hints,
+    const std::filesystem::path& disk_cache_root, bool disk_cache_writable) {
     ServeOptions options;
     if (command_line.version) {
         options.version_requested = true;
@@ -2868,14 +2941,30 @@ ServeOptions parse_serve_options(const product::CommandLine& command_line) {
         options.help_requested = true;
         return options;
     }
-    std::vector<std::string> effective;
     const bool artifact_given = command_line.artifact.has_value();
-    options                   = product::parse_layered(
-        command_line.layer_arguments(), kSettingAliases,
+    const auto [requested_profile, is_router] =
+        scan_requested_profile_and_router(command_line.layers);
+
+    std::vector<std::vector<std::string>> merged_layers;
+    AtlasProfileKind resolved_profile = requested_profile;
+    if (requested_profile != AtlasProfileKind::Raw && artifact_given && !is_router) {
+        auto [resolved, profile_args] = build_atlas_profile_layer(
+            requested_profile, hints, disk_cache_root, disk_cache_writable);
+        resolved_profile = resolved;
+        if (!profile_args.empty()) { merged_layers.push_back(std::move(profile_args)); }
+    }
+    for (std::vector<std::string>& layer_args : command_line.layer_arguments()) {
+        merged_layers.push_back(std::move(layer_args));
+    }
+
+    std::vector<std::string> effective;
+    options = product::parse_layered(
+        merged_layers, kSettingAliases,
         [&](const std::vector<std::string>& arguments, std::vector<product::OptionSpan>* spans) {
             return parse_serve_arguments(artifact_given, arguments, spans);
         },
         &effective);
+    options.atlas_profile = std::string(atlas_profile_name(resolved_profile));
     if (artifact_given) { options.artifact_path = *command_line.artifact; }
     options.effective_arguments =
         product::redact_arguments(std::move(effective), {"--api-key", "--admin-token"});
@@ -2898,6 +2987,25 @@ ServeOptions parse_serve_options(const product::CommandLine& command_line) {
         options.model_layers.push_back(std::move(model_layer));
     }
     return options;
+}
+
+ServeOptions parse_serve_options(const product::CommandLine& command_line) {
+    if (command_line.version || command_line.help) {
+        return parse_serve_options_with_profile_hints(command_line, ArtifactProfileHints{}, {},
+                                                      false);
+    }
+    const auto [requested_profile, is_router] =
+        scan_requested_profile_and_router(command_line.layers);
+    ArtifactProfileHints hints;
+    bool cache_writable = false;
+    const std::filesystem::path default_cache_root("/cache");
+    if (requested_profile != AtlasProfileKind::Raw && command_line.artifact.has_value() &&
+        !is_router) {
+        hints          = inspect_artifact_profile_hints(*command_line.artifact);
+        cache_writable = is_atlas_cache_dir_writable(default_cache_root);
+    }
+    return parse_serve_options_with_profile_hints(command_line, hints, default_cache_root,
+                                                  cache_writable);
 }
 
 ServeOptions parse_serve_options(int argc, char** argv) {

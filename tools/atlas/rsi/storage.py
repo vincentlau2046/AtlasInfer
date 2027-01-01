@@ -43,6 +43,7 @@ DEFAULT_POLICY: dict[str, Any] = {
     "proposal_ttl_hours": 72,
     "canary_watch_hours": 24,
     "reject_cooldown_days": 14,
+    "enable_coordinate_refinement": True,
     "allowed_class_a_knobs": list(ALL_CLASS_A_KNOBS),
 }
 
@@ -111,6 +112,10 @@ def validate_policy_patch(current: dict[str, Any], patch: dict[str, Any]) -> dic
             if not (0.5 <= fv <= 50.0):
                 raise ValueError("min_improvement_pct must be in [0.5, 50.0]")
             updated[k] = fv
+        elif k == "enable_coordinate_refinement":
+            if not isinstance(v, bool):
+                raise ValueError("enable_coordinate_refinement must be a boolean")
+            updated[k] = v
         elif k == "allowed_class_a_knobs":
             if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
                 raise ValueError("allowed_class_a_knobs must be a list of strings")
@@ -141,6 +146,7 @@ class RsiStateStore:
         self.rejected_path = self.state_dir / "rejected_signatures.json"
         self.nvme_cal_path = self.state_dir / "nvme_calibration.json"
         self.runtime_state_path = self.state_dir / "runtime_state.json"
+        self.committed_knobs_path = self.state_dir / "committed_knobs.json"
         self.ledger = RsiLedger(
             self.state_dir / "ledger.jsonl",
             self.state_dir / "best_known_config.json",
@@ -278,6 +284,80 @@ class RsiStateStore:
     def save_runtime_state(self, state: dict[str, Any]) -> None:
         with self._lock:
             _atomic_write_json(self.runtime_state_path, state)
+
+    def load_committed_knobs(self) -> dict[str, Any]:
+        with self._lock:
+            if not self.committed_knobs_path.is_file():
+                return {"schema_version": 1, "model_id": "", "build_version": "", "knobs": {}, "sources": {}}
+            try:
+                raw = json.loads(self.committed_knobs_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and isinstance(raw.get("knobs"), dict):
+                    return raw
+            except Exception:
+                pass
+            return {"schema_version": 1, "model_id": "", "build_version": "", "knobs": {}, "sources": {}}
+
+    def update_committed_knobs(
+        self,
+        *,
+        model_id: str,
+        changes: dict[str, Any],
+        proposal_id: str,
+        build_version: str = "",
+    ) -> dict[str, Any]:
+        with self._lock:
+            cur = self.load_committed_knobs()
+            if cur.get("model_id") and model_id and cur["model_id"] != model_id:
+                knobs: dict[str, Any] = {}
+                sources: dict[str, str] = {}
+            else:
+                knobs = dict(cur.get("knobs") or {})
+                sources = dict(cur.get("sources") or {})
+            for k, v in changes.items():
+                if k in ALL_CLASS_A_KNOBS:
+                    knobs[k] = v
+                    sources[k] = proposal_id
+            doc = {
+                "schema_version": 1,
+                "model_id": model_id or str(cur.get("model_id") or ""),
+                "build_version": build_version or str(cur.get("build_version") or ""),
+                "knobs": knobs,
+                "sources": sources,
+                "updated_at_utc": utc_now_iso(),
+            }
+            _atomic_write_json(self.committed_knobs_path, doc)
+            return doc
+
+    def revert_committed_knobs(
+        self,
+        *,
+        proposal_id: str,
+        keys: list[str] | set[str],
+        previous_values: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            cur = self.load_committed_knobs()
+            knobs = dict(cur.get("knobs") or {})
+            sources = dict(cur.get("sources") or {})
+            prev_map = previous_values or {}
+            for k in keys:
+                if sources.get(k) == proposal_id or k in knobs:
+                    # Drop the rolled-back override; if another proposal owned an older value,
+                    # engine baseline will govern on next restart unless explicitly overridden.
+                    knobs.pop(k, None)
+                    sources.pop(k, None)
+            doc = {
+                "schema_version": 1,
+                "model_id": str(cur.get("model_id") or ""),
+                "build_version": str(cur.get("build_version") or ""),
+                "knobs": knobs,
+                "sources": sources,
+                "last_rollback_proposal_id": proposal_id,
+                "last_rollback_previous": prev_map,
+                "updated_at_utc": utc_now_iso(),
+            }
+            _atomic_write_json(self.committed_knobs_path, doc)
+            return doc
 
     def append_ledger(self, record: dict[str, Any]) -> None:
         with self._lock:

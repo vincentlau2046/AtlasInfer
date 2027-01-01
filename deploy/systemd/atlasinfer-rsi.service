@@ -10,7 +10,7 @@ Environment=ATLASINFER_DATA_URL=http://127.0.0.1:18090
 Environment=ATLASINFER_ADMIN_URL=http://127.0.0.1:18091
 Environment=ATLASINFER_CACHE_DIR=%h/.cache/atlasinfer/muse-glimmer-1.5
 EnvironmentFile=-%h/.config/atlasinfer/rsi.env
-ExecStart=/usr/bin/env bash -c 'exec %h/AtlasInfer/scripts/atlasinfer-rsi daemon --data-url "$ATLASINFER_DATA_URL" --admin-url "$ATLASINFER_ADMIN_URL" --state-dir "$ATLASINFER_CACHE_DIR/rsi" --cache-dir "$ATLASINFER_CACHE_DIR"'
+ExecStart=/usr/bin/env bash -c 'extra=(); [[ -n "${ATLASINFER_ENGINE_CONFIG_FILE:-}" ]] && extra+=(--engine-config-file "$ATLASINFER_ENGINE_CONFIG_FILE"); [[ -n "${ATLASINFER_ADMIN_TOKEN_FILE:-}" ]] && extra+=(--admin-token-file "$ATLASINFER_ADMIN_TOKEN_FILE"); [[ -n "${ATLASINFER_ATLASFABRIC_ROOT:-}" ]] && extra+=(--atlasfabric-root "$ATLASINFER_ATLASFABRIC_ROOT"); [[ -n "${ATLASINFER_DEPLOYMENT_ID:-}" ]] && extra+=(--deployment-id "$ATLASINFER_DEPLOYMENT_ID"); exec %h/AtlasInfer/scripts/atlasinfer-rsi daemon --data-url "$ATLASINFER_DATA_URL" --admin-url "$ATLASINFER_ADMIN_URL" --state-dir "$ATLASINFER_CACHE_DIR/rsi" --cache-dir "$ATLASINFER_CACHE_DIR" "${extra[@]}"'
 TimeoutStopSec=15
 Restart=on-failure
 RestartSec=5

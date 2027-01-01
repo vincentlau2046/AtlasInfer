@@ -69,6 +69,9 @@ struct SettingAlias {
 [[nodiscard]] inline std::string option_setting(std::string_view option,
                                                 std::span<const SettingAlias> aliases) {
     while (option.starts_with('-')) { option.remove_prefix(1); }
+    if (const std::size_t eq = option.find('='); eq != std::string_view::npos) {
+        option = option.substr(0, eq);
+    }
     if (option.starts_with("no-")) { option.remove_prefix(3); }
     for (const SettingAlias& alias : aliases) {
         if (alias.option == option) { return std::string(alias.setting); }

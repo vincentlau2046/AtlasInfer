@@ -63,7 +63,8 @@ def _make_handler(orchestrator: RsiOrchestrator, admin_token: str) -> type[BaseH
             return parsed
 
         def _require_write_auth(self) -> bool:
-            if _check_admin_token(self.headers, admin_token):
+            live_tok = orchestrator.current_admin_token() or admin_token
+            if _check_admin_token(self.headers, live_tok):
                 return True
             self._send_json(
                 401,
@@ -201,6 +202,11 @@ def _make_handler(orchestrator: RsiOrchestrator, admin_token: str) -> type[BaseH
                     self._send_json(200, res)
                     return
 
+                if path == "/v1/rsi/reconcile":
+                    res = orchestrator.reconcile_committed_knobs()
+                    self._send_json(200, res)
+                    return
+
                 self._send_json(404, {"error": {"code": "not_found", "message": f"unknown route: {path}"}})
             except KeyError as exc:
                 self._send_json(404, {"error": {"code": "not_found", "message": str(exc)}})
@@ -278,6 +284,11 @@ class RsiControlServer:
         self._threads.append(sched)
 
     def _scheduler_loop(self) -> None:
+        # Best-effort immediate reconcile of persisted committed Class A knobs on startup
+        try:
+            self.orchestrator.reconcile_committed_knobs()
+        except Exception:
+            pass
         while not self._stop_event.wait(self.tick_interval_s):
             try:
                 self.orchestrator.scheduler_tick()

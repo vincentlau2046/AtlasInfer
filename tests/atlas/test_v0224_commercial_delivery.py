@@ -43,7 +43,8 @@ class CommercialDeliveryContractTests(unittest.TestCase):
                 self.assertIn("restart:", text)
                 self.assertIn("healthcheck:", text)
                 self.assertIn("/readyz", text)
-                self.assertIn("ATLASINFER_ADMIN_TOKEN", text)
+                self.assertIn("ATLASINFER_SECRET_CONFIG", text)
+                self.assertNotIn("ATLASINFER_ADMIN_TOKEN=${", text)
                 self.assertIn("ATLASINFER_DISK_KV_GIB", text)
                 self.assertIn("pull_policy: never", text)
 
@@ -89,6 +90,8 @@ class CommercialDeliveryContractTests(unittest.TestCase):
     def test_entrypoint_injects_admin_token_and_rejects_multiline(self):
         ep = (ROOT / "docker" / "entrypoint.sh").read_text(encoding="utf-8")
         self.assertIn("emit_serve_config()", ep)
+        self.assertIn("profile = %s", ep)
+        self.assertIn("ATLASINFER_SECRET_CONFIG", ep)
         self.assertIn("admin-token = %s", ep)
         self.assertIn("api-key = %s", ep)
 

@@ -240,7 +240,14 @@ def run_precision_canary(
 def infer_workload_pattern(workload_profile: dict[str, Any] | None) -> dict[str, Any]:
     """Derives dominant synthetic replay pattern strictly from anonymized histograms."""
     if not isinstance(workload_profile, dict):
-        return {"dominant_pattern": "balanced", "concurrency": 2, "turns_per_worker": 2, "with_tools": True}
+        return {
+            "dominant_pattern": "balanced",
+            "concurrency": 2,
+            "turns_per_worker": 2,
+            "with_tools": True,
+            "prefix_repeats": 1,
+            "tool_gap_pause_s": 0.0,
+        }
     conc = (workload_profile.get("distributions") or {}).get("concurrency") or {}
     c1 = int(conc.get("c1", 0))
     c23 = int(conc.get("c2_3", 0))
@@ -251,28 +258,51 @@ def infer_workload_pattern(workload_profile: dict[str, Any] | None) -> dict[str,
     req_ok = int(totals.get("requests_ok", 0))
     with_tools = int(totals.get("requests_with_tools", 0))
     tool_ratio = (with_tools / req_ok) if req_ok > 0 else 0.5
+    signals = {str(s.get("code", "")) for s in (workload_profile.get("signals") or []) if isinstance(s, dict)}
+    storage = workload_profile.get("storage_summary") or {}
+
+    if (
+        "shared_nvme_ple_contention" in signals
+        or "disk_quota_thrashing" in signals
+        or int(storage.get("spill_ple_backoffs", 0)) > 0
+    ):
+        return {
+            "dominant_pattern": "nvme_ple_pressure",
+            "concurrency": 2,
+            "turns_per_worker": 2,
+            "with_tools": tool_ratio >= 0.25,
+            "prefix_repeats": 3,
+            "tool_gap_pause_s": 0.0,
+        }
 
     if total_c > 0 and (c1 / total_c) >= 0.65:
+        is_tool_heavy = tool_ratio >= 0.30 or "single_agent_tool_heavy" in signals
         return {
-            "dominant_pattern": "single_agent_tool_heavy" if tool_ratio >= 0.30 else "single_agent_interactive",
+            "dominant_pattern": "single_agent_tool_heavy" if is_tool_heavy else "single_agent_interactive",
             "concurrency": 1,
             "turns_per_worker": 3,
-            "with_tools": tool_ratio >= 0.30,
+            "with_tools": is_tool_heavy,
+            "prefix_repeats": 1,
+            "tool_gap_pause_s": 0.25 if is_tool_heavy else 0.0,
             "c1_share": round(c1 / total_c, 3),
         }
-    if total_c > 0 and ((c46 + c7p) / total_c) >= 0.35:
+    if total_c > 0 and ((c46 + c7p) / total_c) >= 0.35 or "high_concurrency_burst" in signals:
         return {
             "dominant_pattern": "concurrent_multi_agent",
             "concurrency": 4,
             "turns_per_worker": 2,
             "with_tools": tool_ratio >= 0.25,
-            "c4_plus_share": round((c46 + c7p) / total_c, 3),
+            "prefix_repeats": 2,
+            "tool_gap_pause_s": 0.0,
+            "c4_plus_share": round((c46 + c7p) / total_c, 3) if total_c > 0 else 0.0,
         }
     return {
         "dominant_pattern": "balanced_mixed",
         "concurrency": 2,
         "turns_per_worker": 2,
         "with_tools": tool_ratio >= 0.25,
+        "prefix_repeats": 1,
+        "tool_gap_pause_s": 0.0,
         "c1_share": round(c1 / total_c, 3) if total_c > 0 else 0.0,
     }
 
@@ -399,12 +429,29 @@ def run_shadow_benchmark(
     # Unique per-trial prefix nonce prevents cross-trial KV prefix-cache leakage between
     # baseline and candidate (both see identical cold turn 1 + warm turns 2..N reuse).
     trial_nonce = uuid.uuid4().hex[:12]
+    prefix_repeats = max(1, min(4, int(pattern.get("prefix_repeats", 1))))
+    tool_gap_pause_s = max(0.0, min(1.0, float(pattern.get("tool_gap_pause_s", 0.0))))
+
+    def _preemptible_sleep(seconds: float) -> None:
+        if seconds <= 0.0:
+            return
+        end_t = time.monotonic() + seconds
+        while time.monotonic() < end_t:
+            if preempt_guard:
+                preempt_guard.check_or_raise()
+            time.sleep(min(0.02, max(0.0, end_t - time.monotonic())))
 
     def _worker(worker_id: int) -> list[dict[str, Any]]:
+        # For concurrent bursts, give worker 0 an extended prefix to simulate interleaved
+        # cold-long-prompt vs short-hot-continuation contention on the scheduler.
+        reps = prefix_repeats + (1 if concurrency >= 4 and worker_id == 0 else 0)
+        expanded_prefix = "\n".join(
+            f"# segment_{idx}: {SHARED_REPO_PREFIX}" for idx in range(reps)
+        )
         history: list[dict[str, Any]] = [
             {
                 "role": "system",
-                "content": f"# rsi_trial_nonce={trial_nonce}\n{SHARED_REPO_PREFIX}\n# worker_slot={worker_id}",
+                "content": f"# rsi_trial_nonce={trial_nonce}\n{expanded_prefix}\n# worker_slot={worker_id}",
             },
         ]
         out: list[dict[str, Any]] = []
@@ -417,6 +464,8 @@ def run_shadow_benchmark(
         for t_idx in range(turns):
             if preempt_guard:
                 preempt_guard.check_or_raise()
+            if t_idx > 0 and tool_gap_pause_s > 0.0:
+                _preemptible_sleep(tool_gap_pause_s)
             history.append({"role": "user", "content": prompts[t_idx % len(prompts)]})
             res = _stream_probe_turn(
                 data_url=data_url,

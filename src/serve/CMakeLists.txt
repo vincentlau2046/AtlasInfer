@@ -42,6 +42,7 @@ add_library(ninfer_serve STATIC
   serve_metrics.cpp
   atlas_admin_http.cpp
   atlas_agent_http.cpp
+  atlas_profile.cpp
   openai_responses_http.cpp
   serve_options.cpp
   stop_control.cpp

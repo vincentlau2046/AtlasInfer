@@ -101,8 +101,33 @@ class Release(unittest.TestCase):
             self.assertEqual(override_args[override_args.index("--host-cache-mib") + 1], "1024")
             self.assertEqual(override_args[override_args.index("--disk-kv-gib") + 1], "16")
             self.assertEqual(override_args[override_args.index("--disk-kv-write-mib-s") + 1], "128")
-            self.assertEqual(override_args[override_args.index("--admin-token") + 1], "tok-test")
+            # Zero-plaintext token invariant: even legacy ATLASINFER_ADMIN_TOKEN must NEVER appear in Docker argv
+            self.assertNotIn("--admin-token", override_args)
+            self.assertNotIn("tok-test", override_args)
+            self.assertEqual(override_args[override_args.index("--config") + 1], "/run/atlasinfer/serve.conf")
+            self.assertIn("--profile", override_args)
             self.assertNotIn("--host-cache-max-mib", override_args)
+            # Explicit 0600 ATLASINFER_SECRET_CONFIG mounts read-only and rejects permissive files/symlinks
+            sec = base / "serve.conf"
+            sec.write_text("admin-token = secret-from-file\n", encoding="utf-8")
+            sec.chmod(0o600)
+            sec_proc = subprocess.run(
+                ["bash", ROOT / "scripts/qwen4-35b.sh"],
+                env=dict(env, ATLASINFER_PROFILE="persistent", ATLASINFER_SECRET_CONFIG=str(sec)),
+                text=True, capture_output=True,
+            )
+            self.assertEqual(sec_proc.returncode, 0, sec_proc.stderr)
+            sec_args = sec_proc.stdout.splitlines()
+            self.assertNotIn("secret-from-file", sec_args)
+            self.assertEqual(sec_args[sec_args.index("--config") + 1], "/run/atlasinfer/serve.conf")
+            self.assertTrue(any("dst=/run/atlasinfer/serve.conf,readonly" in a for a in sec_args))
+            sec.chmod(0o644)
+            bad_perm = subprocess.run(
+                ["bash", ROOT / "scripts/qwen4-35b.sh"],
+                env=dict(env, ATLASINFER_PROFILE="persistent", ATLASINFER_SECRET_CONFIG=str(sec)),
+                text=True, capture_output=True,
+            )
+            self.assertNotEqual(bad_perm.returncode, 0)
             for bad_var in ({"ATLASINFER_HOST_CACHE_MIB": "0"}, {"ATLASINFER_DISK_KV_GIB": "0"}):
                 bad_run = subprocess.run(
                     ["bash", ROOT / "scripts/qwen4-35b.sh"],

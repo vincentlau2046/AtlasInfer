@@ -253,6 +253,7 @@ def main(argv: list[str] | None = None) -> int:
         "tests/atlas/test_gateway_bootstrap.py",
         "tests/atlas/test_release_profile.py",
         "tests/atlas/test_rsi_phase2.py",
+        "tests/atlas/test_rsi_phase25.py",
         "tests/atlas/test_v0224_commercial_delivery.py",
     ]
     existing_tests = [t for t in offline_tests if (REPO_ROOT / t).is_file()]

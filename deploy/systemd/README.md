@@ -8,14 +8,20 @@
 mkdir -p ~/.config/systemd/user ~/.config/atlasinfer
 cp deploy/systemd/atlasinfer-muse-glimmer.service ~/.config/systemd/user/
 
-# 按需创建环境变量文件（强烈建议为管理面设置独立强令牌并锁定权限 600）
+# 1) 创建 0600 无明文环境变量秘钥文件（仅只读挂载为 --config，绝不进 docker inspect Config.Env 或 ps）
+cat > ~/.config/atlasinfer/serve.conf <<'EOF'
+admin-token = replace-with-64-hex-random-token
+EOF
+chmod 600 ~/.config/atlasinfer/serve.conf
+
+# 2) 创建非敏感环境变量文件并引用上述 0600 配置文件
 cat > ~/.config/atlasinfer/muse-glimmer.env <<'EOF'
 ATLASINFER_UID=1000
 ATLASINFER_GID=1000
 ATLASINFER_MODEL_DIR=/path/to/models/muse-glimmer-1.5-nvfp4
 ATLASINFER_CACHE_DIR=/path/to/cache/muse-glimmer-1.5
 ATLASINFER_DISK_KV_GIB=32
-ATLASINFER_ADMIN_TOKEN=replace-with-strong-random-token
+ATLASINFER_SECRET_CONFIG=/path/to/.config/atlasinfer/serve.conf
 EOF
 chmod 600 ~/.config/atlasinfer/muse-glimmer.env
 
@@ -46,7 +52,11 @@ systemctl --user stop atlasinfer-muse-glimmer.service
 cp deploy/systemd/atlasinfer-rsi.service ~/.config/systemd/user/
 cat > ~/.config/atlasinfer/rsi.env <<'EOF'
 ATLASINFER_CACHE_DIR=/path/to/cache/muse-glimmer-1.5
-ATLASINFER_ADMIN_TOKEN=same-token-as-engine
+# 模式 A：跟随独立部署的 0600 serve.conf（零环境变量明文令牌）
+ATLASINFER_ENGINE_CONFIG_FILE=/path/to/.config/atlasinfer/serve.conf
+# 模式 B：或直接只读跟随 AtlasFabric 0.1.72+ 受管根（自动感知重启换代后的新端口与 0600 令牌）
+# ATLASINFER_ATLASFABRIC_ROOT=/path/to/.atlasfabric
+# ATLASINFER_DEPLOYMENT_ID=atlasinfer-muse
 EOF
 chmod 600 ~/.config/atlasinfer/rsi.env
 systemctl --user daemon-reload

@@ -1,4 +1,4 @@
-"""Create a dedicated AtlasFabric 0.1.69 root and qualify a local AtlasInfer model route."""
+"""Bootstrap or qualify an AtlasFabric (0.1.69+ legacy or 0.1.74+ managed) local AtlasInfer route."""
 import argparse
 import hashlib
 import http.client
@@ -11,6 +11,17 @@ MODEL = "qwen4-35b-a3b-nvfp4"
 SUPPORTED_MODELS = (
     "qwen4-35b-a3b-nvfp4",
     "muse-glimmer-1.5-30b-nvfp4",
+)
+ATLASFABRIC_RSI_DIAG_FIELDS = (
+    "deployment_id",
+    "runtime_generation",
+    "observed_at",
+    "collection_state",
+    "reason_code",
+    "engine_version",
+    "runtime_state",
+    "served_model",
+    "queue_depth",
 )
 
 
@@ -145,13 +156,45 @@ def smoke(port, key, model=MODEL):
             print(f"PASS {path} model={model} stream={streaming}")
 
 
+def verify_managed_rsi_diagnostics(gateway_port, deployment_id, model=None):
+    """Verify AtlasFabric 0.1.74+ P4 strict 9-field GET /admin/diagnostics/rsi/<id> contract."""
+    payload = request(gateway_port, f"/admin/diagnostics/rsi/{deployment_id}")
+    if not isinstance(payload, dict):
+        raise RuntimeError(f"unexpected RSI diagnostics payload type: {type(payload).__name__}")
+    actual_keys = tuple(payload.keys())
+    if set(actual_keys) != set(ATLASFABRIC_RSI_DIAG_FIELDS) or len(actual_keys) != len(ATLASFABRIC_RSI_DIAG_FIELDS):
+        raise RuntimeError(
+            f"RSI diagnostics violated strict 9-field whitelist: got {sorted(actual_keys)}"
+        )
+    if payload.get("deployment_id") != deployment_id:
+        raise RuntimeError(f"deployment_id mismatch: {payload.get('deployment_id')!r}")
+    if payload.get("collection_state") != "ok":
+        raise RuntimeError(
+            f"RSI diagnostics not healthy: state={payload.get('collection_state')!r} "
+            f"reason={payload.get('reason_code')!r}"
+        )
+    if payload.get("runtime_state") != "L0_ACTIVE":
+        raise RuntimeError(f"unexpected runtime_state: {payload.get('runtime_state')!r}")
+    if not payload.get("engine_version") or "untagged" in str(payload.get("engine_version")):
+        raise RuntimeError(f"invalid engine_version: {payload.get('engine_version')!r}")
+    if model and payload.get("served_model") != model:
+        raise RuntimeError(f"served_model mismatch: got {payload.get('served_model')!r}, expected {model!r}")
+    print(
+        f"PASS /admin/diagnostics/rsi/{deployment_id} (9/9 fields) "
+        f"version={payload['engine_version']} state={payload['runtime_state']} "
+        f"model={payload['served_model']} queue={payload['queue_depth']}"
+    )
+    return payload
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["init", "check", "direct"])
+    parser.add_argument("action", choices=["init", "check", "direct", "verify-managed"])
     parser.add_argument("--root", type=Path, default=Path.home() / ".atlasfabric-atlasinfer")
     parser.add_argument("--data-port", type=int, default=18090)
     parser.add_argument("--admin-port", type=int, default=18091)
     parser.add_argument("--gateway-port", type=int, default=9200)
+    parser.add_argument("--deployment-id", default=None, help="AtlasFabric managed deployment ID (for verify-managed)")
     parser.add_argument(
         "--model",
         default="auto",
@@ -167,6 +210,13 @@ if __name__ == "__main__":
         if args.admin_port > 0:
             verify_admin_status(args.admin_port, model=model)
         smoke(args.data_port, None, model=model)
+    elif args.action == "verify-managed":
+        if not args.deployment_id:
+            raise SystemExit("verify-managed requires --deployment-id")
+        expected_model = None if args.model == "auto" else args.model
+        diag = verify_managed_rsi_diagnostics(args.gateway_port, args.deployment_id, model=expected_model)
+        if args.admin_port > 0:
+            verify_admin_status(args.admin_port, model=diag["served_model"])
     else:
         status = request(args.gateway_port, "/api/status")
         if not status.get("root") or Path(status["root"]).resolve() != args.root.resolve():

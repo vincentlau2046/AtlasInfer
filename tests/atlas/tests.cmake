@@ -37,3 +37,7 @@ ninfer_add_test(atlas_concurrency_policy_test STANDALONE
 ninfer_add_test(atlas_runtime_knobs_and_fingerprint_test STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_runtime_knobs_and_fingerprint.cpp"
   LIBRARIES ninfer_core)
+
+ninfer_add_test(atlas_profile_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_atlas_profile.cpp"
+  LIBRARIES ninfer_serve)
