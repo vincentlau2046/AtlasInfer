@@ -56,12 +56,12 @@ export ATLASINFER_MODEL_DIR="$HOME/models/qwen4-35b-a3b-ninfer"
 
 客户端使用 `http://127.0.0.1:18090/v1` 和模型 ID `qwen4-35b-a3b-nvfp4`。关闭前台容器用 `docker stop -t 90 atlasinfer-qwen4`。
 
-## 分模型预置典配（Muse Glimmer 1.5 / Qwen4-35B-A3B）与 AtlasFabric 导入
+## 分模型全长上下文 Coding Agent 预置典配（256K / 512K / 1M）与 AtlasFabric 导入
 
-AtlasInfer 在 [`configs/atlasinfer/presets/`](configs/atlasinfer/presets/catalog.json) 内置面向不同模型架构与硬件内存档位的典型配置（典配），并遵循端侧三层内存配比共识（详见[分模型典配规范](docs/atlasinfer-model-presets-spec.md)）：
+AtlasInfer 在 [`configs/atlasinfer/presets/`](configs/atlasinfer/presets/catalog.json) 为两款主力模型**各自独立**预置 4 档经 RTX 5090 D 32 GB 实机验收的长上下文 Coding Agent 典配（零短序列档位，全部 `0 Swap` + `64 GiB` 持久化 SSD，详见[分模型典配规范](docs/atlasinfer-model-presets-spec.md)）：
 
-- **Muse Glimmer 1.5 30B NVFP4**（默认 `workstation-512k-c6-nvfp4`）：`C=6 / 512K`、`nvfp4` KV + `kv-page-budget=6656` + `16 GiB` RAM + `64 GiB` SSD（`1 : 2.5 : 10` 金字塔，1,692 题公开精度认证）；另含 `balanced-64k-c8-int8`、`desktop-64k-c8-specstitch`、`exact-32k-c1-bf16`。
-- **Qwen4-35B-A3B NVFP4**（默认 `workstation-512k-c6-stream`）：`C=6 / 512K`、`rk8v4` KV + `kv-resident=auto` + `qsa-indexer-dtype=int8` + `8 GiB` RAM + `64 GiB` SSD（3.15M 槽位）；另含 `persistent-32k-c8-rk8v4`、`desktop-32k-c8-mtp`、`fixed-32k-c8-repro`。
+- **Meta Muse Glimmer 1.5 30B NVFP4**（全部 `nvfp4` VMM + `16 GiB` RAM + `64 GiB` SSD）：`swarm-256k-c16`（`256K×16`, `spec=none`, `8G` VMM）、**`workstation-512k-c6`（默认推荐，1,692 题精度认证）**、`workstation-512k-c8`（`512K×8`）、`monorepo-1m-c2`（`1M×2`, `7.5G` VMM 双路全常驻）。
+- **Qwen4-35B-A3B NVFP4**（全部 `rk8v4` + `qsa-indexer-dtype=int8` + `64 GiB` SSD）：`swarm-256k-c12`（`256K×12`, `kv-resident=2048`, `8G` RAM）、`workstation-512k-c4`（`512K×4`, `16G` RAM）、**`workstation-512k-c6`（默认推荐，`8G` RAM）**、`monorepo-1m-c2`（`1M×2`, `16G` RAM）。
 
 ```bash
 python3 scripts/atlasfabric.py preset list

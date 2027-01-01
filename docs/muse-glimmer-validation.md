@@ -35,7 +35,13 @@
 
 ### 12.4 AtlasFabric `0.1.78` 受管 512K `C=6`（`nvfp4` KV + `16 GiB` RAM + `64 GiB` SSD）部署验收与 1,692 题公开精度基线
 
-在单卡 RTX 5090 D 32 GB / 61 GiB RAM 宿主机上，通过 **`AtlasFabric 0.1.78`**（`atlasfabric.service`，`127.0.0.1:9200`）以 `gpu_role=exclusive`、`occupancy_policy={allow_desktop_gui: true, max_desktop_process_mib: 2048}` 与 `0600` 只读 Layer-2 典配（[`workstation-512k-c6-nvfp4.conf`](../configs/atlasinfer/presets/muse-glimmer-1.5-30b-nvfp4/workstation-512k-c6-nvfp4.conf)：`profile=balanced`, `max-concurrency=6`, `max-context=524288`, `kv-dtype=nvfp4`, `kv-page-budget=6656`, `host-cache-mib=16384`, `disk-kv-path=/cache/spill`, `disk-kv-gib=64`, `disk-kv-restore=true`, `disk-kv-async=true`）受管部署 `atlasinfer-muse` 与 `atlasinfer-qwen4` 双实例，实测：
+在单卡 RTX 5090 D 32 GB / 61 GiB RAM 宿主机上，通过 **`AtlasFabric 0.1.78`**（`atlasfabric.service`，`127.0.0.1:9200`）以 `gpu_role=exclusive`、`occupancy_policy={allow_desktop_gui: true, max_desktop_process_mib: 2048}` 与 `0600` 只读 Layer-2 典配（[`workstation-512k-c6.conf`](../configs/atlasinfer/presets/muse-glimmer-1.5-30b-nvfp4/workstation-512k-c6.conf)：`profile=balanced`, `max-concurrency=6`, `max-context=524288`, `kv-dtype=nvfp4`, `kv-page-budget=6656`, `host-cache-mib=16384`, `disk-kv-path=/cache/spill`, `disk-kv-gib=64`, `disk-kv-restore=true`, `disk-kv-async=true`）受管部署 `atlasinfer-muse` 与 `atlasinfer-qwen4` 双实例，并完成 Muse 全部 4 档全长上下文 Coding Agent 典配实机冷启与推理验证：
+
+- **Muse 4 档全长上下文典配 5090 D 实测汇总（全部 `gpu_pstate_p0_ok=true`, `swap=0.0`, `storage_io_status=ok`, `INFER=OK`）**：
+  - `swarm-256k-c16`（`256K×16`, `spec=none`, `kv-page-budget=8192`）：READY `16s`、`vram=29,680 MiB`（余 `2,488 MiB`）、~`2.29M` VMM 池化、停机 `0s`；
+  - `workstation-512k-c6`（主力推荐，`512K×6`, DFlash2-7, `kv-page-budget=6656`）：`vram=29,927 MiB`（余 `2.26 GiB`）、~`1.86M` VMM 池化、11K 前缀冷 `1,447 ms` → 热 `219 ms`（6.6×）、单卡热切换 `48.1 s`；
+  - `workstation-512k-c8`（`512K×8`, DFlash2-7, `kv-page-budget=6144`）：READY `19s`、`vram=30,082 MiB`（余 `2,087 MiB`）、~`1.72M` VMM 池化、停机 `0s`；
+  - `monorepo-1m-c2`（`1M×2`, DFlash2-7, `prefill-chunk=512`, `kv-page-budget=7680`）：READY `16s`、`vram=29,155 MiB`（余 **`3,014 MiB`**）、~`2.15M` VMM 池化（**双路满 1M 100% 全显存常驻零换出**）、停机 `0s`。
 
 - **受管生产运行态与单卡热切换**：
   - `af-atlasinfer-muse` 在线显存 **`29,910–29,927 / 32,607 MiB`**（余 `2.26 GiB`，`gpu_pstate_p0_ok=true`），CUDA VMM `3,328` 页池化（约 **1.8M** tokens，支持 `C=6 × 512K` 并发窗口），11K 长前缀首轮冷预填 `1,447 ms` → 复用热预填 **`219 ms`（`10,496 / 11,181` 缓存命中，提速 6.6×）**；

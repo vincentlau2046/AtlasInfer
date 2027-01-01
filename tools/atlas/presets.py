@@ -156,6 +156,18 @@ def validate_tuning_for_model(
             )
     if tuning.get("draft-gemv-order") and tuning.get("max-concurrency", 1) != 1:
         errors.append(f"{context_label}: draft-gemv-order requires max-concurrency = 1")
+    dflash2_cap = caps.get("dflash2_max_concurrency")
+    if (
+        caps.get("supports_dflash2")
+        and isinstance(dflash2_cap, int)
+        and isinstance(tuning.get("max-concurrency"), int)
+        and tuning["max-concurrency"] > dflash2_cap
+        and tuning.get("spec") != "none"
+    ):
+        errors.append(
+            f"{context_label}: max-concurrency={tuning['max-concurrency']} exceeds DFlash2 limit "
+            f"({dflash2_cap}); must set spec = none"
+        )
 
     # Numeric sanity checks
     if "max-concurrency" in tuning:
@@ -166,6 +178,10 @@ def validate_tuning_for_model(
         mctx = tuning["max-context"]
         if isinstance(mctx, bool) or not isinstance(mctx, int) or mctx < 256:
             errors.append(f"{context_label}: max-context must be int >= 256")
+    if "prefill-chunk" in tuning:
+        pc = tuning["prefill-chunk"]
+        if isinstance(pc, bool) or not isinstance(pc, int) or pc < 128 or (pc % 128) != 0:
+            errors.append(f"{context_label}: prefill-chunk must be a positive multiple of 128")
     if "host-cache-mib" in tuning:
         hcm = tuning["host-cache-mib"]
         if hcm != "auto" and (isinstance(hcm, bool) or not isinstance(hcm, int) or hcm < 0):
@@ -216,6 +232,11 @@ def validate_catalog(catalog: dict[str, Any], *, base_dir: Path | None = None) -
 
     seen_ids: set[str] = set()
     recommended_per_model: dict[str, list[str]] = {mid: [] for mid in models}
+    min_builtin_ctx = int(catalog.get("min_builtin_context_tokens", 262144))
+
+    for mid, mmeta in models.items():
+        if not isinstance(mmeta.get("scenarios"), dict) or not mmeta["scenarios"]:
+            errors.append(f"model {mid}: must define its own independent non-empty 'scenarios' map")
 
     for idx, preset in enumerate(presets):
         if not isinstance(preset, dict):
@@ -237,7 +258,22 @@ def validate_catalog(catalog: dict[str, Any], *, base_dir: Path | None = None) -
         if preset.get("recommended") is True:
             recommended_per_model[mid].append(pid)
 
+        # Each preset's scenario must belong to its own model's independent scenarios map.
+        scenario = preset.get("scenario")
+        model_scenarios = models[mid].get("scenarios") or {}
+        if not isinstance(scenario, str) or scenario not in model_scenarios:
+            errors.append(
+                f"{pid}: scenario {scenario!r} is not defined in models[{mid!r}].scenarios "
+                f"({sorted(model_scenarios)})"
+            )
+
         tuning = preset.get("tuning")
+        if isinstance(tuning, dict):
+            mctx = tuning.get("max-context")
+            if isinstance(mctx, int) and mctx < min_builtin_ctx:
+                errors.append(
+                    f"{pid}: max-context={mctx} below long-context floor {min_builtin_ctx}"
+                )
         errors.extend(
             validate_tuning_for_model(
                 tuning,
@@ -379,8 +415,9 @@ def plan_preset(
     raw_available_mib = ram_total_mib - ram_os_mib - ram_streamed_mib - ram_headroom_mib
     safe_ceiling_mib = int(math.floor((raw_available_mib * safety_factor) / step_mib) * step_mib)
 
-    scenario = preset.get("scenario", "workstation_coding_512k")
-    scenario_cfg = (policy.get("scenario_multipliers") or {}).get(scenario) or {}
+    scenario = preset["scenario"]
+    model_scenarios = model_meta.get("scenarios") or {}
+    scenario_cfg = model_scenarios.get(scenario) or {}
     mult = float(scenario_cfg.get("vram_kv_multiplier", 2.5))
     vram_kv_mib = int(res["vram_kv_mib"])
     workload_demand_mib = int(math.floor((vram_kv_mib * mult) / step_mib) * step_mib)

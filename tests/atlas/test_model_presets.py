@@ -1,4 +1,4 @@
-"""Offline tests for AtlasInfer pre-seeded model presets, 3-tier RAM planner, and AtlasFabric exporter."""
+"""Offline tests for AtlasInfer long-context per-model presets, 3-tier RAM planner, and AtlasFabric exporter."""
 from __future__ import annotations
 
 import json
@@ -25,28 +25,52 @@ class ModelPresetsCatalogTests(unittest.TestCase):
         errors = presets.validate_catalog(self.catalog, base_dir=self.catalog_dir)
         self.assertEqual(errors, [], f"Catalog validation errors: {errors}")
 
-    def test_muse_and_qwen4_presets_are_architecturally_distinct(self):
-        muse_p, muse_m = presets.get_preset(self.catalog, "muse-glimmer-1.5-30b-nvfp4")
-        qwen_p, qwen_m = presets.get_preset(self.catalog, "qwen4-35b-a3b-nvfp4")
+    def test_all_builtin_presets_are_long_context_coding_agent_only(self):
+        all_presets = self.catalog["presets"]
+        self.assertEqual(len(all_presets), 8)
+        for p in all_presets:
+            ctx = p["tuning"]["max-context"]
+            self.assertIn(
+                ctx,
+                (262144, 524288, 1048576),
+                f"{p['preset_id']} has non-Coding-Agent short context {ctx}",
+            )
+            self.assertEqual(p["tuning"]["disk-kv-gib"], 64)
+            self.assertEqual(p["verification"]["swap_delta_mib"], 0.0)
 
-        self.assertEqual(muse_p["preset_id"], "muse-glimmer-1.5-30b-nvfp4/workstation-512k-c6-nvfp4")
-        self.assertEqual(qwen_p["preset_id"], "qwen4-35b-a3b-nvfp4/workstation-512k-c6-stream")
-        self.assertNotEqual(muse_m["architecture"], qwen_m["architecture"])
-        self.assertNotEqual(muse_p["tuning"]["kv-dtype"], qwen_p["tuning"]["kv-dtype"])
-        self.assertEqual(muse_p["tuning"]["kv-dtype"], "nvfp4")
-        self.assertEqual(muse_p["tuning"]["kv-page-budget"], 6656)
-        self.assertNotIn("kv-resident", muse_p["tuning"])
-        self.assertNotIn("qsa-indexer-dtype", muse_p["tuning"])
+    def test_each_model_defines_independent_scenarios_and_architecture_params(self):
+        muse_m = self.catalog["models"]["muse-glimmer-1.5-30b-nvfp4"]
+        qwen_m = self.catalog["models"]["qwen4-35b-a3b-nvfp4"]
+        muse_scenarios = set(muse_m["scenarios"].keys())
+        qwen_scenarios = set(qwen_m["scenarios"].keys())
+        self.assertEqual(len(muse_scenarios), 4)
+        self.assertEqual(len(qwen_scenarios), 4)
+        self.assertEqual(muse_scenarios & qwen_scenarios, set(), "Model scenarios must be independently defined")
 
-        self.assertEqual(qwen_p["tuning"]["kv-dtype"], "rk8v4")
-        self.assertEqual(qwen_p["tuning"]["kv-resident"], "auto")
-        self.assertEqual(qwen_p["tuning"]["qsa-indexer-dtype"], "int8")
-        self.assertNotIn("kv-page-budget", qwen_p["tuning"])
-        self.assertGreater(muse_p["tuning"]["host-cache-mib"], qwen_p["tuning"]["host-cache-mib"])
-        self.assertEqual(muse_p["tuning"]["disk-kv-gib"], 64)
-        self.assertEqual(qwen_p["tuning"]["disk-kv-gib"], 64)
+        muse_p, _ = presets.get_preset(self.catalog, "muse-glimmer-1.5-30b-nvfp4")
+        qwen_p, _ = presets.get_preset(self.catalog, "qwen4-35b-a3b-nvfp4")
+        self.assertEqual(muse_p["preset_id"], "muse-glimmer-1.5-30b-nvfp4/workstation-512k-c6")
+        self.assertEqual(qwen_p["preset_id"], "qwen4-35b-a3b-nvfp4/workstation-512k-c6")
 
-    def test_cross_model_capability_mixing_is_rejected(self):
+        # Muse uses nvfp4 + kv-page-budget (and spec=none for BS=16, prefill-chunk=512 for 1M BS=2)
+        muse_swarm, _ = presets.get_preset(self.catalog, "muse-glimmer-1.5-30b-nvfp4/swarm-256k-c16")
+        self.assertEqual(muse_swarm["tuning"]["max-concurrency"], 16)
+        self.assertEqual(muse_swarm["tuning"]["spec"], "none")
+        self.assertEqual(muse_swarm["tuning"]["kv-page-budget"], 8192)
+
+        muse_1m, _ = presets.get_preset(self.catalog, "muse-glimmer-1.5-30b-nvfp4/monorepo-1m-c2")
+        self.assertEqual(muse_1m["tuning"]["max-context"], 1048576)
+        self.assertEqual(muse_1m["tuning"]["prefill-chunk"], 512)
+        self.assertEqual(muse_1m["tuning"]["kv-page-budget"], 7680)
+
+        # Qwen4 uses rk8v4 + kv-resident + qsa-indexer-dtype (BS=12 zero-swap 256K swarm, BS=4/6 512K, BS=2 1M)
+        qwen_swarm, _ = presets.get_preset(self.catalog, "qwen4-35b-a3b-nvfp4/swarm-256k-c12")
+        self.assertEqual(qwen_swarm["tuning"]["max-concurrency"], 12)
+        self.assertEqual(qwen_swarm["tuning"]["kv-resident"], 2048)
+        self.assertEqual(qwen_swarm["tuning"]["qsa-indexer-dtype"], "int8")
+        self.assertNotIn("kv-page-budget", qwen_swarm["tuning"])
+
+    def test_cross_model_capability_and_dflash2_bs_limit_enforced(self):
         allowed = set(self.catalog["allowed_tuning_keys"])
         forbidden = set(self.catalog["forbidden_keys"])
         muse_m = self.catalog["models"]["muse-glimmer-1.5-30b-nvfp4"]
@@ -60,6 +84,15 @@ class ModelPresetsCatalogTests(unittest.TestCase):
         )
         self.assertTrue(any("kv-resident" in e for e in errs_muse))
         self.assertTrue(any("qsa-indexer-dtype" in e for e in errs_muse))
+
+        # Muse BS=16 without spec=none must be rejected (DFlash2 cap is BS <= 8)
+        errs_dflash = presets.validate_tuning_for_model(
+            {"kv-dtype": "nvfp4", "max-concurrency": 16, "max-context": 262144},
+            muse_m,
+            allowed_keys=allowed,
+            forbidden_keys=forbidden,
+        )
+        self.assertTrue(any("DFlash2" in e for e in errs_dflash))
 
         errs_qwen = presets.validate_tuning_for_model(
             {"kv-dtype": "rk8v4", "kv-page-budget": 6656, "nvfp4-w4a16": True},
@@ -77,7 +110,7 @@ class ModelPresetsCatalogTests(unittest.TestCase):
 
         for bad_key in ("admin-token", "api-key", "host", "port", "admin-port", "model"):
             errs = presets.validate_tuning_for_model(
-                {"kv-dtype": "int8", bad_key: "bad"},
+                {"kv-dtype": "nvfp4", bad_key: "bad"},
                 muse_m,
                 allowed_keys=allowed,
                 forbidden_keys=forbidden,
@@ -87,32 +120,33 @@ class ModelPresetsCatalogTests(unittest.TestCase):
                 f"Expected forbidden error for {bad_key}, got {errs}",
             )
 
-    def test_three_tier_ram_sizing_consensus_muse_vs_qwen4(self):
-        # 64 GiB workstation: Muse gets 16 GiB RAM hot KV (1:2.5:10), Qwen4 ceiling-bound at 8 GiB
-        muse_64 = presets.plan_preset(self.catalog, "muse-glimmer-1.5-30b-nvfp4/workstation-512k-c6-nvfp4", host_ram_gib=64)
-        self.assertTrue(muse_64["ok"], muse_64["blocking_errors"])
-        self.assertEqual(muse_64["tuning"]["host-cache-mib"], 16384)
-        self.assertEqual(muse_64["tuning"]["disk-kv-gib"], 64)
+    def test_three_tier_ram_sizing_across_long_context_tiers(self):
+        # 64 GiB workstation: Muse gets 16 GiB RAM hot KV across all 4 tiers
+        for pid in (
+            "muse-glimmer-1.5-30b-nvfp4/swarm-256k-c16",
+            "muse-glimmer-1.5-30b-nvfp4/workstation-512k-c6",
+            "muse-glimmer-1.5-30b-nvfp4/workstation-512k-c8",
+            "muse-glimmer-1.5-30b-nvfp4/monorepo-1m-c2",
+        ):
+            plan = presets.plan_preset(self.catalog, pid, host_ram_gib=64)
+            self.assertTrue(plan["ok"], f"{pid} failed: {plan['blocking_errors']}")
+            self.assertEqual(plan["tuning"]["host-cache-mib"], 16384)
 
-        qwen_64 = presets.plan_preset(self.catalog, "qwen4-35b-a3b-nvfp4/workstation-512k-c6-stream", host_ram_gib=64)
-        self.assertTrue(qwen_64["ok"], qwen_64["blocking_errors"])
-        self.assertEqual(qwen_64["tuning"]["host-cache-mib"], 8192)
-        self.assertEqual(qwen_64["tuning"]["disk-kv-gib"], 64)
-        self.assertEqual(qwen_64["sizing"]["ram_streamed_kv_mib"], 25088)
+        # 64 GiB workstation: Qwen4 gets 16 GiB for 2.1M tiers (512K C4, 1M C2) and 8 GiB for 3.15M tiers (512K C6, 256K C12)
+        for pid, expected_mib in (
+            ("qwen4-35b-a3b-nvfp4/workstation-512k-c4", 16384),
+            ("qwen4-35b-a3b-nvfp4/monorepo-1m-c2", 16384),
+            ("qwen4-35b-a3b-nvfp4/workstation-512k-c6", 8192),
+            ("qwen4-35b-a3b-nvfp4/swarm-256k-c12", 8192),
+        ):
+            plan = presets.plan_preset(self.catalog, pid, host_ram_gib=64)
+            self.assertTrue(plan["ok"], f"{pid} failed: {plan['blocking_errors']}")
+            self.assertEqual(plan["tuning"]["host-cache-mib"], expected_mib)
 
-        # 32 GiB host: Qwen4 512K streamed KV (24.5 GiB) must fail-closed; Qwen4 32K full-VRAM succeeds
-        qwen_32_fail = presets.plan_preset(self.catalog, "qwen4-35b-a3b-nvfp4/workstation-512k-c6-stream", host_ram_gib=32)
+        # 32 GiB RAM host: Qwen4 3.15M streamed KV (24.5 GiB) must fail-closed
+        qwen_32_fail = presets.plan_preset(self.catalog, "qwen4-35b-a3b-nvfp4/workstation-512k-c6", host_ram_gib=32)
         self.assertFalse(qwen_32_fail["ok"])
         self.assertTrue(any("insufficient" in e for e in qwen_32_fail["blocking_errors"]))
-
-        qwen_32_ok = presets.plan_preset(self.catalog, "qwen4-35b-a3b-nvfp4/persistent-32k-c8-rk8v4", host_ram_gib=32)
-        self.assertTrue(qwen_32_ok["ok"], qwen_32_ok["blocking_errors"])
-        self.assertEqual(qwen_32_ok["tuning"]["host-cache-mib"], 4096)
-
-        # 128 GiB host: both models can safely expand hot KV within preset max_host_cache_mib
-        muse_128 = presets.plan_preset(self.catalog, "muse-glimmer-1.5-30b-nvfp4/workstation-512k-c6-nvfp4", host_ram_gib=128)
-        self.assertTrue(muse_128["ok"])
-        self.assertGreaterEqual(muse_128["tuning"]["host-cache-mib"], 16384)
 
     def test_write_tuning_conf_0600_rejects_symlinks_and_enforces_mode(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -129,13 +163,13 @@ class ModelPresetsCatalogTests(unittest.TestCase):
                 presets.write_tuning_conf_0600(link, content)
 
     def test_build_atlasfabric_engine_spec_and_cli_roundtrip(self):
-        plan = presets.plan_preset(self.catalog, "muse-glimmer-1.5-30b-nvfp4/workstation-512k-c6-nvfp4", host_ram_gib=64)
+        plan = presets.plan_preset(self.catalog, "muse-glimmer-1.5-30b-nvfp4/monorepo-1m-c2", host_ram_gib=64)
         payload = presets.build_atlasfabric_engine_spec(
             self.catalog,
             plan,
             engine_id="atlasinfer-muse",
             model_path="/models/Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer",
-            tuning_conf_host_path="/home/user/.config/atlasinfer/muse-512k-c6.conf",
+            tuning_conf_host_path="/home/user/.config/atlasinfer/muse-1m-c2.conf",
             cache_dir="/home/user/.cache/atlasinfer/muse-glimmer-1.5",
             gpu_uuid="GPU-00000000-0000-0000-0000-000000000001",
             data_port=18090,
@@ -144,18 +178,17 @@ class ModelPresetsCatalogTests(unittest.TestCase):
         spec = payload["spec"]
         self.assertEqual(spec["managed_adapter"], "atlasinfer")
         self.assertEqual(spec["gpu_role"], "exclusive")
-        self.assertEqual(spec["params"]["ctx_size"], 524288)
+        self.assertEqual(spec["params"]["ctx_size"], 1048576)
         self.assertEqual(spec["env"], {"ATLASINFER_SECRET_CONFIG": "/run/atlasinfer/tuning.conf"})
         self.assertNotIn("ATLASINFER_ADMIN_TOKEN", spec["env"])
         self.assertEqual(len(spec["volumes"]), 2)
 
-        # CLI smoke: validate, list, show, plan, import --dry-run
         script = str(REPO_ROOT / "scripts" / "atlasfabric.py")
         for args in (
             ["preset", "validate"],
             ["preset", "list", "--json"],
             ["preset", "show", "qwen4-35b-a3b-nvfp4", "--json"],
-            ["preset", "plan", "muse-glimmer-1.5-30b-nvfp4", "--ram-gib", "64", "--json"],
+            ["preset", "plan", "muse-glimmer-1.5-30b-nvfp4/monorepo-1m-c2", "--ram-gib", "64", "--json"],
         ):
             proc = subprocess.run([sys.executable, script, *args], capture_output=True, text=True, check=False)
             self.assertEqual(proc.returncode, 0, f"CLI failed for {args}: {proc.stderr}\n{proc.stdout}")
