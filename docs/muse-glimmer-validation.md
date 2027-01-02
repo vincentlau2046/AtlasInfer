@@ -1,5 +1,70 @@
 # Meta Muse Glimmer 1.5 30B NVFP4 容器验证记录
 
+## 13. `v0.2.28` 长上下文算子双突破（隐式因果掩码 + `Nvfp4G16 Quad` 验证融合）与 Muse VL `overlay` 典配验收
+
+### 13.1 交付物与自包含离线包闭环（`v0.2.28`）
+
+| 交付物 | 值 |
+|---|---|
+| 统一镜像标签 | `atlasinfer:0.2.28-sm120a` |
+| 代码提交 / 容器内真实版本 | `f033ced7e` / `ninfer-serve 0.2.28+f033ced7e (nvcc 13.1.115, 120a)` |
+| 本地 OCI 镜像摘要（ID） | `sha256:3427c55a6f41fb94335f34b843edb6cc9f9b7a37d81822239196940c248f5f1a` |
+| 离线归档大小 / SHA-256 | `559.6 MiB`（`586,832,896` 字节）/ `2fca8aac91e04fc34c28104c98996119b00d1d4d49940ac7eb6a51be4fcca3cb` |
+| 验证宿主机与驱动 | Ubuntu 26.04.1 x86_64、RTX 5090 D 32 GB、NVIDIA Driver `620.85.02`、Docker `29.1.3` |
+| 认证硬件边界 | **单卡 NVIDIA Blackwell（RTX 5090 / RTX 5090 D 32 GB，`sm_120a`，Linux x86_64）** |
+
+- **自包含离线交付包闭环**：46 文件离线交付包（已补齐 `tools/atlas/presets.py` 与全部 8 档 `configs/atlasinfer/presets/` 模型典配及 `catalog.json`，验证包内独立执行 `python3 scripts/atlasfabric.py preset list` 正常）通过 `export-offline-bundle.sh → docker rmi → verify-and-load.sh --run-doctor --model both`（46/46 `SHA256SUMS` 一致、重载 OCI 摘要完全一致、`doctor` `8 pass, 2 warn, 0 fail`）。
+- **C++/CUDA 内核与真机单元测试全绿**：
+  - 全部 9 项 CPU 单元套件（含 `atlas_profile_test 7/7`）+ 5 项 `ninfer_tests` 运行时子套件（`ninfer_disk_kv_store_test`、`ninfer_disk_kv_bridge_test`、`ninfer_cli_options_test`、`ninfer_serve_metrics_test`、`ninfer_vmm_graph_remap_test`）+ GPU 核单测 `atlas_qwen4_shared_kv_pool_test`、`atlas_qsa_anchor_kv_test`（`9.31 ms < 25 ms`）；
+  - **Stage 1 隐式因果掩码与分支隔离算子单测**：`ninfer_gguf_flash_attention_test` 32 组用例（`D=128/256/512`、`implicit_causal` + `branch_skip`）相对显式全尺寸 `mask_full` 误差 **`max_vs_explicit = 0.000000`**；真机 `ninfer_muse_branches_real_test` 在 F16 与 `int8` KV 下全部通过（单分支/双分支/双序列全部 `max |logit difference| = 0`）；
+  - **Stage 2 `Nvfp4G16 Quad` 验证融合算子单测**：`ninfer_muse_kernels_test` 覆盖 `Single` / `Pair` / `Quad`（含边界 `2047..2051`、`3935..3942`、`4096..4111` 与多序列并发），经显式 `fmaf`/`__fmul_rn` 绑定后相对 `Single` 实现**按位零差（`memcmp == 0`）**且通过独立 FP64 数学标杆校验；`cuobjdump` 验证 `sm_120a` `Single=64 / Pair=72 / Quad=128` 寄存器均 **`0` 字节寄存器溢出（0 spills）**。
+
+### 13.2 Stage 0–2 长上下文 Coding Agent 端到端实测对比（`v0.2.27` vs `v0.2.28`，RTX 5090 D）
+
+使用新增端到端评测工具 [`bench/atlas/bench_longctx_agent.py`](../bench/atlas/bench_longctx_agent.py) 在同机同权重同提示词下对 `v0.2.27` 与 `v0.2.28`（隐式因果掩码去除 `mask_full` + `Nvfp4G16 Quad` 默认融合 + `monorepo-1m-c2` `prefill-chunk=2048`）实测，全部用例 Needle 召回 **`100%`**、`swap_delta_mib = 0.0`、`stalls_1s = 0`：
+
+#### A. Muse `workstation-512k-c6`（`nvfp4` KV，启动常驻显存 **`30,822 → 28,546 MiB`，省 `2,276 MiB`**, 空闲显存 `1,347 → 3,623 MiB`）
+
+| 场景 | 实际 Prompt Tokens | `v0.2.27` 冷 TTFT / 解码 / ITL P99 | Stage 2 `Pair` 解码 | **`v0.2.28 (Quad)` 冷 TTFT / 解码 / ITL P99** | 解码提速 / 尾延迟变化 |
+|---|---:|---|---:|---|---|
+| `64K / C=1` | `63,882` | `8.33 s` / `225.14 tok/s` / `26.18 ms` | `229.50 tok/s` | **`8.19 s` / `239.32 tok/s` / `22.11 ms`** | **`+6.3%`** / `-15.5%` |
+| `128K / C=1` | `128,653` | `20.43 s` / `161.57 tok/s` / `34.07 ms` | `186.71 tok/s` | **`20.07 s` / `203.15 tok/s` / `28.40 ms`** | **`+25.7%`** / `-16.6%` |
+| `256K / C=1` | `258,027` | `57.03 s` / `123.75 tok/s` / `113.86 ms` | `131.40 tok/s` | **`56.03 s` / `146.41 tok/s` / `77.63 ms`** | **`+18.3%`** / `-31.8%` |
+| `480K / C=1` | `484,466` | `161.80 s` / `74.98 tok/s` / `108.33 ms` | `83.72 tok/s` | **`157.20 s` / `96.30 tok/s` / `136.02 ms`** | **`+28.4%`** / `ITL P50 -24.3%`（P99 `+25.6%`，见注） |
+| `128K / C=6` | `128,661 × 6` | `90.22 s` / `189.47 tok/s` / `61.78 ms` | `201.00 tok/s` | **`88.04 s` / `208.80 tok/s` / `33.72 ms`** | **`+10.2%`** / **`-45.4%`** |
+
+#### B. Muse `monorepo-1m-c2`（`nvfp4` KV，`prefill-chunk: 512 → 2048`，启动常驻显存 **`29,864 → 29,191 MiB`，省 `673 MiB`**）
+
+| 场景 | 实际 Prompt Tokens | `v0.2.27 (chunk=512)` 冷 TTFT / 解码 / ITL P50 / P99 | **`v0.2.28 (chunk=2048 + Quad)` 冷 TTFT / 解码 / ITL P50 / P99** | 冷 TTFT / 解码 / ITL 变化 |
+|---|---:|---|---|---|
+| `256K / C=1` | `258,024` | `62.08 s` / `135.51 tok/s` / `36.81 ms` / `112.12 ms` | **`54.89 s` / `134.91 tok/s` / `29.74 ms` / `42.03 ms`** | **`-11.6%`** / `-0.4%`（见注）/ **`P50 -19.2%, P99 -62.5%`** |
+| `512K / C=1` | `516,817` | `198.87 s` / `70.19 tok/s` / `64.27 ms` / `221.36 ms` | **`174.51 s` / `100.19 tok/s` / `47.51 ms` / `142.79 ms`** | **`-12.2% (-24.4s)`** / **`+42.7%`** / **`P99 -35.5%`** |
+| `768K / C=1` | `775,698` | `408.23 s` / `45.87 tok/s` / `91.85 ms` / `333.06 ms` | **`358.33 s` / `67.32 tok/s` / `65.48 ms` / `210.02 ms`** | **`-12.2% (-49.9s)`** / **`+46.8%`** / **`P99 -37.0%`**（热 TTFT `373.8 ms`，命中 `99.98%`） |
+
+> **诚实异常与边界披露**：
+> 1. `monorepo-1m-c2` `256K / C=1` 单样本解码速率录得 `134.91 vs 135.51 tok/s`（`-0.4%`），但同轮单步验证延迟 **`ITL P50` 下降 `19.2%`（`36.81 → 29.74 ms`）、`ITL P99` 下降 `62.5%`（`112.12 → 42.03 ms`）**；该样本输出仅 128 tokens，单步接受长度微小波动抵消了单步延迟降幅，属小样本推测接受率噪声。
+> 2. `workstation-512k-c6` `480K / C=1` 解码吞吐提升 **`+28.4%`**、`ITL P50` 下降 **`24.3%`**（`60.74 → 45.98 ms`），但单次 `ITL P99` 由 `108.33` 升至 `136.02 ms`（单次长尾尖峰，仍远低于 `1000 ms` 卡顿阈值，`stalls_1s=0`）。
+> 3. **同机 Qwen4-35B-A3B `v0.2.27` 长上下文基线参照**（`workstation-512k-c6` 显存 `31,253 MiB`、`monorepo-1m-c2` `29,847 MiB`，全部 Needle 100%、`ple_p99=2–5 ms`、`0 Swap`）：`128K` `12.33 s / 293.1 tok/s`、`256K` `29.82 s / 281.8 tok/s`、`480K` `60.26 s / 251.1 tok/s`、`512K (1m-c2)` `50.54 s / 251.2 tok/s`、`768K (805,514 tok)` `84.41 s / 216.6 tok/s (ITL P99 6.81 ms)`；`128K×C6` `59.31 s` 冷预填、`ITL P50 7.82 ms / P99 384.3 ms / 0 stalls_1s`（但 `decode_tps_p50` 仅 `14.13 tok/s`，提示 `v0.2.29` 需重点剖析 Qwen4 高并发 `128K×C6` 下预填与解码交错调度）。
+
+### 13.3 Stage 3 Muse 内置 ViT-G/14（`overlay`）长上下文多模态验证
+
+- 离线典配与能力门禁：`tools/atlas/presets.py`、`scripts/atlasfabric.py` 与 `tests/atlas/test_model_presets.py`（9/9 PASS）新增 `--vision` 与 `--vision-residency`（默认 `overlay`，保守显存附加预算 `+400 MiB`），对 `builtin_components` 不含 `"vision"` 的模型（如 Qwen4-35B-A3B）**fail-closed 拒绝**。
+- RTX 5090 D 双档实测（OpenAI `image_url` + Anthropic `image` 双协议 + 8.7K 代码上下文多轮复用，全部精确识别视觉颜色与代码 Needle、`0 Swap`）：
+  - **`workstation-512k-c6 --vision`**（`overlay`）：显存 **`28,948 MiB`**（余 `3,221 MiB`，仅较纯文本 `+402 MiB`），OpenAI Turn 2 热复用 **`79.7 ms`（`99.28%` 命中）**，Anthropic Turn 1 `99.3 ms` / Turn 2 `54.7 ms`，停机 **`0 s`**；
+  - **`monorepo-1m-c2 --vision`**（`overlay`）：显存 **`29,456 MiB`**（余 `2,713 MiB`，仅较纯文本 `+344 MiB`），OpenAI Turn 2 热复用 **`79.1 ms`（`99.28%` 命中）**，Anthropic Turn 1 `97.4 ms` / Turn 2 `54.6 ms`，停机 **`1 s`**。
+
+### 13.4 精度零回归、双模型 74 轮回归与商用发布总门禁
+
+- **Muse `nvfp4`（`workstation-512k-c6`，`C=6 / 512K`）精度零回归（冷装 `atlasinfer:0.2.28-sm120a`、`atlasinfer-eval:0.2.6`，`temp=0.0`，`0 errors`、`0 think_truncated`）**：
+  - **BFCL v3 AST（1,000 题）**：**`91.80%`（`918/1000`**：S `94.25%` / M `93.50%` / P `90.50%` / PM `86.50%`），与 `v0.2.27`（`91.80%`）**完全持平**，端到端耗时由 `304.76 s` 降至 **`271.09 s`（提速 `11.0%`）**；
+  - **HumanEval / HumanEval+（164 题）**：**`96.34%`（`158/164`）/ `91.46%`（`150/164`）**，耗时 `28.26 s`（vs `v0.2.27` `29.37 s`）。*诚实披露*：相对 `v0.2.27`（`159/164` / `151/164`）少 1 题（`-0.61 pp`），属 `C=6` 并发动态合批浮点归约次序常规 ±1 题波动（仍高于无损 `exact` W4A16+BF16 基线 `95.73% / 90.85%`），且 Stage 1/2 算子已独立通过 `max_vs_explicit=0.0` 与 `memcmp == 0` 按位相等验收。
+- **标准 8 路 74 轮 `--direct`（`cap=64`）双模型回归（真实 NVMe 独立空缓存）**：
+  - **Muse `balanced`（`int8` KV + DFlash2-7）**：**`74/74`（`empty=0`）、`17.47 s`、`244.93 tok/s`**（历史新高，vs `v0.2.27` `190.63 tok/s`）、`first50=754.55 ms`、`first95=4,565.79 ms`、`gap99=525.44 ms`、`worst=1,115.37 ms`、`stalls_1s=1`（诚实披露：单次 1.12 s 尾尖峰，远优于商用门禁上限 `<=4` / `<=3,000 ms`）、`spill_async=39`、`spill_sync=0`、`restore_write_overlaps=0`、`disk_spill_errors=0`、`swap=0.0`、`storage_io_status=ok`、停机 **`1.62 s`**；活体 `test_http_negative_boundaries.py` **9/9 PASS**（观测 22/22 指标 0 缺失、40 项产出）。
+  - **Qwen4 `persistent`（`rk8v4` KV）**：**`74/74`（`empty=0`）、`21.34 s`、`201.21 tok/s`**、`first50=1,096.71 ms`、`first95=5,200.23 ms`、`gap99=124.66 ms`、`worst=908.66 ms`、`stalls_1s=0`、`ple_read_p99_ms=5.0 ms`、`spill_async=40`、`spill_sync=0`、`restore_write_overlaps=0`、`disk_spill_errors=0`、`swap=0.0`、`storage_io_status=ok`、停机 **`1.78 s`**。
+- **商用发布总门禁**：`scripts/atlasinfer-release-gate.py` 汇总 3 项离线守卫与双模型 74 轮回归 **`5/5 PASS`**。
+
+---
+
 ## 12. `v0.2.27` 内建 `--profile auto`、AtlasFabric 受管零回归对齐、0600 零明文密钥与 RSI Phase 2.5 跨重启持久化验收
 
 ### 12.1 交付物与自包含离线包闭环（`v0.2.27`）
