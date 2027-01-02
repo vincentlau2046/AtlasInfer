@@ -70,6 +70,16 @@ if [[ -d "$REPO_ROOT/tools/atlas/rsi" ]]; then
   cp -a "$REPO_ROOT/tools/__init__.py" "$OUT_DIR/tools/__init__.py" 2>/dev/null || true
   cp -a "$REPO_ROOT/tools/atlas/rsi/"*.py "$OUT_DIR/tools/atlas/rsi/"
 fi
+if [[ -f "$REPO_ROOT/tools/atlas/presets.py" ]]; then
+  mkdir -p "$OUT_DIR/tools/atlas"
+  cp -a "$REPO_ROOT/tools/__init__.py" "$OUT_DIR/tools/__init__.py" 2>/dev/null || true
+  cp -a "$REPO_ROOT/tools/atlas/__init__.py" "$OUT_DIR/tools/atlas/__init__.py" 2>/dev/null || true
+  cp -a "$REPO_ROOT/tools/atlas/presets.py" "$OUT_DIR/tools/atlas/presets.py"
+fi
+if [[ -d "$REPO_ROOT/configs/atlasinfer/presets" ]]; then
+  mkdir -p "$OUT_DIR/configs/atlasinfer"
+  cp -a "$REPO_ROOT/configs/atlasinfer/presets" "$OUT_DIR/configs/atlasinfer/presets"
+fi
 if [[ -d "$REPO_ROOT/deploy" ]]; then
   cp -a "$REPO_ROOT/deploy" "$OUT_DIR/deploy"
 fi
