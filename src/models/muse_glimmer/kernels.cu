@@ -452,39 +452,52 @@ __device__ __forceinline__ const std::uint8_t* row_scales(const KvPlaneView& p, 
            std::int64_t(slot) * p.scale_row;
 }
 
-// The paired grid owns exactly those splits with the same keys in both rows. A second
-// grid handles the two causal tails and pairs that straddle a change of split size.
-enum class SplitRows { Single, Pair, Remainder };
+// The grouped grid owns exactly those splits with the same keys across a 2-row (Pair) or 4-row
+// (Quad) block. A second grid handles causal tails and groups straddling a change of split size.
+enum class SplitRows { Single, Pair, PairRemainder, Quad, QuadRemainder };
 
 template <KvCoding KC, KvCoding VC, SplitRows Mode = SplitRows::Single, bool Tree = false>
 __launch_bounds__(kDecodeThreads) __global__ void decode_attention_kernel(DecodeAttentionArgs a) {
     ninfer::pdl::arch_enter();
-    constexpr int kRows = Mode == SplitRows::Pair ? 2 : 1;
-    const int b        = blockIdx.x * kRows;
-    const int kv_head  = blockIdx.y;
-    const int split    = blockIdx.z;
-    const int warp     = threadIdx.x >> 5;
-    const int lane     = threadIdx.x & 31;
-    const int position = a.positions[b];
-    const int sequence = a.sequences[b];
-    const int lo_all   = a.ring != 0 ? max(0, position - a.window + 1) : 0;
-    const int n_all    = position + 1 - lo_all;
-    const int active   = decode_active_splits(n_all, a.splits);
+    constexpr bool kIsGrouped = Mode == SplitRows::Pair || Mode == SplitRows::Quad;
+    constexpr int kGroupRows =
+        (Mode == SplitRows::Quad || Mode == SplitRows::QuadRemainder) ? 4
+        : (Mode == SplitRows::Pair || Mode == SplitRows::PairRemainder) ? 2
+                                                                        : 1;
+    constexpr int kRows = kIsGrouped ? kGroupRows : 1;
+    const int b         = blockIdx.x * kRows;
+    const int kv_head   = blockIdx.y;
+    const int split     = blockIdx.z;
+    const int warp      = threadIdx.x >> 5;
+    const int lane      = threadIdx.x & 31;
+    const int position  = a.positions[b];
+    const int sequence  = a.sequences[b];
+    const int lo_all    = a.ring != 0 ? max(0, position - a.window + 1) : 0;
+    const int n_all     = position + 1 - lo_all;
+    const int active    = decode_active_splits(n_all, a.splits);
     if (split >= active) { return; }
     const int chunk = ((n_all + active - 1) / active + kTile - 1) / kTile * kTile;
     const int lo    = lo_all + split * chunk;
     const int hi    = min(position + 1, lo + chunk);
 
     if constexpr (Mode != SplitRows::Single) {
-        const int peer = b ^ 1;
-        bool shared    = false;
-        if (peer < a.batch && a.sequences[peer] == sequence) {
+        const int base_row = b - (b % kGroupRows);
+        bool shared        = base_row + kGroupRows <= a.batch;
+#pragma unroll
+        for (int r = 0; r < kGroupRows; ++r) {
+            if (!shared) { break; }
+            const int peer = base_row + r;
+            if (peer == b) { continue; }
+            if (a.sequences[peer] != sequence) {
+                shared = false;
+                break;
+            }
             const int keys = a.positions[peer] + 1;
             const int n    = decode_active_splits(keys, a.splits);
             const int span = ((keys + n - 1) / n + kTile - 1) / kTile * kTile;
-            shared = split < n && chunk == span && hi == min(keys, lo + span);
+            shared         = split < n && chunk == span && hi == min(keys, lo + span);
         }
-        if (shared != (Mode == SplitRows::Pair)) { return; }
+        if (shared != kIsGrouped) { return; }
     }
 
     __shared__ __align__(16) __half k_s[kTile][kD];
@@ -505,8 +518,9 @@ __launch_bounds__(kDecodeThreads) __global__ void decode_attention_kernel(Decode
         x.q[3] = q.w * a.scale;
         return x;
     };
-    Query first = load(b), second;
-    if constexpr (kRows == 2) { second = load(b + 1); }
+    Query queries[kRows];
+#pragma unroll
+    for (int r = 0; r < kRows; ++r) { queries[r] = load(b + r); }
 
     const std::int64_t base =
         std::int64_t(sequence) * a.seq_stride + std::int64_t(kv_head) * a.head_stride;
@@ -576,18 +590,6 @@ __launch_bounds__(kDecodeThreads) __global__ void decode_attention_kernel(Decode
         }
         __syncthreads();
         if (tile + kTile < hi) { fetch(tile + kTile, min(kTile, hi - tile - kTile)); }
-        float part[kTile], other[kTile];
-#pragma unroll
-        for (int kk = 0; kk < kTile; ++kk) {
-            const uint2 word = *reinterpret_cast<const uint2*>(&k_s[kk][4 * lane]);
-            const float2 f0  = __half22float2(*reinterpret_cast<const __half2*>(&word.x));
-            const float2 f1  = __half22float2(*reinterpret_cast<const __half2*>(&word.y));
-            const auto dot = [&](const Query& x) {
-                return x.q[0] * f0.x + x.q[1] * f0.y + x.q[2] * f1.x + x.q[3] * f1.y;
-            };
-            part[kk] = dot(first);
-            if constexpr (kRows == 2) { other[kk] = dot(second); }
-        }
         const auto update = [&](Query& x, float (&dots)[kTile]) {
             const float score = key_reduce16(dots, lane);
             const float sc    = lane_key < count ? score : -INFINITY;
@@ -599,33 +601,59 @@ __launch_bounds__(kDecodeThreads) __global__ void decode_attention_kernel(Decode
             const float m_new = fmaxf(x.m, m_tile);
             const float scale = expf(x.m - m_new);
             const float p     = lane_key < count ? expf(sc - m_new) : 0.0f;
-            x.l = x.l * scale + 0.5f * warp_sum(p); // two lanes per probability
+            x.l = fmaf(x.l, scale, __fmul_rn(0.5f, warp_sum(p))); // two lanes per probability
             x.m = m_new;
 #pragma unroll
-            for (int j = 0; j < 4; ++j) { x.acc[j] *= scale; }
+            for (int j = 0; j < 4; ++j) { x.acc[j] = __fmul_rn(x.acc[j], scale); }
             return p;
         };
-        const float p = update(first, part);
-        float p2 = 0.0f;
-        if constexpr (kRows == 2) { p2 = update(second, other); }
+        const auto dot4 = [](const Query& x, float2 f0, float2 f1) {
+            return fmaf(x.q[3], f1.y, fmaf(x.q[2], f1.x, fmaf(x.q[1], f0.y, __fmul_rn(x.q[0], f0.x))));
+        };
+        float p_row[kRows];
+        if constexpr (kRows <= 2) {
+            float dots[kRows][kTile];
+#pragma unroll
+            for (int kk = 0; kk < kTile; ++kk) {
+                const uint2 word = *reinterpret_cast<const uint2*>(&k_s[kk][4 * lane]);
+                const float2 f0  = __half22float2(*reinterpret_cast<const __half2*>(&word.x));
+                const float2 f1  = __half22float2(*reinterpret_cast<const __half2*>(&word.y));
+#pragma unroll
+                for (int r = 0; r < kRows; ++r) { dots[r][kk] = dot4(queries[r], f0, f1); }
+            }
+#pragma unroll
+            for (int r = 0; r < kRows; ++r) { p_row[r] = update(queries[r], dots[r]); }
+        } else {
+            // Keep peak dot-product registers bounded at kTile (16 floats) for Quad so SMEM reads
+            // stay register-spill-free while sharing one HBM KV fetch and one v_s pass across 4 rows.
+#pragma unroll
+            for (int r = 0; r < kRows; ++r) {
+                float dots[kTile];
+#pragma unroll
+                for (int kk = 0; kk < kTile; ++kk) {
+                    const uint2 word = *reinterpret_cast<const uint2*>(&k_s[kk][4 * lane]);
+                    const float2 f0  = __half22float2(*reinterpret_cast<const __half2*>(&word.x));
+                    const float2 f1  = __half22float2(*reinterpret_cast<const __half2*>(&word.y));
+                    dots[kk]         = dot4(queries[r], f0, f1);
+                }
+                p_row[r] = update(queries[r], dots);
+            }
+        }
 #pragma unroll
         for (int kk = 0; kk < kTile; ++kk) {
             const int src = ((kk & 8) ? 16 : 0) | ((kk & 4) ? 8 : 0) | ((kk & 2) ? 4 : 0) |
                             ((kk & 1) ? 2 : 0);
-            const float pk = __shfl_sync(0xFFFFFFFFu, p, src);
-            float pk2 = 0.0f;
-            if constexpr (kRows == 2) { pk2 = __shfl_sync(0xFFFFFFFFu, p2, src); }
             const uint2 word = *reinterpret_cast<const uint2*>(&v_s[kk][4 * lane]);
             const float2 f0  = __half22float2(*reinterpret_cast<const __half2*>(&word.x));
             const float2 f1  = __half22float2(*reinterpret_cast<const __half2*>(&word.y));
-            const auto add = [&](Query& x, float weight) {
-                x.acc[0] += weight * f0.x;
-                x.acc[1] += weight * f0.y;
-                x.acc[2] += weight * f1.x;
-                x.acc[3] += weight * f1.y;
-            };
-            add(first, pk);
-            if constexpr (kRows == 2) { add(second, pk2); }
+#pragma unroll
+            for (int r = 0; r < kRows; ++r) {
+                const float pk   = __shfl_sync(0xFFFFFFFFu, p_row[r], src);
+                queries[r].acc[0] = fmaf(pk, f0.x, queries[r].acc[0]);
+                queries[r].acc[1] = fmaf(pk, f0.y, queries[r].acc[1]);
+                queries[r].acc[2] = fmaf(pk, f1.x, queries[r].acc[2]);
+                queries[r].acc[3] = fmaf(pk, f1.y, queries[r].acc[3]);
+            }
         }
         __syncthreads();
     }
@@ -640,8 +668,8 @@ __launch_bounds__(kDecodeThreads) __global__ void decode_attention_kernel(Decode
             a.partial[rows * kD + 2 * row + 1] = x.l;
         }
     };
-    store(first, b);
-    if constexpr (kRows == 2) { store(second, b + 1); }
+#pragma unroll
+    for (int r = 0; r < kRows; ++r) { store(queries[r], b + r); }
 }
 
 // Block (head, row): merges one query head's splits, thread d the output's dimension d, and gates
@@ -877,12 +905,13 @@ void decode_attention(const DecodeAttentionArgs& args, cudaStream_t stream) {
                                     "caches");
     } else if (kc == KvCoding::Int8G64 && vc == KvCoding::Int8G64) {
         constexpr auto code = KvCoding::Int8G64;
-        if (args.pair_rows && args.batch >= 2) {
+        if (args.row_group >= 2 && args.batch >= 2) {
             const dim3 pairs(args.batch / 2, args.kv_heads, args.splits);
             ninfer::pdl::launch_arch(pairs, kDecodeThreads, 0, stream,
                                      decode_attention_kernel<code, code, SplitRows::Pair>, args);
             ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
-                                     decode_attention_kernel<code, code, SplitRows::Remainder>, args);
+                                     decode_attention_kernel<code, code, SplitRows::PairRemainder>,
+                                     args);
         } else {
             ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
                                      decode_attention_kernel<code, code>, args);
@@ -900,9 +929,25 @@ void decode_attention(const DecodeAttentionArgs& args, cudaStream_t stream) {
                                  decode_attention_kernel<KvCoding::Fp8Row, KvCoding::Fp8Row>,
                                  args);
     } else if (kc == KvCoding::Nvfp4G16 && vc == KvCoding::Nvfp4G16) {
-        ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
-                                 decode_attention_kernel<KvCoding::Nvfp4G16, KvCoding::Nvfp4G16>,
-                                 args);
+        constexpr auto code = KvCoding::Nvfp4G16;
+        if (args.row_group >= 4 && args.batch >= 4) {
+            const dim3 quads(args.batch / 4, args.kv_heads, args.splits);
+            ninfer::pdl::launch_arch(quads, kDecodeThreads, 0, stream,
+                                     decode_attention_kernel<code, code, SplitRows::Quad>, args);
+            ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
+                                     decode_attention_kernel<code, code, SplitRows::QuadRemainder>,
+                                     args);
+        } else if (args.row_group >= 2 && args.batch >= 2) {
+            const dim3 pairs(args.batch / 2, args.kv_heads, args.splits);
+            ninfer::pdl::launch_arch(pairs, kDecodeThreads, 0, stream,
+                                     decode_attention_kernel<code, code, SplitRows::Pair>, args);
+            ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
+                                     decode_attention_kernel<code, code, SplitRows::PairRemainder>,
+                                     args);
+        } else {
+            ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
+                                     decode_attention_kernel<code, code>, args);
+        }
     } else if (kc == KvCoding::Fp8Row && vc == KvCoding::Nvfp4G16) {
         ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
                                  decode_attention_kernel<KvCoding::Fp8Row, KvCoding::Nvfp4G16>,

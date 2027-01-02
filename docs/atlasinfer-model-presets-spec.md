@@ -1,6 +1,6 @@
 # AtlasInfer 分模型长上下文 Coding Agent 典配规范与端侧三层内存配比共识
 
-> **规范版本**：`schema_version: 1`（对应 `AtlasInfer 0.2.27` / `atlasinfer:0.2.27-sm120a`）
+> **规范版本**：`schema_version: 1`（对应 `AtlasInfer 0.2.28` / `atlasinfer:0.2.28-sm120a`）
 > **产品定位**：面向单卡端侧 **长上下文 Coding Agent（`256K / 512K / 1M`）**，**不含任何 `32K/64K` 短序列典配**；**每个模型各自独立定义场景与硬件边界**。
 > **认证硬件边界**：单卡 NVIDIA Blackwell（RTX 5090 / RTX 5090 D 32 GB，`sm_120a`，Linux x86_64，61–64 GiB RAM + 64 GiB NVMe SSD）
 > **机器可读单一事实源**：[`configs/atlasinfer/presets/catalog.json`](../configs/atlasinfer/presets/catalog.json) 与各模型独立 `.conf` 文件
@@ -15,7 +15,7 @@ Meta Muse Glimmer 1.5 与 Qwen4-35B-A3B 虽然原生都支持 **`1,048,576`（1M
 | 长上下文 KV 机制 | 未封口 `nvfp4` KV + **CUDA VMM 动态池化**（`kv-page-budget`）；1M `nvfp4` KV 仅 `3.66 GiB` | `rk8v4` KV + `qsa-indexer-dtype=int8` + **主机锁页流式稀疏 KV**（`kv-resident`） |
 | 固定流式 KV 占 RAM | **`0 MiB`**（全部活跃 KV 驻留显存 VMM 池） | 随总槽位线性增长：`2.10M` 槽位约 **`16.4 GiB`**，`3.15M` 槽位约 **`24.5 GiB`** |
 | 256K 蜂群实测安全上限 | **`BS=16`**（须设 `spec=none` 解除 DFlash2 `BS≤8` 限制并腾出 2.4 GiB 给 8 GiB VMM 池；实测 `29.7 GiB` VRAM, 0 Swap） | **`BS=12`**（`kv-resident=2048`；实测 `30.6 GiB` VRAM, 0 Swap。*实测证明 `BS=16` 下 `r4096` 压至 `32.0 GiB` VRAM 且产生 `300.8 MiB` Swap、`r2048` 捕获 CUDA Graph OOM*） |
-| 1M 整仓重构特性 | `1M × BS=2` 配 `prefill-chunk=512`（省 1 GiB `mask_full`）+ `kv-page-budget=7680` → **双路满 1M（2.10M tokens）100% 全显存常驻零换出**，且仍余 `3.01 GiB` VRAM | `1M × BS=2`（2.10M 槽位）比 `512K × 6` 更宽裕：仅 `28.9 GiB` VRAM（余 `3.25 GiB`）+ `16.4 GiB` 流式 RAM，解锁 **`16 GiB` RAM 热 KV** |
+| 1M 整仓重构特性 | `1M × BS=2` 借 `v0.2.28` 隐式因果掩码消除 `mask_full` 解锁 **`prefill-chunk=2048`** + `kv-page-budget=7680` → **双路满 1M（2.10M tokens）100% 全显存常驻零换出**，仍余 `3.06 GiB` VRAM；支持 `--vision` 启用 50L ViT-G/14 `overlay`（`+0.34–0.40 GiB`） | `1M × BS=2`（2.10M 槽位）比 `512K × 6` 更宽裕：仅 `28.9 GiB` VRAM（余 `3.25 GiB`）+ `16.4 GiB` 流式 RAM，解锁 **`16 GiB` RAM 热 KV**（当前制品无 `vision` 组件，`--vision` 自动 fail-closed） |
 | 能力互斥校验 | 允许 `kv-page-budget` / `prefill-chunk` / `nvfp4-w4a16`；`BS>8` 强检 `spec=none`；**禁止** `kv-resident` / `qsa-indexer-dtype` / `qwen4-fixed-rows` | 允许 `kv-resident` / `qsa-indexer-dtype` / `qwen4-fixed-rows`；**禁止** `kv-page-budget` / `nvfp4-w4a16` / `draft-gemv-order` |
 
 ## 2. 端侧三层内存（VRAM : RAM : SSD）配比共识
@@ -39,9 +39,9 @@ $$R_{\text{hot\_kv}} = \mathrm{clamp}\!\left(\min(R_{\text{safe\_ceiling}},\; R_
 | `preset_id` | 独立场景键 | 上下文 × 并发 | 关键调优参数 | 5090 D 实测 VRAM（余量） | RAM 热 KV / SSD | 实测状态 |
 |---|---|---|---|---|---|---|
 | `muse-glimmer-1.5-30b-nvfp4/swarm-256k-c16` | `muse_swarm_256k_c16` | `256K × BS=16` | `spec=none`, `nvfp4`, `kv-page-budget=8192` (~2.29M) | `29,680 MiB` (`2,488 MiB`) | `16 GiB` / `64 GiB` | READY `16s`, `0 Swap`, `OK` |
-| **`muse-glimmer-1.5-30b-nvfp4/workstation-512k-c6`**（默认推荐） | `muse_workstation_512k_c6` | `512K × BS=6` | DFlash2-7, `nvfp4`, `kv-page-budget=6656` (~1.86M) | `29,927 MiB` (`2,260 MiB`) | `16 GiB` / `64 GiB` | **1,692 题精度认证**, `64 GiB` LRU 实证, `0 Swap` |
-| `muse-glimmer-1.5-30b-nvfp4/workstation-512k-c8` | `muse_workstation_512k_c8` | `512K × BS=8` | DFlash2-7, `nvfp4`, `kv-page-budget=6144` (~1.72M) | `30,082 MiB` (`2,087 MiB`) | `16 GiB` / `64 GiB` | READY `19s`, `0 Swap`, `OK` |
-| `muse-glimmer-1.5-30b-nvfp4/monorepo-1m-c2` | `muse_monorepo_1m_c2` | `1M × BS=2` | DFlash2-7, `prefill-chunk=512`, `nvfp4`, `kv-page-budget=7680` (**~2.15M 双路全常驻**) | `29,155 MiB` (`3,014 MiB`) | `16 GiB` / `64 GiB` | READY `16s`, `0 Swap`, `OK` |
+| **`muse-glimmer-1.5-30b-nvfp4/workstation-512k-c6`**（默认推荐） | `muse_workstation_512k_c6` | `512K × BS=6` | DFlash2-7 (`Quad` verify), `nvfp4`, `kv-page-budget=6656` (~1.86M), 支持 `--vision` (`overlay`) | `28,546 MiB` (`3,623 MiB`) | `16 GiB` / `64 GiB` | **1,692 题精度认证**, `64 GiB` LRU 实证, `0 Swap` |
+| `muse-glimmer-1.5-30b-nvfp4/workstation-512k-c8` | `muse_workstation_512k_c8` | `512K × BS=8` | DFlash2-7 (`Quad` verify), `nvfp4`, `kv-page-budget=6144` (~1.72M) | `30,082 MiB` (`2,087 MiB`) | `16 GiB` / `64 GiB` | READY `19s`, `0 Swap`, `OK` |
+| `muse-glimmer-1.5-30b-nvfp4/monorepo-1m-c2` | `muse_monorepo_1m_c2` | `1M × BS=2` | DFlash2-7 (`Quad` verify), `prefill-chunk=2048`, `nvfp4`, `kv-page-budget=7680` (**~2.15M 双路全常驻**), 支持 `--vision` | `29,112 MiB` (`3,057 MiB`) | `16 GiB` / `64 GiB` | READY `18s`, 512K Decode `100.2 tok/s`, `0 Swap`, `OK` |
 
 ### 3.2 Qwen4-35B-A3B NVFP4（4 个独立场景）
 
@@ -54,7 +54,7 @@ $$R_{\text{hot\_kv}} = \mathrm{clamp}\!\left(\min(R_{\text{safe\_ceiling}},\; R_
 
 ## 4. 三层配置优先级与安全白名单契约
 
-在 AtlasFabric 受管容器（`atlasinfer:0.2.27-sm120a`）中，`docker/entrypoint.sh` 与 `atlasinfer-serve` 按从低到高严格覆盖：
+在 AtlasFabric 受管容器（`atlasinfer:0.2.28-sm120a`）中，`docker/entrypoint.sh` 与 `atlasinfer-serve` 按从低到高严格覆盖：
 
 1. **Layer 1（内建基线）**：`--profile <name>`（默认 `auto`）注入模型族基线与跨格式外部 PLE 自动发现；
 2. **Layer 2（分模型典配文件）**：通过 `ATLASINFER_SECRET_CONFIG=/run/atlasinfer/tuning.conf` 只读挂载 `0600` 常规文件（拒绝符号链接），承载该模型所选长上下文场景的参数；
@@ -75,8 +75,9 @@ python3 scripts/atlasfabric.py preset validate
 python3 scripts/atlasfabric.py preset list
 python3 scripts/atlasfabric.py preset list --model muse-glimmer-1.5-30b-nvfp4
 
-# 查看某典配详情或按宿主机 RAM 自动规划
+# 查看某典配详情或按宿主机 RAM 自动规划（Muse 支持追加 --vision 启用 50L ViT-G/14 overlay）
 python3 scripts/atlasfabric.py preset show muse-glimmer-1.5-30b-nvfp4/monorepo-1m-c2 --json
+python3 scripts/atlasfabric.py preset plan muse-glimmer-1.5-30b-nvfp4/workstation-512k-c6 --vision --ram-gib 64
 python3 scripts/atlasfabric.py preset plan qwen4-35b-a3b-nvfp4/swarm-256k-c12 --ram-gib 64
 
 # 渲染 0600 Layer-2 tuning.conf 或导入到 AtlasFabric 0.1.78+（默认 dry-run，加 --apply 生效）

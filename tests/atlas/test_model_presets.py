@@ -60,7 +60,7 @@ class ModelPresetsCatalogTests(unittest.TestCase):
 
         muse_1m, _ = presets.get_preset(self.catalog, "muse-glimmer-1.5-30b-nvfp4/monorepo-1m-c2")
         self.assertEqual(muse_1m["tuning"]["max-context"], 1048576)
-        self.assertEqual(muse_1m["tuning"]["prefill-chunk"], 512)
+        self.assertEqual(muse_1m["tuning"]["prefill-chunk"], 2048)
         self.assertEqual(muse_1m["tuning"]["kv-page-budget"], 7680)
 
         # Qwen4 uses rk8v4 + kv-resident + qsa-indexer-dtype (BS=12 zero-swap 256K swarm, BS=4/6 512K, BS=2 1M)
@@ -95,13 +95,52 @@ class ModelPresetsCatalogTests(unittest.TestCase):
         self.assertTrue(any("DFlash2" in e for e in errs_dflash))
 
         errs_qwen = presets.validate_tuning_for_model(
-            {"kv-dtype": "rk8v4", "kv-page-budget": 6656, "nvfp4-w4a16": True},
+            {"kv-dtype": "rk8v4", "kv-page-budget": 6656, "nvfp4-w4a16": True, "vision": True},
             qwen_m,
             allowed_keys=allowed,
             forbidden_keys=forbidden,
         )
         self.assertTrue(any("kv-page-budget" in e for e in errs_qwen))
         self.assertTrue(any("nvfp4-w4a16" in e for e in errs_qwen))
+        self.assertTrue(any("vision" in e for e in errs_qwen))
+
+    def test_vision_overlay_opt_in_and_fail_closed_gate(self):
+        # Muse 1.5 includes builtin 'vision' -> opt-in overlay succeeds with +268 MiB VRAM accounting
+        for pid in (
+            "muse-glimmer-1.5-30b-nvfp4/workstation-512k-c6",
+            "muse-glimmer-1.5-30b-nvfp4/monorepo-1m-c2",
+        ):
+            base = presets.plan_preset(self.catalog, pid, host_ram_gib=64)
+            vl = presets.plan_preset(self.catalog, pid, host_ram_gib=64, vision=True, vision_residency="overlay")
+            self.assertTrue(vl["ok"], f"{pid} --vision failed: {vl['blocking_errors']}")
+            self.assertTrue(vl["tuning"]["vision"])
+            self.assertEqual(vl["tuning"]["vision-residency"], "overlay")
+            self.assertEqual(vl["sizing"]["vision_vram_overhead_mib"], 400)
+            self.assertEqual(vl["sizing"]["estimated_vram_mib"], base["sizing"]["estimated_vram_mib"] + 400)
+
+        # Qwen4 artifact lacks 'vision' component -> must fail-closed
+        qwen_vl = presets.plan_preset(
+            self.catalog, "qwen4-35b-a3b-nvfp4/workstation-512k-c6", host_ram_gib=64, vision=True
+        )
+        self.assertFalse(qwen_vl["ok"])
+        self.assertTrue(any("vision" in e for e in qwen_vl["blocking_errors"]))
+
+        script = str(REPO_ROOT / "scripts" / "atlasfabric.py")
+        ok_proc = subprocess.run(
+            [sys.executable, script, "preset", "plan", "muse-glimmer-1.5-30b-nvfp4/workstation-512k-c6",
+             "--vision", "--ram-gib", "64", "--json"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
+        self.assertTrue(json.loads(ok_proc.stdout)["tuning"]["vision"])
+
+        fail_proc = subprocess.run(
+            [sys.executable, script, "preset", "plan", "qwen4-35b-a3b-nvfp4/workstation-512k-c6",
+             "--vision", "--ram-gib", "64", "--json"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(fail_proc.returncode, 2)
+        self.assertFalse(json.loads(fail_proc.stdout)["ok"])
 
     def test_forbidden_secret_and_network_keys_are_rejected(self):
         allowed = set(self.catalog["allowed_tuning_keys"])

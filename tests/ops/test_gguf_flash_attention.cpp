@@ -42,10 +42,13 @@ constexpr double kPointwise   = 2e-2;
 // Identical launches after the first, held to its bits.
 constexpr int kReruns = 8;
 
-// Row t sits at position base + t. With `window` 0 it sees slots 0 .. base + t; otherwise the
-// positions of its last `window` (itself included), each at slot position mod slots.
+// Row t sits at position base + t. With `window` 0 it sees slots 0 .. base + t (excluding
+// [skip_begin, skip_end) when skip_begin < skip_end); otherwise the positions of its last
+// `window` (itself included), each at slot position mod slots. When `implicit_causal` is true
+// (window == 0), mask and windows are null and the kernel computes causal bounds analytically.
 int run(int head_dim, int kv_heads, int tokens, int base, std::mt19937& rng,
-        int slots = 512, bool limit_kv = false, bool sinks = false, int window = 0) {
+        int slots = 512, bool limit_kv = false, bool sinks = false, int window = 0,
+        bool implicit_causal = false, int skip_begin = 0, int skip_end = 0) {
     const int group = kQueryHeads / kv_heads;
     std::uniform_real_distribution<float> unit(-1.0f, 1.0f);
     std::vector<float> q(std::size_t(tokens) * kQueryHeads * head_dim);
@@ -56,7 +59,9 @@ int run(int head_dim, int kv_heads, int tokens, int base, std::mt19937& rng,
     for (__half& value : v) { value = __float2half(unit(rng)); }
     const auto sees = [&](int t, int s) {
         const int p = base + t;
-        if (window == 0) { return s <= p; }
+        if (window == 0) {
+            return s <= p && !(skip_begin < skip_end && s >= skip_begin && s < skip_end);
+        }
         const int back = ((p - s) % slots + slots) % slots; // positions back from p to slot s
         return back < window && back <= p;
     };
@@ -133,20 +138,46 @@ int run(int head_dim, int kv_heads, int tokens, int base, std::mt19937& rng,
     args.row_bytes       = std::int64_t(head_dim) * 2;
     args.head_bytes      = std::int64_t(slots) * head_dim * 2;
     args.slots           = slots;
-    args.first_position  = base;
-    args.window          = window;
-    args.mask            = d_mask.p;
-    args.mask_row_halves = slots;
-    args.out             = static_cast<float*>(d_out.p);
-    args.scale           = scale;
-    args.windows         = limit_kv ? static_cast<const int*>(d_windows.p) : nullptr;
-    args.sinks           = sinks ? static_cast<const float*>(d_sinks.p) : nullptr;
+    args.first_position    = base;
+    args.window            = window;
+    args.mask              = implicit_causal ? nullptr : d_mask.p;
+    args.mask_row_halves   = implicit_causal ? 0 : slots;
+    args.branch_skip_begin = implicit_causal ? skip_begin : 0;
+    args.branch_skip_end   = implicit_causal ? skip_end : 0;
+    args.out               = static_cast<float*>(d_out.p);
+    args.scale             = scale;
+    args.windows           = (!implicit_causal && limit_kv)
+                                 ? static_cast<const int*>(d_windows.p)
+                                 : nullptr;
+    args.sinks             = sinks ? static_cast<const float*>(d_sinks.p) : nullptr;
     gguf::flash_attention(args, workspace.p, workspace.bytes, nullptr);
     if (const cudaError_t status = cudaDeviceSynchronize(); status != cudaSuccess) {
         throw std::runtime_error(std::string("flash attention: ") + cudaGetErrorString(status));
     }
     std::vector<float> got(q.size());
     d_out.copy_to_host(got.data(), got.size() * 4);
+
+    // Implicit causal must also match the explicit-mask kernel closely on identical inputs.
+    double worst_explicit_diff = 0.0;
+    if (implicit_causal) {
+        DeviceBuffer d_ref(q.size() * 4);
+        auto ref_args            = args;
+        ref_args.mask            = d_mask.p;
+        ref_args.mask_row_halves = slots;
+        ref_args.branch_skip_begin = 0;
+        ref_args.branch_skip_end   = 0;
+        ref_args.windows         = static_cast<const int*>(d_windows.p);
+        ref_args.out             = static_cast<float*>(d_ref.p);
+        gguf::flash_attention(ref_args, workspace.p, workspace.bytes, nullptr);
+        if (const cudaError_t status = cudaDeviceSynchronize(); status != cudaSuccess) {
+            throw std::runtime_error(std::string("explicit ref: ") + cudaGetErrorString(status));
+        }
+        std::vector<float> ref_out(q.size());
+        d_ref.copy_to_host(ref_out.data(), ref_out.size() * 4);
+        for (std::size_t i = 0; i < got.size(); ++i) {
+            worst_explicit_diff = std::max(worst_explicit_diff, std::abs(double(got[i]) - double(ref_out[i])));
+        }
+    }
 
     // A race between the kernel's warps shows as outputs that differ between identical launches
     // (Turing's 16- and 32-column tiles at width 512 gave such outputs): every rerun must give the
@@ -210,13 +241,17 @@ int run(int head_dim, int kv_heads, int tokens, int base, std::mt19937& rng,
             if (!(relative <= kRowRelative && pointwise <= kPointwise)) { ++failures; }
         }
     }
-    const bool ok = failures == 0 && reruns_differing == 0 && windows_wrong == 0;
+    const bool ok = failures == 0 && reruns_differing == 0 && windows_wrong == 0 &&
+                    (!implicit_causal || worst_explicit_diff <= 1e-5);
     std::cout << (ok ? "OK" : "FAIL") << " width " << head_dim << ", " << kv_heads << " KV heads, "
               << tokens << " queries after " << base << ", " << slots << " slots, window="
               << window << ", windows=" << limit_kv << " (" << windows_wrong << " wrong), sinks="
-              << sinks << ", tile_rows=" << tile_rows
+              << sinks << ", implicit=" << implicit_causal << ", skip=[" << skip_begin << ","
+              << skip_end << "), tile_rows=" << tile_rows
               << ": worst row error " << worst_relative
-              << ", worst point " << worst_point << " (" << failures << " rows over, "
+              << ", worst point " << worst_point
+              << (implicit_causal ? ", max_vs_explicit=" + std::to_string(worst_explicit_diff) : "")
+              << " (" << failures << " rows over, "
               << reruns_differing << " of " << kReruns << " reruns differ)\n";
     return ok ? 0 : 1;
 }
@@ -341,6 +376,25 @@ int main(int argc, char** argv) {
             failures += repeated(256, 8, 8192, 53);
             failures += repeated(512, 2, 16384, 37);
             failures += repeated(512, 2, 30720, 1);
+            // Implicit causal full attention (mask == nullptr): no explicit mask buffer,
+            // covering short, long (>4096 wide FP32 accumulator), stream-k, tile boundaries,
+            // and branch-skip gaps across all widths (128, 256, 512).
+            for (const int tokens : {1, 3, 7, 8, 9, 17, 64, 130, 512}) {
+                failures += run(128, 2, tokens, 0, rng, 1024, false, false, 0, true);
+                failures += run(128, 2, tokens, 127, rng, 1024, false, false, 0, true);
+            }
+            for (const int base : {4096, 8192, 16371, 65024}) {
+                const int sl = ((base + 512 + 255) / 256) * 256;
+                failures += run(128, 2, 512, base, rng, sl, false, false, 0, true);
+                failures += run(128, 2, 13, base, rng, sl, false, true, 0, true);
+            }
+            failures += run(256, 8, 64, 4096, rng, 4352, false, false, 0, true);
+            failures += run(512, 2, 37, 8192, rng, 8448, false, false, 0, true);
+            // Branch-skip gaps (including gap starting at slot 0, mid-block, and long prefix).
+            failures += run(128, 2, 7, 5, rng, 256, false, false, 0, true, 0, 5);
+            failures += run(128, 2, 19, 120, rng, 256, false, false, 0, true, 100, 120);
+            failures += run(128, 2, 11, 5020, rng, 5120, false, false, 0, true, 5000, 5020);
+            failures += run(128, 2, 25, 16395, rng, 16640, false, false, 0, true, 16370, 16395);
             // Sliding windows over a staging ring (Flint's 512 at width 128 with sinks, Gemma's
             // 1024 at width 256), a chunk whose rows wrap past the ring's end, with and without
             // the windows.

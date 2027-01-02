@@ -33,8 +33,13 @@ struct FlashAttentionArgs {
     int first_position = 0;
     int window         = 0;
     // F16 [tokens][mask_row_halves]: added to the scores, -inf where a slot is not visible.
+    // Null selects implicit causal masking for full attention (window == 0, windows == nullptr):
+    // query t at first_position + t sees slots [0, first_position + t] excluding
+    // [branch_skip_begin, branch_skip_end) when branch_skip_begin < branch_skip_end.
     const void* mask             = nullptr;
     std::int64_t mask_row_halves = 0;
+    int branch_skip_begin        = 0;
+    int branch_skip_end          = 0;
     // FP32 [tokens][query_heads][head_dim].
     float* out  = nullptr;
     float scale = 1.0f;

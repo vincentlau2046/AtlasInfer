@@ -249,6 +249,13 @@ def _run_preset_cli(argv: list[str]) -> int:
     p_plan.add_argument("--ssd-gib", type=int, default=None, help="Override persistent SSD KV quota (GiB)")
     p_plan.add_argument("--concurrency", type=int, default=None, help="Override max-concurrency")
     p_plan.add_argument("--max-context", type=int, default=None, help="Override max-context")
+    p_plan.add_argument("--vision", action="store_true", help="Enable built-in VL tower (fail-closed if artifact lacks vision)")
+    p_plan.add_argument(
+        "--vision-residency",
+        choices=("overlay", "resident", "auto", "cpu"),
+        default="overlay",
+        help="Vision tower residency when --vision is set (default: overlay)",
+    )
     p_plan.add_argument("--json", action="store_true", dest="as_json")
 
     p_ren = sub.add_parser("render", help="Render & write a 0600 non-symlink Layer-2 tuning.conf")
@@ -259,6 +266,12 @@ def _run_preset_cli(argv: list[str]) -> int:
     p_ren.add_argument("--ssd-gib", type=int, default=None)
     p_ren.add_argument("--concurrency", type=int, default=None)
     p_ren.add_argument("--max-context", type=int, default=None)
+    p_ren.add_argument("--vision", action="store_true", help="Enable built-in VL tower (fail-closed if artifact lacks vision)")
+    p_ren.add_argument(
+        "--vision-residency",
+        choices=("overlay", "resident", "auto", "cpu"),
+        default="overlay",
+    )
 
     p_imp = sub.add_parser(
         "import",
@@ -280,6 +293,12 @@ def _run_preset_cli(argv: list[str]) -> int:
     p_imp.add_argument("--ssd-gib", type=int, default=None)
     p_imp.add_argument("--concurrency", type=int, default=None)
     p_imp.add_argument("--max-context", type=int, default=None)
+    p_imp.add_argument("--vision", action="store_true", help="Enable built-in VL tower (fail-closed if artifact lacks vision)")
+    p_imp.add_argument(
+        "--vision-residency",
+        choices=("overlay", "resident", "auto", "cpu"),
+        default="overlay",
+    )
     p_imp.add_argument("--apply", action="store_true", help="Write 0600 tuning.conf and CAS-PUT to AtlasFabric")
     p_imp.add_argument("--json", action="store_true", dest="as_json")
 
@@ -327,6 +346,8 @@ def _run_preset_cli(argv: list[str]) -> int:
             disk_kv_gib=args.ssd_gib,
             max_concurrency=args.concurrency,
             max_context=args.max_context,
+            vision=args.vision,
+            vision_residency=args.vision_residency,
         )
         print(json.dumps(plan, ensure_ascii=False, indent=2))
         return 0 if plan["ok"] else 2
@@ -340,6 +361,8 @@ def _run_preset_cli(argv: list[str]) -> int:
             disk_kv_gib=args.ssd_gib,
             max_concurrency=args.concurrency,
             max_context=args.max_context,
+            vision=args.vision,
+            vision_residency=args.vision_residency,
         )
         if not plan["ok"]:
             print(json.dumps(plan, ensure_ascii=False, indent=2), file=sys.stderr)
@@ -367,6 +390,8 @@ def _run_preset_cli(argv: list[str]) -> int:
             disk_kv_gib=args.ssd_gib,
             max_concurrency=args.concurrency,
             max_context=args.max_context,
+            vision=args.vision,
+            vision_residency=args.vision_residency,
         )
         if not plan["ok"]:
             print(json.dumps(plan, ensure_ascii=False, indent=2), file=sys.stderr)

@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "catalog_id": "atlasinfer-builtin-presets",
-  "engine_version": "0.2.27",
-  "default_image": "atlasinfer:0.2.27-sm120a",
+  "engine_version": "0.2.28",
+  "default_image": "atlasinfer:0.2.28-sm120a",
   "certified_hardware": "Single NVIDIA Blackwell GPU (RTX 5090 / RTX 5090 D 32 GB, sm_120a, Linux x86_64)",
   "workload_focus": "Long-context Coding Agent (256K / 512K / 1M context only; per-model independent scenarios)",
   "min_builtin_context_tokens": 262144,
@@ -118,7 +118,7 @@
           "display_name": "Muse 1M 2-Way Full-VRAM Monorepo Refactor",
           "vram_kv_multiplier": 2.2,
           "recommended_disk_kv_gib": 64,
-          "description": "Dual 1,048,576-token Coding Agent sessions with prefill-chunk=512 and 7680 MiB nvfp4 VMM pool (~2.15M tokens: 100% full 2x1M resident in VRAM with 3.0 GiB free)."
+          "description": "Dual 1,048,576-token Coding Agent sessions with implicit causal masking unlocking prefill-chunk=2048 and 7680 MiB nvfp4 VMM pool (~2.15M tokens: 100% full 2x1M resident in VRAM with 3.0 GiB free)."
         }
       },
       "default_preset_id": "muse-glimmer-1.5-30b-nvfp4/workstation-512k-c6",
@@ -273,8 +273,8 @@
       },
       "resources": {
         "min_vram_gib": 32,
-        "estimated_vram_mib": 29927,
-        "vram_free_mib": 2260,
+        "estimated_vram_mib": 28546,
+        "vram_free_mib": 3623,
         "vram_kv_mib": 6656,
         "ram_streamed_kv_mib": 0,
         "min_host_ram_gib": 48,
@@ -304,9 +304,9 @@
         }
       },
       "verification": {
-        "status": "verified_rtx5090d_v0.2.27",
-        "measured_vram_mib": 29927,
-        "measured_vram_free_mib": 2260,
+        "status": "verified_rtx5090d_v0.2.28",
+        "measured_vram_mib": 28546,
+        "measured_vram_free_mib": 3623,
         "swap_delta_mib": 0.0,
         "accuracy_tasks": 1692,
         "humaneval_pass1": 96.95,
@@ -387,13 +387,13 @@
       "display_name": "Muse 1.5 Monorepo 1M C2 (Full 2x1M VRAM Resident, DFlash2-7)",
       "scenario": "muse_monorepo_1m_c2",
       "recommended": false,
-      "summary": "RTX 5090 D verified dual 1M-context Coding Agent preset: prefill-chunk=512 halves mask_full (saves 1 GiB) and kv-page-budget=7680 (~2.15M nvfp4 tokens) holds 100% of both 1M contexts simultaneously in VRAM with 3.0 GiB free.",
+      "summary": "RTX 5090 D verified dual 1M-context Coding Agent preset: v0.2.28 implicit causal masking eliminates mask_full to unlock prefill-chunk=2048 (-11.1% 512K prefill TTFT) while kv-page-budget=7680 (~2.15M nvfp4 tokens) holds 100% of both 1M contexts in VRAM with 3.0 GiB free.",
       "conf_file": "muse-glimmer-1.5-30b-nvfp4/monorepo-1m-c2.conf",
       "tuning": {
         "profile": "balanced",
         "max-concurrency": 2,
         "max-context": 1048576,
-        "prefill-chunk": 512,
+        "prefill-chunk": 2048,
         "kv-dtype": "nvfp4",
         "kv-page-budget": 7680,
         "host-cache-mib": 16384,
@@ -404,8 +404,8 @@
       },
       "resources": {
         "min_vram_gib": 32,
-        "estimated_vram_mib": 29155,
-        "vram_free_mib": 3014,
+        "estimated_vram_mib": 29112,
+        "vram_free_mib": 3057,
         "vram_kv_mib": 7680,
         "ram_streamed_kv_mib": 0,
         "min_host_ram_gib": 48,
@@ -435,11 +435,11 @@
         }
       },
       "verification": {
-        "status": "verified_rtx5090d_v0.2.27",
-        "ready_seconds": 16,
-        "stop_seconds": 0,
-        "measured_vram_mib": 29155,
-        "measured_vram_free_mib": 3014,
+        "status": "verified_rtx5090d_v0.2.28",
+        "ready_seconds": 18,
+        "stop_seconds": 1,
+        "measured_vram_mib": 29112,
+        "measured_vram_free_mib": 3057,
         "swap_delta_mib": 0.0,
         "infer_smoke": "ok"
       }

@@ -20,11 +20,14 @@
 
 // NInfer: a contiguous run of initialized KV slots, possibly wrapping around the ring.
 // A masked stale NaN still enters an MMA through both QK + (-inf) and 0 * V.
+// Optional [skip_begin, skip_end) excludes an internal gap for implicit-causal branch passes.
 struct ggml_cuda_fattn_kv_span {
     unsigned first, count, wrapped;
+    unsigned skip_begin = 0, skip_end = 0;
 
     __device__ __forceinline__ bool contains(unsigned slot) const {
-        return slot - first < count || slot < wrapped;
+        return (slot - first < count || slot < wrapped) &&
+               !(slot >= skip_begin && slot < skip_end);
     }
 };
 

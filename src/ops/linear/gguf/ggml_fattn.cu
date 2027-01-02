@@ -146,7 +146,7 @@ struct Launch {
     int blocks_per_sm     = 0;
 };
 
-template <int D, DeviceTier Tier, bool Wide = false>
+template <int D, DeviceTier Tier, bool Wide = false, bool ImplicitCausal = false>
 const Launch& launch_for() {
     constexpr int ncols1 = Shape<D, Tier>::ncols1;
     constexpr int ncols2 = Shape<D, Tier>::ncols2;
@@ -163,7 +163,8 @@ const Launch& launch_for() {
         const int nthreads  = config.nthreads;
         const int nbatch_fa = config.nbatch_fa;
         Launch& out = launches[device & 15];
-        out.kernel  = flash_attn_ext_f16<D, D, ncols1, ncols2, false, false, false, Wide>;
+        out.kernel  = flash_attn_ext_f16<D, D, ncols1, ncols2, false, false, false, Wide,
+                                         ImplicitCausal>;
         out.threads = nthreads;
         out.shared  = shared;
         out.nbatch_fa = nbatch_fa;
@@ -219,9 +220,11 @@ std::size_t workspace_for(int query_heads, int kv_heads, int max_tokens) {
         return 0;
     } else {
         constexpr int ncols = Shape<D, Tier>::ncols1 * Shape<D, Tier>::ncols2;
-        // A stream-k wave of either accumulator width can own partial rows.
-        const int active = std::max(launch_for<D, Tier>().blocks_per_sm,
-                                    launch_for<D, Tier, true>().blocks_per_sm);
+        // A stream-k wave of any accumulator width or masking mode can own partial rows.
+        const int active = std::max({launch_for<D, Tier, false, false>().blocks_per_sm,
+                                     launch_for<D, Tier, true, false>().blocks_per_sm,
+                                     launch_for<D, Tier, false, true>().blocks_per_sm,
+                                     launch_for<D, Tier, true, true>().blocks_per_sm});
         const std::size_t blocks = std::size_t(active) * device_facts().sm_count;
         return blocks * ncols * (2 + D / 2) * sizeof(float2) + 256;
     }
@@ -236,8 +239,17 @@ void run(const FlashAttentionArgs& a, void* workspace, std::size_t workspace_byt
     }
     const unsigned first = (a.first_position - history) % a.slots;
     const unsigned count = history + a.tokens;
-    const ggml_cuda_fattn_kv_span span{first, count, first + count > unsigned(a.slots)
-                                                        ? first + count - a.slots : 0U};
+    const unsigned skip_begin =
+        a.mask == nullptr && a.branch_skip_begin < a.branch_skip_end
+            ? static_cast<unsigned>(a.branch_skip_begin)
+            : 0U;
+    const unsigned skip_end =
+        a.mask == nullptr && a.branch_skip_begin < a.branch_skip_end
+            ? static_cast<unsigned>(a.branch_skip_end)
+            : 0U;
+    const ggml_cuda_fattn_kv_span span{
+        first, count, first + count > unsigned(a.slots) ? first + count - a.slots : 0U,
+        skip_begin, skip_end};
     if constexpr (Tier == DeviceTier::Pascal) {
         (void)workspace;
         (void)workspace_bytes;
@@ -254,7 +266,13 @@ void run(const FlashAttentionArgs& a, void* workspace, std::size_t workspace_byt
     const int z_gqa      = a.query_heads / (a.kv_heads * ncols2);
     // A long prefix with similar scores can saturate or overflow an FP16
     // numerator. Keep FP32 across key tiles, retaining the short-window kernel.
-    const Launch& launch = count > 4096 ? launch_for<D, Tier, true>() : launch_for<D, Tier>();
+    const bool implicit_causal = a.mask == nullptr;
+    const Launch& launch =
+        implicit_causal
+            ? (count > 4096 ? launch_for<D, Tier, true, true>()
+                            : launch_for<D, Tier, false, true>())
+            : (count > 4096 ? launch_for<D, Tier, true, false>()
+                            : launch_for<D, Tier, false, false>());
     const Grid g         = grid_for<D, Tier>(launch, a.tokens, a.kv_heads, z_gqa, a.slots);
     float2* meta         = nullptr;
     if (g.fixup) {
@@ -268,7 +286,8 @@ void run(const FlashAttentionArgs& a, void* workspace, std::size_t workspace_byt
     const std::int32_t nb01 = static_cast<std::int32_t>(a.q_token_stride * sizeof(float));
     const std::int32_t nb02 = static_cast<std::int32_t>(D * sizeof(float));
     const std::int32_t nb03 = static_cast<std::int32_t>(nb01) * a.tokens;
-    const std::int32_t nb31 = static_cast<std::int32_t>(a.mask_row_halves * sizeof(half));
+    const std::int32_t nb31 =
+        implicit_causal ? 0 : static_cast<std::int32_t>(a.mask_row_halves * sizeof(half));
     const dim3 block(WARP_SIZE, launch.threads / WARP_SIZE, 1);
     launch.kernel<<<dim3(g.blocks, 1, 1), block, launch.shared, stream>>>(
         reinterpret_cast<const char*>(a.q), static_cast<const char*>(a.k),
@@ -450,12 +469,19 @@ void flash_attention_windows(int head_dim, const void* mask, std::int64_t mask_r
 
 void flash_attention(const FlashAttentionArgs& args, void* workspace, std::size_t workspace_bytes,
                      cudaStream_t stream) {
-    if (args.q == nullptr || args.k == nullptr || args.v == nullptr || args.mask == nullptr ||
-        args.out == nullptr || args.tokens <= 0 || args.kv_heads <= 0 || args.slots <= 0 ||
-        args.first_position < 0 || args.window < 0 ||
-        args.slots % FATTN_KQ_STRIDE != 0 || args.mask_row_halves < args.slots ||
+    const bool implicit_causal = args.mask == nullptr;
+    const bool mask_ok =
+        implicit_causal
+            ? (args.window == 0 && args.windows == nullptr && args.branch_skip_begin >= 0 &&
+               args.branch_skip_end >= args.branch_skip_begin &&
+               args.branch_skip_end <= args.first_position)
+            : (args.mask_row_halves >= args.slots && args.mask_row_halves % 8 == 0 &&
+               args.branch_skip_begin == 0 && args.branch_skip_end == 0);
+    if (args.q == nullptr || args.k == nullptr || args.v == nullptr || args.out == nullptr ||
+        args.tokens <= 0 || args.kv_heads <= 0 || args.slots <= 0 || args.first_position < 0 ||
+        args.window < 0 || args.slots % FATTN_KQ_STRIDE != 0 || !mask_ok ||
         args.row_bytes % 16 != 0 || args.head_bytes % 16 != 0 ||
-        (args.q_token_stride * sizeof(float)) % 16 != 0 || args.mask_row_halves % 8 != 0) {
+        (args.q_token_stride * sizeof(float)) % 16 != 0) {
         throw std::invalid_argument("gguf flash attention: invalid arguments");
     }
     switch (args.head_dim) {

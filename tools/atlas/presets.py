@@ -148,6 +148,21 @@ def validate_tuning_for_model(
         errors.append(
             f"{context_label}: key 'qwen4-fixed-rows' is unsupported by {model_meta.get('architecture')}"
         )
+    builtin_components = set(model_meta.get("builtin_components") or [])
+    if "vision" in tuning and not isinstance(tuning["vision"], bool):
+        errors.append(f"{context_label}: key 'vision' must be bool")
+    if "vision-residency" in tuning:
+        vr = tuning["vision-residency"]
+        if vr not in ("auto", "resident", "overlay", "cpu"):
+            errors.append(
+                f"{context_label}: invalid vision-residency={vr!r} (expected auto|resident|overlay|cpu)"
+            )
+    if tuning.get("vision") is True or "vision-residency" in tuning:
+        if "vision" not in builtin_components:
+            errors.append(
+                f"{context_label}: vision is unsupported by {model_meta.get('architecture')} "
+                f"(artifact builtin_components={sorted(builtin_components)})"
+            )
     if "kv-dtype" in tuning:
         certified = caps.get("certified_kv_dtypes") or []
         if certified and tuning["kv-dtype"] not in certified:
@@ -370,6 +385,8 @@ def plan_preset(
     disk_kv_gib: int | None = None,
     max_concurrency: int | None = None,
     max_context: int | None = None,
+    vision: bool = False,
+    vision_residency: str = "overlay",
 ) -> dict[str, Any]:
     """Compute a hardware-aware, zero-swap resource & tuning plan for a preset."""
     preset, model_meta = get_preset(catalog, preset_id)
@@ -378,6 +395,21 @@ def plan_preset(
     tuning = dict(preset["tuning"])
     warnings: list[str] = []
     blocking_errors: list[str] = []
+    vision_vram_overhead_mib = 0
+
+    if vision:
+        if vision_residency not in ("auto", "resident", "overlay", "cpu"):
+            blocking_errors.append(
+                f"invalid vision_residency={vision_residency!r} (expected auto|resident|overlay|cpu)"
+            )
+        else:
+            tuning["vision"] = True
+            tuning["vision-residency"] = vision_residency
+            # RTX 5090 D verified Muse 1.5 50L ViT-G/14 overlay overhead (+media IO/workspace):
+            # measured +344 MiB on monorepo-1m-c2 and +402 MiB on workstation-512k-c6.
+            vision_vram_overhead_mib = {"overlay": 400, "auto": 400, "resident": 900, "cpu": 0}[
+                vision_residency
+            ]
 
     if max_concurrency is not None:
         if isinstance(max_concurrency, bool) or not isinstance(max_concurrency, int) or not (1 <= max_concurrency <= 64):
@@ -512,7 +544,10 @@ def plan_preset(
             "binding_constraint": binding_constraint,
             "planned_host_cache_mib": planned_host_cache_mib,
             "planned_disk_kv_gib": planned_disk_gib,
-            "estimated_vram_mib": res["estimated_vram_mib"],
+            "vision_enabled": bool(tuning.get("vision", False)),
+            "vision_residency": tuning.get("vision-residency"),
+            "vision_vram_overhead_mib": vision_vram_overhead_mib,
+            "estimated_vram_mib": int(res["estimated_vram_mib"]) + vision_vram_overhead_mib,
             "estimated_peak_rss_mib": estimated_peak_rss_mib,
             "pyramid_gib": {
                 "vram_kv": pyramid_vram,

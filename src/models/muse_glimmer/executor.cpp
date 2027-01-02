@@ -331,7 +331,6 @@ struct Executor::Impl {
     std::uint32_t verify_drafts = 0;
     DeviceBuffer staging_k, staging_v;
     KvRowTransforms row_transforms;
-    KvArea mask_full; // a prompt chunk's full-attention mask, [rows][full_slots]
     // The full blocks' KV storage. A quantized one's prompt chunk attends over F16 rows: one
     // sequence's full-attention keys and values, [kv heads][global_slots][D], decoded from a
     // block's planes up to the chunk's end (the chunk's own rows after they are stored), the
@@ -382,7 +381,8 @@ struct Executor::Impl {
     bool cublas_slabs = true;
     std::uint64_t kv_bytes      = 0;
     int decode_splits_full = 1, decode_splits_sliding = 1;
-    std::array<bool, 2> paired_rows{}; // 8 and 16 rows
+    std::array<bool, 2> paired_rows{}; // INT8 8 and 16 rows
+    int nvfp4_row_group = 1;           // Nvfp4G16 verification row group (1, 2, or 4)
     std::map<std::uint32_t, GraphEntry> graphs;
     std::vector<std::uint32_t> verify_widths; // rows per sequence of the last verify()
     // The seconds of a round of several sequences by its rows in all, timed at startup.
@@ -592,9 +592,6 @@ struct Executor::Impl {
                 }
             }
             needed += std::size_t(prefill_ring) * 2 * kv_heads * row_f16;
-            if (!kv.sealed() && kv_heads > 0) {
-                needed += std::size_t(options.prefill_chunk) * global_slots * 2;
-            }
             if (kv.quantized()) { needed += std::size_t(global_slots) * kv_heads * f16_row; }
             needed += drafter_bytes();
             plan_vision();
@@ -771,10 +768,6 @@ struct Executor::Impl {
             staging_k.fill(0);
             staging_v.fill(0);
             kv_bytes += 2 * staging;
-            if (!kv.sealed()) {
-                mask_full = KvArea(1, 1, std::size_t(options.prefill_chunk) * global_slots * 2,
-                                   std::size_t(options.prefill_chunk) * 2);
-            }
             if (kv.quantized()) {
                 for (KvArea* area : {&full_stage_k, &full_stage_v}) {
                     *area = KvArea(1, kv_heads, std::size_t(global_slots) * row_f16, row_f16);
@@ -803,12 +796,17 @@ struct Executor::Impl {
         // a wave of the kernel.
         decode_splits_full    = std::clamp(2 * sms / std::max(1, kv_heads), 1, 128);
         decode_splits_sliding = 16;
-        // Both KV heads on one device: pairs, unless the card's profile keeps single rows.
+        // Both KV heads on one device: group adjacent verification rows to share HBM KV loads.
+        // Measured on RTX 5090 D (sm_120a): Nvfp4G16 Quad (4-row) wins 5/5 over Single and Pair
+        // across 64K-480K and C=6 with 0 register spill and bit-exact outputs.
         if (team == nullptr && kv.key == KvCoding::Int8G64 && kv.value == KvCoding::Int8G64) {
             for (const int rows : {8, 16}) {
                 paired_rows[rows / 16] =
                     ops::device_route_schedule("muse_paired_rows/int8", rows) != "single";
             }
+        } else if (team == nullptr && kv.key == KvCoding::Nvfp4G16 &&
+                   kv.value == KvCoding::Nvfp4G16) {
+            nvfp4_row_group = 4;
         }
         const std::size_t rows = staging_rows();
         d_tokens    = DeviceBuffer(rows * 4);
@@ -1991,29 +1989,17 @@ struct Executor::Impl {
         return Tensor(logits_bf16.p, DType::BF16, {vocab, static_cast<std::int32_t>(rows)});
     }
 
-    // The attention windows of a pass's masks (gguf::flash_attention_windows), each piece's at
-    // twice its first row: the sliding ring's and the full-attention prefix's.
-    struct Windows {
-        int* ring = nullptr;
-        int* full = nullptr;
-    };
-
-    Windows attention_windows(std::span<const PassPiece> pieces, int t, const __half* mask_ring,
-                              const __half* mask_full) {
-        Windows w;
-        w.ring = static_cast<int*>(workspace->alloc_bytes(std::size_t(t) * 2 * 4).data);
-        if (mask_full != nullptr) {
-            w.full = static_cast<int*>(workspace->alloc_bytes(std::size_t(t) * 2 * 4).data);
-        }
+    // The attention windows of a pass's sliding-ring mask (gguf::flash_attention_windows), each
+    // piece's at twice its first row. Full attention uses implicit causal masking with analytical
+    // tile bounds and needs no mask or windows buffer.
+    int* attention_windows(std::span<const PassPiece> pieces, int t, const __half* mask_ring) {
+        int* ring = static_cast<int*>(workspace->alloc_bytes(std::size_t(t) * 2 * 4).data);
         for (const PassPiece& pc : pieces) {
             gguf::flash_attention_windows(head_dim, mask_ring + std::size_t(pc.row) * prefill_ring,
                                           prefill_ring, pc.t, prefill_ring,
-                                          w.ring + 2 * std::size_t(pc.row), stream);
-            if (mask_full == nullptr) { continue; }
-            gguf::flash_attention_windows(head_dim, mask_full + pc.mask_at, pc.full_slots, pc.t,
-                                          pc.full_slots, w.full + 2 * std::size_t(pc.row), stream);
+                                          ring + 2 * std::size_t(pc.row), stream);
         }
-        return w;
+        return ring;
     }
 
     // A prompt piece's rows over its sequence's sealed cache: the rows it keeps in one call, then
@@ -2054,7 +2040,7 @@ struct Executor::Impl {
     // logits, and no drafter tap of its output).
     bool run_block(std::size_t li, std::span<const PassPiece> pieces, int t, float* h,
                    __nv_bfloat16* x, __nv_bfloat16* mlp_x, float* final_f32, __half* mask_ring,
-                   __half* mask_full, const Windows& windows, int widest,
+                   const int* ring_windows, int widest,
                    const std::int32_t* d_pos, bool kv_only, bool last_tap,
                    std::span<const std::uint32_t> branches, std::uint32_t shared, int tap_first,
                    int tap_rows) {
@@ -2247,12 +2233,11 @@ struct Executor::Impl {
             fa.row_bytes  = std::int64_t(head_dim) * 2;
             fa.head_bytes = (p.full ? p.head_stride : stage_stride) * 2;
             fa.slots      = p.full ? pc.full_slots : prefill_ring;
-            fa.mask       = p.full ? mask_full + pc.mask_at
-                                   : mask_ring + std::size_t(pc.row) * prefill_ring;
-            fa.first_position = first;
-            fa.window         = p.full ? 0 : window;
-            fa.mask_row_halves = fa.slots;
-            fa.windows = (p.full ? windows.full : windows.ring) + 2 * std::size_t(pc.row);
+            fa.mask       = p.full ? nullptr : mask_ring + std::size_t(pc.row) * prefill_ring;
+            fa.first_position  = first;
+            fa.window          = p.full ? 0 : window;
+            fa.mask_row_halves = p.full ? 0 : fa.slots;
+            fa.windows         = p.full ? nullptr : ring_windows + 2 * std::size_t(pc.row);
             fa.out     = attn + std::int64_t(pc.row) * q_floats;
             fa.scale   = 1.0f / std::sqrt(float(head_dim));
             if (runs_attend) {
@@ -2272,9 +2257,13 @@ struct Executor::Impl {
                     auto run_fa           = fa;
                     run_fa.q              = fa.q + std::int64_t(row) * q_floats;
                     run_fa.out            = fa.out + std::int64_t(row) * q_floats;
-                    run_fa.mask           = static_cast<const __half*>(fa.mask) +
-                                            std::int64_t(row) * fa.mask_row_halves;
-                    run_fa.windows        = fa.windows + 2 * std::int64_t(row / tile);
+                    run_fa.mask           = fa.mask == nullptr
+                                                ? nullptr
+                                                : static_cast<const __half*>(fa.mask) +
+                                                      std::int64_t(row) * fa.mask_row_halves;
+                    run_fa.windows        = fa.windows == nullptr
+                                                ? nullptr
+                                                : fa.windows + 2 * std::int64_t(row / tile);
                     run_fa.first_position = first + row;
                     run_fa.tokens         = rows;
                     gguf::flash_attention(run_fa, fa_space, fa_bytes, stream);
@@ -2282,6 +2271,28 @@ struct Executor::Impl {
                     cross_attention(p, gated, i, output);
                 }
                 piped.block = -1;
+            } else if (p.full && branching) {
+                // Shared rows + branch 0 are purely causal; each later branch skips prior branches
+                // [first + shared, first + row) analytically with zero full-attention mask VRAM.
+                const int lead = int(shared + branches.front());
+                auto lead_fa   = fa;
+                lead_fa.tokens = lead;
+                lead_fa.slots  = int(round_up(std::uint32_t(first + lead), 256));
+                gguf::flash_attention(lead_fa, fa_space, fa_bytes, stream);
+                int row = lead;
+                for (std::size_t b = 1; b < branches.size(); ++b) {
+                    const int width       = int(branches[b]);
+                    auto bfa              = fa;
+                    bfa.tokens            = width;
+                    bfa.first_position    = first + row;
+                    bfa.slots             = int(round_up(std::uint32_t(first + row + width), 256));
+                    bfa.q                 = piece_q + std::int64_t(row) * q_floats;
+                    bfa.out               = attn + std::int64_t(pc.row + row) * q_floats;
+                    bfa.branch_skip_begin = first + int(shared);
+                    bfa.branch_skip_end   = first + row;
+                    gguf::flash_attention(bfa, fa_space, fa_bytes, stream);
+                    row += width;
+                }
             } else {
                 gguf::flash_attention(fa, fa_space, fa_bytes, stream);
             }
@@ -2387,26 +2398,19 @@ struct Executor::Impl {
                 }
             }
         }
-        // Masks: each piece's sliding ring (its rows of mask_ring) and full-attention prefix (its
-        // rows of mask_full, one after another).
+        // Mask: each piece's sliding ring (its rows of mask_ring); full attention uses implicit
+        // causal masking inside gguf::flash_attention with zero mask buffer.
         auto* mask_ring = static_cast<__half*>(
             workspace->alloc_bytes(std::size_t(t) * prefill_ring * 2).data);
-        auto* mask_full     = static_cast<__half*>(this->mask_full.p);
-        std::size_t mask_at = 0;
-        int widest          = 0;
+        int widest = 0;
         for (PassPiece& pc : pieces) {
             pc.full_slots = int(round_up(pc.first + std::uint32_t(pc.t), 256));
-            pc.mask_at    = mask_at;
-            mask_at += std::size_t(pc.t) * std::size_t(pc.full_slots);
-            widest = std::max(widest, pc.t);
+            widest        = std::max(widest, pc.t);
             kernels::build_mask(mask_ring + std::size_t(pc.row) * prefill_ring, pc.t, prefill_ring,
                                 int(pc.first), prefill_ring, window, stream, d_branch_starts,
                                 int(shared));
-            if (mask_full == nullptr) { continue; }
-            kernels::build_mask(mask_full + pc.mask_at, pc.t, pc.full_slots, int(pc.first), 0, 0,
-                                stream, d_branch_starts, int(shared));
         }
-        const Windows windows = attention_windows(pieces, t, mask_ring, mask_full);
+        const int* ring_windows = attention_windows(pieces, t, mask_ring);
         // Each block's normalized input rows; after the last block, the final-normed rows.
         auto* x = static_cast<__nv_bfloat16*>(
             workspace->alloc_bytes(std::size_t(t) * hidden * 2).data);
@@ -2448,7 +2452,7 @@ struct Executor::Impl {
         }
         bool finished = true;
         for (std::size_t li = 0; li < layers.size(); ++li) {
-            if (!run_block(li, pieces, t, h, x, mlp_x, final_f32, mask_ring, mask_full, windows,
+            if (!run_block(li, pieces, t, h, x, mlp_x, final_f32, mask_ring, ring_windows,
                            widest, d_pos, kv_only, last_tap, branches, shared, tap_first,
                            tap_rows)) {
                 finished = false;
@@ -2523,7 +2527,7 @@ struct Executor::Impl {
 
     // A decode call's gated attention over the F16 caches or the quantized planes.
     void decode_planes(const LayerPlan& p, const float* q, const float* qkvg, int b,
-                       __nv_bfloat16* out, bool pair_rows, bool tree) {
+                       __nv_bfloat16* out, int row_group, bool tree) {
         auto scope       = workspace->scope();
         const int splits = p.full ? decode_splits_full : decode_splits_sliding;
         kernels::DecodeAttentionArgs da;
@@ -2543,7 +2547,7 @@ struct Executor::Impl {
         da.window      = window;
         da.splits      = splits;
         da.paths       = tree ? static_cast<const std::int32_t*>(d_starts.p) : nullptr;
-        da.pair_rows   = p.full && pair_rows;
+        da.row_group   = p.full ? row_group : 1;
         da.scale       = 1.0f / std::sqrt(float(head_dim));
         da.gate        = qkvg + (query_heads + 2 * kv_heads) * head_dim;
         da.gate_stride = qkvg_rows;
@@ -2560,7 +2564,7 @@ struct Executor::Impl {
     // `keep` (a decode step) each row's drafter taps go into its sequence's lane; a verification
     // keeps them for commit(). With `one` the rows are one sequence's consecutive positions,
     // which a sealed block reads in one call over its pages.
-    void decode_body(int b, bool keep, bool one = false, bool pair_rows = false, bool tree = false) {
+    void decode_body(int b, bool keep, bool one = false, int row_group = 1, bool tree = false) {
         const bool gemv_order = !keep && options.draft_gemv_order;
         workspace->reset();
         auto scope = workspace->scope();
@@ -2661,7 +2665,7 @@ struct Executor::Impl {
                 g.out         = gated;
                 kernels::gate(g, stream);
             } else {
-                decode_planes(p, q, qkvg, b, gated, pair_rows, tree);
+                decode_planes(p, q, qkvg, b, gated, row_group, tree);
             }
             block_rest(li, h, gated, b, x, mlp_x, final_f32, gemv_order);
             store_tap(spine ? spine_tap_after[li] : -1, h, 0, b);
@@ -2818,16 +2822,22 @@ struct Executor::Impl {
             std::array<std::int32_t, 32> logical{};
             for (int i = 0; i < rows; ++i) { logical[i] = pos.front() + tree->depth[i]; }
             stage(tokens, {logical.data(), tokens.size()}, seq, pos, {tree->mask.data(), tokens.size()});
-            run_graph(kTreeVerifyKey + std::uint32_t(rows), [&] { decode_body(rows, false, true, false, true); });
+            run_graph(kTreeVerifyKey + std::uint32_t(rows), [&] { decode_body(rows, false, true, 1, true); });
             verify_widths = std::move(row_widths);
             return;
         }
         stage(tokens, pos, seq);
         const bool one = n == 1;
-        const bool pair =
-            one && (rows == 8 || rows == 16) && paired_rows[rows / 16] && pos[0] >= 16384;
-        const auto key = pair ? kPairVerifyKey : (!one && kv.sealed() ? kSealedVerifyKey : kVerifyKey);
-        run_graph(key + std::uint32_t(rows), [&] { decode_body(rows, false, one, pair); });
+        int row_group  = 1;
+        if (nvfp4_row_group > 1 && rows >= 2) {
+            const int max_pos = *std::max_element(pos.begin(), pos.end());
+            if (max_pos >= 16384) { row_group = rows >= nvfp4_row_group ? nvfp4_row_group : 2; }
+        } else if (one && (rows == 8 || rows == 16) && paired_rows[rows / 16] && pos[0] >= 16384) {
+            row_group = 2;
+        }
+        const auto key =
+            row_group > 1 ? kPairVerifyKey : (!one && kv.sealed() ? kSealedVerifyKey : kVerifyKey);
+        run_graph(key + std::uint32_t(rows), [&] { decode_body(rows, false, one, row_group); });
         verify_widths = std::move(row_widths);
     }
 
@@ -3371,7 +3381,7 @@ ExecutorMemory Executor::rank_memory(std::size_t rank) const {
                           .vision_encode_bytes = impl.vision_workspace_bytes + impl.media_io_bytes,
                           .vision_window_bytes = impl.tower ? impl.tower->window_bytes() : 0,
                           .vision_pinned_bytes = impl.tower ? impl.tower->pinned_bytes() : 0};
-    memory.workspace_bytes = impl.workspace_bytes + impl.media_io_bytes + impl.mask_full.bytes +
+    memory.workspace_bytes = impl.workspace_bytes + impl.media_io_bytes +
                              impl.lora_vectors.bytes + impl.lora_owners.bytes +
                              impl.lora_scales.bytes + impl.full_stage_k.bytes +
                              impl.full_stage_v.bytes +

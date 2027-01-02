@@ -1,6 +1,6 @@
 # AtlasInfer
 
-AtlasInfer 0.2.27 用一张 NVIDIA GPU 为本机应用和 Coding Agent 提供 OpenAI Chat Completions 与 Anthropic Messages 接口。当前统一容器镜像（`atlasinfer:0.2.27-sm120a`）验证于 **Linux x86_64、RTX 5090 D 32 GB**，支持两大 NVFP4 本地主力模型：
+AtlasInfer 0.2.28 用一张 NVIDIA GPU 为本机应用和 Coding Agent 提供 OpenAI Chat Completions 与 Anthropic Messages 接口。当前统一容器镜像（`atlasinfer:0.2.28-sm120a`）验证于 **Linux x86_64、RTX 5090 D 32 GB**，支持两大 NVFP4 本地主力模型：
 
 - **Meta Muse Glimmer 1.5 30B NVFP4**（52 层 Dense SWA/Global-NoPE + 内置 DFlash2 推测草稿器 + ViT-G/14 视觉塔，默认 64K 上下文、8 路并发、INT8 KV + 7-token DFlash2 + Quartet-GDS + 零影子页缓存 + 自适配主机缓存 + Muse ATEM `to=self` SpecStitch）
 - **Qwen4-35B-A3B NVFP4**（MoE + 40 GiB 磁盘直读 PLE 表，默认 32K 上下文、8 路并发、`rk8v4` KV + `quartet-cost-aware` + 自适配主机缓存）
@@ -17,7 +17,7 @@ cd AtlasInfer
 ./scripts/build-image.sh
 ```
 
-统一镜像标签为 `atlasinfer:0.2.27-sm120a`。容器默认启用只读根文件系统（`--read-only --cap-drop=ALL`）、内建模型族感知部署档位（`--profile auto|balanced|desktop|longctx|persistent|memory|exact|raw`，受管裸启动 `serve /models/<file> --config /run/af-secrets/serve.conf` 自动套用已认证生产默认且显式参数始终优先）、32 GiB 磁盘缓存自动配额（可写 `/cache` 自动启用）与 `0600` 只读秘钥文件管理写鉴权（`ATLASINFER_SECRET_CONFIG`，零 `docker inspect Config.Env` / 命令行明文令牌）；模型只读挂载，缓存留在宿主机，启动脚本仅使用本地镜像。本版本未发布公共镜像或 pip 包。
+统一镜像标签为 `atlasinfer:0.2.28-sm120a`。容器默认启用只读根文件系统（`--read-only --cap-drop=ALL`）、内建模型族感知部署档位（`--profile auto|balanced|desktop|longctx|persistent|memory|exact|raw`，受管裸启动 `serve /models/<file> --config /run/af-secrets/serve.conf` 自动套用已认证生产默认且显式参数始终优先）、32 GiB 磁盘缓存自动配额（可写 `/cache` 自动启用）与 `0600` 只读秘钥文件管理写鉴权（`ATLASINFER_SECRET_CONFIG`，零 `docker inspect Config.Env` / 命令行明文令牌）；模型只读挂载，缓存留在宿主机，启动脚本仅使用本地镜像。本版本未发布公共镜像或 pip 包。
 
 ## 启动 Meta Muse Glimmer 1.5 30B NVFP4
 
@@ -60,7 +60,7 @@ export ATLASINFER_MODEL_DIR="$HOME/models/qwen4-35b-a3b-ninfer"
 
 AtlasInfer 在 [`configs/atlasinfer/presets/`](configs/atlasinfer/presets/catalog.json) 为两款主力模型**各自独立**预置 4 档经 RTX 5090 D 32 GB 实机验收的长上下文 Coding Agent 典配（零短序列档位，全部 `0 Swap` + `64 GiB` 持久化 SSD，详见[分模型典配规范](docs/atlasinfer-model-presets-spec.md)）：
 
-- **Meta Muse Glimmer 1.5 30B NVFP4**（全部 `nvfp4` VMM + `16 GiB` RAM + `64 GiB` SSD）：`swarm-256k-c16`（`256K×16`, `spec=none`, `8G` VMM）、**`workstation-512k-c6`（默认推荐，1,692 题精度认证）**、`workstation-512k-c8`（`512K×8`）、`monorepo-1m-c2`（`1M×2`, `7.5G` VMM 双路全常驻）。
+- **Meta Muse Glimmer 1.5 30B NVFP4**（全部 `nvfp4` VMM + `16 GiB` RAM + `64 GiB` SSD，支持 `--vision` 启用内置 50L ViT-G/14 `overlay` 多模态）：`swarm-256k-c16`（`256K×16`, `spec=none`, `8G` VMM）、**`workstation-512k-c6`（默认推荐，隐式因果掩码省 2.1 GiB VRAM + `Nvfp4G16 Quad` 验证融合，1,692 题精度认证）**、`workstation-512k-c8`（`512K×8`）、`monorepo-1m-c2`（`1M×2`, `prefill-chunk=2048`, `7.5G` VMM 双路全常驻，512K 解码 `100.2 tok/s`）。
 - **Qwen4-35B-A3B NVFP4**（全部 `rk8v4` + `qsa-indexer-dtype=int8` + `64 GiB` SSD）：`swarm-256k-c12`（`256K×12`, `kv-resident=2048`, `8G` RAM）、`workstation-512k-c4`（`512K×4`, `16G` RAM）、**`workstation-512k-c6`（默认推荐，`8G` RAM）**、`monorepo-1m-c2`（`1M×2`, `16G` RAM）。
 
 ```bash
@@ -76,7 +76,7 @@ python3 scripts/atlasfabric.py preset validate
 python3.11 scripts/atlasinfer-doctor.py --model both
 
 # 一键导出自包含离线交付包（OCI tar + manifest.json + SHA256SUMS + verify-and-load.sh + 部署模板）
-./scripts/export-offline-bundle.sh --out-dir dist/atlasinfer-0.2.27-offline-sm120a
+./scripts/export-offline-bundle.sh --out-dir dist/atlasinfer-0.2.28-offline-sm120a
 
 # 采集严格脱敏的排障压缩包（零 Prompt、零令牌、零 GPU UUID、脱敏用户名）
 python3.11 scripts/atlasinfer-support-bundle.py --admin-url http://127.0.0.1:18091 --container atlasinfer-muse-glimmer -o /tmp/atlasinfer-support.tar.gz

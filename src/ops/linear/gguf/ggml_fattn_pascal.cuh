@@ -110,11 +110,15 @@ __launch_bounds__(kThreads) __global__
     const char* const v_head = v_ptr + std::int64_t(kv_head) * head_bytes;
 
     const int total_blocks = slots / kKeyBlock;
+    const int first_pos    = static_cast<int>(span.count) - tokens;
     int first_block        = 0;
     int block_count        = total_blocks;
     if (windows != nullptr) {
         first_block = windows[2 * static_cast<int>(blockIdx.x)];
         block_count = windows[2 * static_cast<int>(blockIdx.x) + 1];
+    } else if (mask == nullptr) {
+        const int max_q = min(tokens - 1, t_base + TileRows - 1);
+        block_count     = min(total_blocks, (first_pos + max_q + 1 + kKeyBlock - 1) / kKeyBlock);
     }
 
     const int qr0 = warp * kRowsPerWarp;
@@ -187,9 +191,17 @@ __launch_bounds__(kThreads) __global__
             const int t  = t_base + tr;
             float s      = -INFINITY;
             if (t < tokens) {
-                const float mv =
-                    __half2float(mask[std::int64_t(t) * mask_row_halves + s_base + lane]);
-                if (!(isinf(mv) && mv < 0.0f)) { s = fmaf(score[r], scale, mv); }
+                if (mask == nullptr) {
+                    const int k_pos = s_base + lane;
+                    if (k_pos <= first_pos + t &&
+                        !(unsigned(k_pos) >= span.skip_begin && unsigned(k_pos) < span.skip_end)) {
+                        s = score[r] * scale;
+                    }
+                } else {
+                    const float mv =
+                        __half2float(mask[std::int64_t(t) * mask_row_halves + s_base + lane]);
+                    if (!(isinf(mv) && mv < 0.0f)) { s = fmaf(score[r], scale, mv); }
+                }
             }
             float block_max = s;
 #pragma unroll
